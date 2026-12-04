@@ -1,0 +1,310 @@
+import unittest
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+
+import app.models  # noqa: F401
+from app.core.config import Settings
+from app.db.base import Base
+from app.db.session import create_db_engine, create_session_factory
+from app.models import (
+    ClothingItem,
+    Outfit,
+    OutfitItem,
+    PurchaseCheck,
+    Recommendation,
+    UsagePrediction,
+    User,
+    WearLog,
+)
+from app.schemas import (
+    ClothingItemCreate,
+    ClothingItemRead,
+    ClothingItemUpdate,
+    OutfitCreate,
+    OutfitItemCreate,
+    OutfitItemRead,
+    OutfitItemUpdate,
+    OutfitRead,
+    OutfitUpdate,
+    PurchaseCheckCreate,
+    PurchaseCheckRead,
+    PurchaseCheckUpdate,
+    RecommendationCreate,
+    RecommendationRead,
+    RecommendationUpdate,
+    UsagePredictionCreate,
+    UsagePredictionRead,
+    UsagePredictionUpdate,
+    UserCreate,
+    UserRead,
+    UserUpdate,
+    WearLogCreate,
+    WearLogRead,
+    WearLogUpdate,
+)
+
+
+class DatabaseArchitectureTests(unittest.TestCase):
+    """Verify SQLAlchemy 2.x models, relationships, constraints, and Pydantic schemas."""
+
+    def setUp(self) -> None:
+        self.engine = create_db_engine("sqlite:///:memory:")
+        Base.metadata.create_all(bind=self.engine)
+        self.SessionLocal = create_session_factory(self.engine)
+
+    def tearDown(self) -> None:
+        Base.metadata.drop_all(bind=self.engine)
+        self.engine.dispose()
+
+    def test_all_eight_tables_registered(self) -> None:
+        expected_tables = {
+            "users",
+            "clothing_items",
+            "outfits",
+            "outfit_items",
+            "wear_logs",
+            "recommendations",
+            "purchase_checks",
+            "usage_predictions",
+        }
+        self.assertTrue(expected_tables.issubset(set(Base.metadata.tables.keys())))
+
+    def test_postgresql_database_url_configuration(self) -> None:
+        settings = Settings(DATABASE_URL="postgresql+psycopg://localhost:5432/rewear_ai")
+        parsed_url = make_url(settings.DATABASE_URL)
+        self.assertEqual(parsed_url.get_backend_name(), "postgresql")
+        self.assertEqual(parsed_url.get_driver_name(), "psycopg")
+        self.assertEqual(parsed_url.database, "rewear_ai")
+
+    def test_create_all_entities_and_relationships(self) -> None:
+        with self.SessionLocal() as db:
+            user_in = UserCreate(
+                email="divisha@example.com",
+                full_name="Divisha Johri",
+                style_preferences={"styles": ["minimal", "smart-casual"]},
+                climate_zone="temperate",
+            )
+            user = User(**user_in.model_dump())
+            db.add(user)
+            db.flush()
+
+            item_in = ClothingItemCreate(
+                user_id=user.id,
+                name="Navy Linen Blazer",
+                category="outerwear",
+                subcategory="blazer",
+                color="navy",
+                brand="Everlane",
+                size="M",
+                season="spring",
+                material="linen",
+                purchase_price=Decimal("148.50"),
+                purchase_date=date(2026, 4, 15),
+                attributes={"formality": "smart-casual"},
+            )
+            item = ClothingItem(**item_in.model_dump())
+            db.add(item)
+            db.flush()
+
+            outfit_in = OutfitCreate(
+                user_id=user.id,
+                name="Spring Office Look",
+                description="Breathable navy blazer outfit",
+                occasion="work",
+                season="spring",
+                is_favorite=True,
+            )
+            outfit = Outfit(**outfit_in.model_dump())
+            db.add(outfit)
+            db.flush()
+
+            outfit_item_in = OutfitItemCreate(
+                user_id=user.id,
+                outfit_id=outfit.id,
+                clothing_item_id=item.id,
+                role="outerwear",
+                sort_order=1,
+            )
+            outfit_item = OutfitItem(**outfit_item_in.model_dump())
+            db.add(outfit_item)
+
+            wear_log_in = WearLogCreate(
+                user_id=user.id,
+                clothing_item_id=item.id,
+                outfit_id=outfit.id,
+                worn_at=datetime(2026, 5, 1, 9, 0, tzinfo=timezone.utc),
+                occasion="work",
+                weather_condition="sunny",
+                temperature_c=22.5,
+                notes="Comfortable all day",
+            )
+            wear_log = WearLog(**wear_log_in.model_dump())
+            db.add(wear_log)
+
+            rec_in = RecommendationCreate(
+                user_id=user.id,
+                outfit_id=outfit.id,
+                recommendation_type="weather_match",
+                title="Wear your Spring Office Look today",
+                rationale="Mild 22C weather matches linen outerwear.",
+                context={"temperature_c": 22.0, "occasion": "work"},
+                suggested_item_ids=[str(item.id)],
+                confidence_score=0.91,
+                status="pending",
+            )
+            rec = Recommendation(**rec_in.model_dump())
+            db.add(rec)
+
+            check_in = PurchaseCheckCreate(
+                user_id=user.id,
+                item_name="Olive Chino Trousers",
+                category="bottoms",
+                color="olive",
+                brand="COS",
+                price=Decimal("115.00"),
+                verdict="buy",
+                compatibility_score=0.88,
+                redundancy_score=0.15,
+                analysis_summary="Pairs well with existing navy outerwear.",
+                matching_item_ids=[str(item.id)],
+            )
+            purchase_check = PurchaseCheck(**check_in.model_dump())
+            db.add(purchase_check)
+
+            pred_in = UsagePredictionCreate(
+                user_id=user.id,
+                clothing_item_id=item.id,
+                prediction_horizon_days=30,
+                predicted_wears=6.5,
+                predicted_cost_per_wear=Decimal("22.85"),
+                utilization_tier="high",
+                confidence_score=0.84,
+                factors={"season_match": 0.9},
+            )
+            prediction = UsagePrediction(**pred_in.model_dump())
+            db.add(prediction)
+
+            db.commit()
+            db.refresh(user)
+            db.refresh(item)
+            db.refresh(outfit)
+
+            # Verify relationships
+            self.assertEqual(len(user.clothing_items), 1)
+            self.assertEqual(len(user.outfits), 1)
+            self.assertEqual(len(user.wear_logs), 1)
+            self.assertEqual(len(user.recommendations), 1)
+            self.assertEqual(len(user.purchase_checks), 1)
+            self.assertEqual(len(user.usage_predictions), 1)
+            self.assertEqual(outfit.outfit_items[0].clothing_item.id, item.id)
+            self.assertEqual(item.wear_logs[0].outfit.id, outfit.id)
+            self.assertIsNotNone(user.created_at)
+            self.assertIsNotNone(user.updated_at)
+
+            # Verify Pydantic Read schemas serialize ORM records cleanly
+            self.assertEqual(UserRead.model_validate(user).email, "divisha@example.com")
+            self.assertEqual(ClothingItemRead.model_validate(item).name, "Navy Linen Blazer")
+            self.assertEqual(OutfitRead.model_validate(outfit).name, "Spring Office Look")
+            self.assertEqual(OutfitItemRead.model_validate(outfit_item).sort_order, 1)
+            self.assertEqual(WearLogRead.model_validate(wear_log).occasion, "work")
+            self.assertEqual(RecommendationRead.model_validate(rec).confidence_score, 0.91)
+            self.assertEqual(PurchaseCheckRead.model_validate(purchase_check).verdict, "buy")
+            self.assertEqual(UsagePredictionRead.model_validate(prediction).utilization_tier, "high")
+
+    def test_cross_user_ownership_enforced_by_foreign_keys(self) -> None:
+        with self.SessionLocal() as db:
+            user_a = User(email="alice@example.com")
+            user_b = User(email="bob@example.com")
+            db.add_all([user_a, user_b])
+            db.flush()
+
+            bob_item = ClothingItem(user_id=user_b.id, name="Black Jacket", category="outerwear")
+            alice_outfit = Outfit(user_id=user_a.id, name="Alice Outfit")
+            db.add_all([bob_item, alice_outfit])
+            db.commit()
+
+            # Linking Alice's outfit to Bob's clothing item must fail
+            invalid_link = OutfitItem(
+                user_id=user_a.id,
+                outfit_id=alice_outfit.id,
+                clothing_item_id=bob_item.id,
+            )
+            db.add(invalid_link)
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Creating a UsagePrediction for Alice referencing Bob's item must fail
+            invalid_prediction = UsagePrediction(
+                user_id=user_a.id,
+                clothing_item_id=bob_item.id,
+                predicted_wears=3.0,
+            )
+            db.add(invalid_prediction)
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+    def test_constraints_and_cascade_delete(self) -> None:
+        with self.SessionLocal() as db:
+            user = User(email="cascade@example.com")
+            db.add(user)
+            db.flush()
+
+            item = ClothingItem(user_id=user.id, name="White Tee", category="tops")
+            db.add(item)
+            db.commit()
+
+            # WearLog requires at least one target at DB level
+            bad_log = WearLog(user_id=user.id)
+            db.add(bad_log)
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Re-fetch user and verify cascade delete removes child items
+            persisted_user = db.scalar(select(User).where(User.email == "cascade@example.com"))
+            self.assertIsNotNone(persisted_user)
+            db.delete(persisted_user)
+            db.commit()
+
+            remaining_items = db.scalars(select(ClothingItem)).all()
+            self.assertEqual(remaining_items, [])
+
+    def test_pydantic_update_and_validation_schemas(self) -> None:
+        with self.assertRaises(ValidationError):
+            UserCreate(email="not-an-email")
+
+        with self.assertRaises(ValidationError):
+            WearLogCreate(user_id="00000000-0000-0000-0000-000000000001")
+
+        with self.assertRaises(ValidationError):
+            RecommendationCreate(
+                user_id="00000000-0000-0000-0000-000000000001",
+                recommendation_type="daily_outfit",
+                title="Bad score",
+                confidence_score=1.5,
+            )
+
+        user_update = UserUpdate(full_name="Updated Name")
+        item_update = ClothingItemUpdate(wear_count=5)
+        outfit_update = OutfitUpdate(is_favorite=True)
+        outfit_item_update = OutfitItemUpdate(sort_order=2)
+        wear_log_update = WearLogUpdate(notes="Updated note")
+        rec_update = RecommendationUpdate(status="accepted")
+        check_update = PurchaseCheckUpdate(verdict="skip")
+        pred_update = UsagePredictionUpdate(predicted_wears=4.0)
+
+        self.assertEqual(user_update.model_dump(exclude_unset=True), {"full_name": "Updated Name"})
+        self.assertEqual(item_update.model_dump(exclude_unset=True), {"wear_count": 5})
+        self.assertEqual(outfit_update.model_dump(exclude_unset=True), {"is_favorite": True})
+        self.assertEqual(outfit_item_update.model_dump(exclude_unset=True), {"sort_order": 2})
+        self.assertEqual(wear_log_update.model_dump(exclude_unset=True), {"notes": "Updated note"})
+        self.assertEqual(rec_update.model_dump(exclude_unset=True), {"status": "accepted"})
+        self.assertEqual(check_update.model_dump(exclude_unset=True), {"verdict": "skip"})
+        self.assertEqual(pred_update.model_dump(exclude_unset=True), {"predicted_wears": 4.0})

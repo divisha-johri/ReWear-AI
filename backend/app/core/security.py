@@ -1,0 +1,80 @@
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from jwt import InvalidTokenError
+
+from app.core.config import Settings, get_settings
+
+_password_hasher = PasswordHasher()
+
+
+def hash_password(password: str) -> str:
+    """Hash a plain-text password using Argon2."""
+    return _password_hasher.hash(password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Verify a plain-text password against an Argon2 password hash."""
+    if not plain_password or not password_hash:
+        return False
+    try:
+        return _password_hasher.verify(password_hash, plain_password)
+    except (VerifyMismatchError, InvalidHashError, VerificationError):
+        return False
+
+
+def get_jwt_secret(settings: Settings | None = None) -> str:
+    """Return the configured JWT signing secret or fail if unset."""
+    resolved = settings or get_settings()
+    secret = (resolved.JWT_SECRET_KEY or "").strip()
+    if not secret:
+        raise RuntimeError("JWT_SECRET_KEY environment variable must be set.")
+    return secret
+
+
+def create_access_token(
+    subject: str | uuid.UUID,
+    *,
+    expires_delta: timedelta | None = None,
+    extra_claims: dict[str, Any] | None = None,
+    settings: Settings | None = None,
+) -> str:
+    """Create a signed JWT access token for the given subject."""
+    resolved = settings or get_settings()
+    secret = get_jwt_secret(resolved)
+    now = datetime.now(timezone.utc)
+    expire_delta = expires_delta or timedelta(minutes=resolved.ACCESS_TOKEN_EXPIRE_MINUTES)
+
+    payload: dict[str, Any] = {
+        "sub": str(subject),
+        "type": "access",
+        "iat": now,
+        "exp": now + expire_delta,
+    }
+    if extra_claims:
+        payload.update(extra_claims)
+
+    return jwt.encode(payload, secret, algorithm=resolved.JWT_ALGORITHM)
+
+
+def decode_access_token(
+    token: str,
+    *,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Decode and validate a signed JWT access token."""
+    resolved = settings or get_settings()
+    secret = get_jwt_secret(resolved)
+    payload = jwt.decode(
+        token,
+        secret,
+        algorithms=[resolved.JWT_ALGORITHM],
+        options={"require": ["exp", "sub"]},
+    )
+    if payload.get("type") != "access":
+        raise InvalidTokenError("Invalid token type.")
+    return payload
