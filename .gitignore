@@ -47,3 +47,4 @@ ml/synthetic_data/output/
 research/exports/
 *.csv
 *.parquet
+ml/evaluation/output/
