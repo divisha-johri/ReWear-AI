@@ -35,35 +35,35 @@ WEATHER_PROFILES: dict[str, tuple[tuple[str, float, float], ...]] = {
 }
 
 ITEM_TEMPLATES: tuple[dict[str, Any], ...] = (
-    # Tops
-    {"name": "Oxford Button-Down Shirt", "category": "tops", "subcategory": "shirt", "color": "white", "season": "all_season", "material": "cotton", "price": 68.00, "formality": "smart_casual", "occasions": ("work", "social")},
-    {"name": "Heavyweight Crewneck Tee", "category": "tops", "subcategory": "t-shirt", "color": "charcoal", "season": "all_season", "material": "cotton", "price": 32.00, "formality": "casual", "occasions": ("casual", "work")},
-    {"name": "Merino Knit Sweater", "category": "tops", "subcategory": "sweater", "color": "navy", "season": "winter", "material": "merino_wool", "price": 95.00, "formality": "smart_casual", "occasions": ("work", "casual", "social")},
-    {"name": "Linen Relaxed Shirt", "category": "tops", "subcategory": "shirt", "color": "olive", "season": "summer", "material": "linen", "price": 74.00, "formality": "casual", "occasions": ("casual", "social")},
-    {"name": "Striped Breton Long-Sleeve", "category": "tops", "subcategory": "long_sleeve", "color": "navy", "season": "spring", "material": "cotton", "price": 48.00, "formality": "casual", "occasions": ("casual", "social")},
-    {"name": "Ribbed Turtleneck", "category": "tops", "subcategory": "sweater", "color": "black", "season": "winter", "material": "wool_blend", "price": 78.00, "formality": "smart_casual", "occasions": ("work", "formal")},
-    {"name": "Technical Running Tee", "category": "tops", "subcategory": "activewear", "color": "slate_blue", "season": "all_season", "material": "polyester", "price": 42.00, "formality": "athletic", "occasions": ("athletic",)},
-    {"name": "Silk Camp Collar Blouse", "category": "tops", "subcategory": "blouse", "color": "cream", "season": "summer", "material": "silk", "price": 120.00, "formality": "formal", "occasions": ("formal", "social")},
-    # Bottoms
-    {"name": "Selvedge Straight Jeans", "category": "bottoms", "subcategory": "jeans", "color": "indigo", "season": "all_season", "material": "denim", "price": 110.00, "formality": "casual", "occasions": ("casual", "social")},
-    {"name": "Tailored Chino Trousers", "category": "bottoms", "subcategory": "chinos", "color": "khaki", "season": "all_season", "material": "cotton_twill", "price": 85.00, "formality": "smart_casual", "occasions": ("work", "social")},
-    {"name": "Pleated Wool Trousers", "category": "bottoms", "subcategory": "trousers", "color": "charcoal", "season": "fall", "material": "wool", "price": 135.00, "formality": "formal", "occasions": ("work", "formal")},
-    {"name": "Relaxed Black Denim", "category": "bottoms", "subcategory": "jeans", "color": "black", "season": "all_season", "material": "denim", "price": 89.00, "formality": "casual", "occasions": ("casual", "social")},
-    {"name": "Linen Drawstring Shorts", "category": "bottoms", "subcategory": "shorts", "color": "sand", "season": "summer", "material": "linen", "price": 55.00, "formality": "casual", "occasions": ("casual",)},
-    {"name": "Track Training Joggers", "category": "bottoms", "subcategory": "joggers", "color": "black", "season": "all_season", "material": "nylon_blend", "price": 64.00, "formality": "athletic", "occasions": ("athletic", "casual")},
-    # Outerwear
-    {"name": "Wool Overcoat", "category": "outerwear", "subcategory": "coat", "color": "camel", "season": "winter", "material": "wool", "price": 240.00, "formality": "formal", "occasions": ("work", "formal", "social")},
-    {"name": "Waxed Field Jacket", "category": "outerwear", "subcategory": "jacket", "color": "olive", "season": "fall", "material": "waxed_cotton", "price": 175.00, "formality": "casual", "occasions": ("casual", "social")},
-    {"name": "Packable Rain Shell", "category": "outerwear", "subcategory": "raincoat", "color": "navy", "season": "all_season", "material": "nylon", "price": 130.00, "formality": "casual", "occasions": ("casual", "work", "athletic")},
-    {"name": "Structured Blazer", "category": "outerwear", "subcategory": "blazer", "color": "navy", "season": "all_season", "material": "wool_blend", "price": 195.00, "formality": "formal", "occasions": ("work", "formal")},
-    # Shoes
-    {"name": "Minimalist Leather Sneakers", "category": "shoes", "subcategory": "sneakers", "color": "white", "season": "all_season", "material": "leather", "price": 125.00, "formality": "casual", "occasions": ("casual", "work", "social")},
-    {"name": "Chelsea Leather Boots", "category": "shoes", "subcategory": "boots", "color": "dark_brown", "season": "fall", "material": "leather", "price": 185.00, "formality": "smart_casual", "occasions": ("work", "social", "formal")},
-    {"name": "Cushioned Running Shoes", "category": "shoes", "subcategory": "athletic_shoes", "color": "grey", "season": "all_season", "material": "mesh", "price": 115.00, "formality": "athletic", "occasions": ("athletic",)},
-    {"name": "Suede Loafers", "category": "shoes", "subcategory": "loafers", "color": "espresso", "season": "spring", "material": "suede", "price": 150.00, "formality": "smart_casual", "occasions": ("work", "formal", "social")},
-    # Accessories
-    {"name": "Full-Grain Dress Belt", "category": "accessories", "subcategory": "belt", "color": "dark_brown", "season": "all_season", "material": "leather", "price": 52.00, "formality": "smart_casual", "occasions": ("work", "formal", "social")},
-    {"name": "Cashmere Scarf", "category": "accessories", "subcategory": "scarf", "color": "burgundy", "season": "winter", "material": "cashmere", "price": 90.00, "formality": "smart_casual", "occasions": ("work", "casual", "social")},
+    # Tops (INR prices)
+    {"name": "Oxford Button-Down Shirt", "category": "tops", "subcategory": "shirt", "color": "white", "season": "all_season", "material": "cotton", "price": 2199.00, "formality": "smart_casual", "occasions": ("work", "social")},
+    {"name": "Heavyweight Crewneck Tee", "category": "tops", "subcategory": "t-shirt", "color": "charcoal", "season": "all_season", "material": "cotton", "price": 799.00, "formality": "casual", "occasions": ("casual", "work")},
+    {"name": "Merino Knit Sweater", "category": "tops", "subcategory": "sweater", "color": "navy", "season": "winter", "material": "merino_wool", "price": 3499.00, "formality": "smart_casual", "occasions": ("work", "casual", "social")},
+    {"name": "Linen Relaxed Shirt", "category": "tops", "subcategory": "shirt", "color": "olive", "season": "summer", "material": "linen", "price": 2499.00, "formality": "casual", "occasions": ("casual", "social")},
+    {"name": "Striped Breton Long-Sleeve", "category": "tops", "subcategory": "long_sleeve", "color": "navy", "season": "spring", "material": "cotton", "price": 1299.00, "formality": "casual", "occasions": ("casual", "social")},
+    {"name": "Ribbed Turtleneck", "category": "tops", "subcategory": "sweater", "color": "black", "season": "winter", "material": "wool_blend", "price": 2299.00, "formality": "smart_casual", "occasions": ("work", "formal")},
+    {"name": "Technical Running Tee", "category": "tops", "subcategory": "activewear", "color": "slate_blue", "season": "all_season", "material": "polyester", "price": 899.00, "formality": "athletic", "occasions": ("athletic",)},
+    {"name": "Silk Camp Collar Blouse", "category": "tops", "subcategory": "blouse", "color": "cream", "season": "summer", "material": "silk", "price": 3299.00, "formality": "formal", "occasions": ("formal", "social")},
+    # Bottoms (INR prices)
+    {"name": "Selvedge Straight Jeans", "category": "bottoms", "subcategory": "jeans", "color": "indigo", "season": "all_season", "material": "denim", "price": 3499.00, "formality": "casual", "occasions": ("casual", "social")},
+    {"name": "Tailored Chino Trousers", "category": "bottoms", "subcategory": "chinos", "color": "khaki", "season": "all_season", "material": "cotton_twill", "price": 2599.00, "formality": "smart_casual", "occasions": ("work", "social")},
+    {"name": "Pleated Wool Trousers", "category": "bottoms", "subcategory": "trousers", "color": "charcoal", "season": "fall", "material": "wool", "price": 3999.00, "formality": "formal", "occasions": ("work", "formal")},
+    {"name": "Relaxed Black Denim", "category": "bottoms", "subcategory": "jeans", "color": "black", "season": "all_season", "material": "denim", "price": 2799.00, "formality": "casual", "occasions": ("casual", "social")},
+    {"name": "Linen Drawstring Shorts", "category": "bottoms", "subcategory": "shorts", "color": "sand", "season": "summer", "material": "linen", "price": 1299.00, "formality": "casual", "occasions": ("casual",)},
+    {"name": "Track Training Joggers", "category": "bottoms", "subcategory": "joggers", "color": "black", "season": "all_season", "material": "nylon_blend", "price": 1699.00, "formality": "athletic", "occasions": ("athletic", "casual")},
+    # Outerwear (INR prices)
+    {"name": "Wool Overcoat", "category": "outerwear", "subcategory": "coat", "color": "camel", "season": "winter", "material": "wool", "price": 6499.00, "formality": "formal", "occasions": ("work", "formal", "social")},
+    {"name": "Waxed Field Jacket", "category": "outerwear", "subcategory": "jacket", "color": "olive", "season": "fall", "material": "waxed_cotton", "price": 4999.00, "formality": "casual", "occasions": ("casual", "social")},
+    {"name": "Packable Rain Shell", "category": "outerwear", "subcategory": "raincoat", "color": "navy", "season": "all_season", "material": "nylon", "price": 3499.00, "formality": "casual", "occasions": ("casual", "work", "athletic")},
+    {"name": "Structured Blazer", "category": "outerwear", "subcategory": "blazer", "color": "navy", "season": "all_season", "material": "wool_blend", "price": 5499.00, "formality": "formal", "occasions": ("work", "formal")},
+    # Shoes (INR prices)
+    {"name": "Minimalist Leather Sneakers", "category": "shoes", "subcategory": "sneakers", "color": "white", "season": "all_season", "material": "leather", "price": 3699.00, "formality": "casual", "occasions": ("casual", "work", "social")},
+    {"name": "Chelsea Leather Boots", "category": "shoes", "subcategory": "boots", "color": "dark_brown", "season": "fall", "material": "leather", "price": 5499.00, "formality": "smart_casual", "occasions": ("work", "social", "formal")},
+    {"name": "Cushioned Running Shoes", "category": "shoes", "subcategory": "athletic_shoes", "color": "grey", "season": "all_season", "material": "mesh", "price": 3999.00, "formality": "athletic", "occasions": ("athletic",)},
+    {"name": "Suede Loafers", "category": "shoes", "subcategory": "loafers", "color": "espresso", "season": "spring", "material": "suede", "price": 4299.00, "formality": "smart_casual", "occasions": ("work", "formal", "social")},
+    # Accessories (INR prices)
+    {"name": "Full-Grain Dress Belt", "category": "accessories", "subcategory": "belt", "color": "dark_brown", "season": "all_season", "material": "leather", "price": 999.00, "formality": "smart_casual", "occasions": ("work", "formal", "social")},
+    {"name": "Cashmere Scarf", "category": "accessories", "subcategory": "scarf", "color": "burgundy", "season": "winter", "material": "cashmere", "price": 1999.00, "formality": "smart_casual", "occasions": ("work", "casual", "social")},
 )
 
 BRANDS = ("Everlane", "Uniqlo", "COS", "Patagonia", "J.Crew", "Muji", "Arket")
@@ -175,6 +175,7 @@ def _build_clothing_items(
                 "material": tpl["material"],
                 "image_url": None,
                 "purchase_price": round(float(tpl["price"]), 2),
+                "currency": "INR",
                 "purchase_date": purchase_dt,
                 "wear_count": 0,
                 "last_worn_at": None,
@@ -291,6 +292,7 @@ def generate_synthetic_dataset(
             "is_synthetic": True,
             "warning": "ISOLATED SYNTHETIC TEST DATA — DO NOT USE IN PILOT OR PUBLICATION METRICS",
             "generator": "ml/synthetic_data/generate_synthetic_data.py",
+            "currency": "INR",
             "seed": seed,
             "reference_date": date.isoformat(reference_now.date()),
             "counts": {
