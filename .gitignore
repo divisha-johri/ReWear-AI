@@ -41,3 +41,9 @@ Thumbs.db
 
 # Logs
 *.log
+
+# ML synthetic outputs & research exports
+ml/synthetic_data/output/
+research/exports/
+*.csv
+*.parquet
