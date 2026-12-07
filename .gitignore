@@ -42,7 +42,6 @@ Thumbs.db
 # Logs
 *.log
 
-feat/member4-recommender-research
 # ML synthetic outputs & research exports
 ml/synthetic_data/output/
 research/exports/
@@ -58,4 +57,3 @@ ReWear AI Project Pipeline and Team Allocation.pdf
 
 # Temporary ML training datasets
 tmp_garment_data/
- master
