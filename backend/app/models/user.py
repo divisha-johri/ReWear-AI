@@ -34,7 +34,7 @@ class User(TimestampMixin, Base):
         index=True,
         nullable=False,
     )
-    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     style_preferences: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     climate_zone: Mapped[str | None] = mapped_column(String(100), nullable=True)

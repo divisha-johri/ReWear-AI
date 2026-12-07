@@ -48,5 +48,9 @@ class Outfit(TimestampMixin, Base):
         cascade="all, delete-orphan",
         overlaps="outfit_items,user",
     )
-    wear_logs: Mapped[list[WearLog]] = relationship(back_populates="outfit")
+    wear_logs: Mapped[list[WearLog]] = relationship(
+        back_populates="outfit",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     recommendations: Mapped[list[Recommendation]] = relationship(back_populates="outfit")

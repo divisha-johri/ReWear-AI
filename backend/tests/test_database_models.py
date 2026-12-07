@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
@@ -89,7 +89,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
                 style_preferences={"styles": ["minimal", "smart-casual"]},
                 climate_zone="temperate",
             )
-            user = User(**user_in.model_dump())
+            user = User(**user_in.model_dump(), password_hash="dummy-test-hash")
             db.add(user)
             db.flush()
 
@@ -218,8 +218,8 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
     def test_cross_user_ownership_enforced_by_foreign_keys(self) -> None:
         with self.SessionLocal() as db:
-            user_a = User(email="alice@example.com")
-            user_b = User(email="bob@example.com")
+            user_a = User(email="alice@example.com", password_hash="dummy-test-hash")
+            user_b = User(email="bob@example.com", password_hash="dummy-test-hash")
             db.add_all([user_a, user_b])
             db.flush()
 
@@ -252,7 +252,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
     def test_constraints_and_cascade_delete(self) -> None:
         with self.SessionLocal() as db:
-            user = User(email="cascade@example.com")
+            user = User(email="cascade@example.com", password_hash="dummy-test-hash")
             db.add(user)
             db.flush()
 
@@ -275,6 +275,94 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
             remaining_items = db.scalars(select(ClothingItem)).all()
             self.assertEqual(remaining_items, [])
+
+    def test_deleting_outfit_cascades_wear_logs_and_enforces_target_constraint(self) -> None:
+        with self.SessionLocal() as db:
+            user = User(email="outfit-cascade@example.com", password_hash="dummy-test-hash")
+            db.add(user)
+            db.flush()
+
+            item = ClothingItem(user_id=user.id, name="Denim Jacket", category="outerwear")
+            outfit = Outfit(user_id=user.id, name="Weekend Layers")
+            db.add_all([item, outfit])
+            db.flush()
+
+            outfit_only_log = WearLog(user_id=user.id, outfit_id=outfit.id)
+            combined_log = WearLog(user_id=user.id, outfit_id=outfit.id, clothing_item_id=item.id)
+            item_only_log = WearLog(user_id=user.id, clothing_item_id=item.id)
+            db.add_all([outfit_only_log, combined_log, item_only_log])
+            db.commit()
+
+            outfit_id = outfit.id
+            item_only_log_id = item_only_log.id
+
+        # Delete the outfit in a fresh session (relying on DB ON DELETE CASCADE)
+        with self.SessionLocal() as db:
+            persisted_outfit = db.get(Outfit, outfit_id)
+            self.assertIsNotNone(persisted_outfit)
+            db.delete(persisted_outfit)
+            db.commit()
+
+            remaining_logs = db.scalars(select(WearLog)).all()
+            self.assertEqual([log.id for log in remaining_logs], [item_only_log_id])
+
+            # CheckConstraint target_present must still reject logs with neither target
+            db.add(WearLog(user_id=remaining_logs[0].user_id))
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Verify SQL-level ON DELETE CASCADE when deleting an outfit directly
+            outfit2 = Outfit(user_id=remaining_logs[0].user_id, name="Direct SQL Cascade")
+            db.add(outfit2)
+            db.flush()
+            db.add(WearLog(user_id=remaining_logs[0].user_id, outfit_id=outfit2.id))
+            db.commit()
+
+            db.execute(delete(Outfit).where(Outfit.id == outfit2.id))
+            db.commit()
+            remaining_after_sql_delete = db.scalars(select(WearLog)).all()
+            self.assertEqual([log.id for log in remaining_after_sql_delete], [item_only_log_id])
+
+    def test_usage_prediction_composite_fk_cascade_and_relationships(self) -> None:
+        with self.SessionLocal() as db:
+            user = User(email="pred-cascade@example.com", password_hash="dummy-test-hash")
+            db.add(user)
+            db.flush()
+
+            item1 = ClothingItem(user_id=user.id, name="Wool Sweater", category="tops")
+            item2 = ClothingItem(user_id=user.id, name="Chino Pants", category="bottoms")
+            db.add_all([item1, item2])
+            db.flush()
+
+            pred1 = UsagePrediction(
+                user=user,
+                clothing_item=item1,
+                predicted_wears=5.0,
+                confidence_score=0.85,
+            )
+            pred2 = UsagePrediction(
+                user_id=user.id,
+                clothing_item_id=item2.id,
+                predicted_wears=2.0,
+            )
+            db.add_all([pred1, pred2])
+            db.commit()
+
+            self.assertEqual(len(user.usage_predictions), 2)
+            self.assertEqual(pred1.clothing_item.id, item1.id)
+            self.assertEqual(item2.usage_predictions[0].id, pred2.id)
+
+            # Deleting item1 via ORM cascades pred1 while keeping pred2
+            db.delete(item1)
+            db.commit()
+            remaining_preds = db.scalars(select(UsagePrediction)).all()
+            self.assertEqual([p.id for p in remaining_preds], [pred2.id])
+
+            # Deleting item2 via SQL triggers composite FK ON DELETE CASCADE
+            db.execute(delete(ClothingItem).where(ClothingItem.id == item2.id))
+            db.commit()
+            self.assertEqual(db.scalars(select(UsagePrediction)).all(), [])
 
     def test_pydantic_update_and_validation_schemas(self) -> None:
         with self.assertRaises(ValidationError):
