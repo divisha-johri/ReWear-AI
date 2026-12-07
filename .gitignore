@@ -41,3 +41,12 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Model weights
+*.pth
+
+# Local reference documents
+ReWear AI Project Pipeline and Team Allocation.pdf
+
+# Temporary ML training datasets
+tmp_garment_data/
