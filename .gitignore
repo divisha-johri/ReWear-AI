@@ -47,3 +47,6 @@ Thumbs.db
 
 # Local reference documents
 ReWear AI Project Pipeline and Team Allocation.pdf
+
+# Temporary ML training datasets
+tmp_garment_data/
