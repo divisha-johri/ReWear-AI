@@ -34,7 +34,6 @@ class Recommendation(TimestampMixin, Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     outfit_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
