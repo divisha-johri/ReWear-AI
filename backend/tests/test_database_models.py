@@ -324,6 +324,46 @@ class DatabaseArchitectureTests(unittest.TestCase):
             remaining_after_sql_delete = db.scalars(select(WearLog)).all()
             self.assertEqual([log.id for log in remaining_after_sql_delete], [item_only_log_id])
 
+    def test_usage_prediction_composite_fk_cascade_and_relationships(self) -> None:
+        with self.SessionLocal() as db:
+            user = User(email="pred-cascade@example.com")
+            db.add(user)
+            db.flush()
+
+            item1 = ClothingItem(user_id=user.id, name="Wool Sweater", category="tops")
+            item2 = ClothingItem(user_id=user.id, name="Chino Pants", category="bottoms")
+            db.add_all([item1, item2])
+            db.flush()
+
+            pred1 = UsagePrediction(
+                user=user,
+                clothing_item=item1,
+                predicted_wears=5.0,
+                confidence_score=0.85,
+            )
+            pred2 = UsagePrediction(
+                user_id=user.id,
+                clothing_item_id=item2.id,
+                predicted_wears=2.0,
+            )
+            db.add_all([pred1, pred2])
+            db.commit()
+
+            self.assertEqual(len(user.usage_predictions), 2)
+            self.assertEqual(pred1.clothing_item.id, item1.id)
+            self.assertEqual(item2.usage_predictions[0].id, pred2.id)
+
+            # Deleting item1 via ORM cascades pred1 while keeping pred2
+            db.delete(item1)
+            db.commit()
+            remaining_preds = db.scalars(select(UsagePrediction)).all()
+            self.assertEqual([p.id for p in remaining_preds], [pred2.id])
+
+            # Deleting item2 via SQL triggers composite FK ON DELETE CASCADE
+            db.execute(delete(ClothingItem).where(ClothingItem.id == item2.id))
+            db.commit()
+            self.assertEqual(db.scalars(select(UsagePrediction)).all(), [])
+
     def test_pydantic_update_and_validation_schemas(self) -> None:
         with self.assertRaises(ValidationError):
             UserCreate(email="not-an-email")
