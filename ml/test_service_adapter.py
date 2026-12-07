@@ -33,6 +33,18 @@ from ml.service import (  # noqa: E402
     recommend_outfits_from_records,
     score_purchase_compatibility,
 )
+from ml.synthetic_data.generate_synthetic_data import (  # noqa: E402
+    DEFAULT_OUTPUT_PATH as SYNTHETIC_DATASET_PATH,
+    generate_synthetic_dataset,
+    save_dataset,
+)
+
+
+def _ensure_synthetic_dataset(dataset_path: Path = SYNTHETIC_DATASET_PATH) -> Path:
+    """Generate the isolated synthetic dataset if it does not exist on disk."""
+    if not dataset_path.exists():
+        save_dataset(generate_synthetic_dataset(seed=42), dataset_path)
+    return dataset_path
 
 
 @dataclass
@@ -276,6 +288,7 @@ def test_recommend_outfits_from_records() -> str:
 
 def test_predict_usage_ml_and_baseline_modes() -> str:
     """Case 3: Verify ML & baseline usage modes, INR CPW, and cold-start guard on sparse item."""
+    _ensure_synthetic_dataset()
     user_id, items, wear_logs, outfit_items = _build_simulated_backend_fixture()
 
     ml_res = predict_usage_from_records(
@@ -320,6 +333,7 @@ def test_predict_usage_ml_and_baseline_modes() -> str:
 
 def test_cold_start_user_guard() -> str:
     """Case 4: Verify sparse/cold-start user triggers 'not_enough_data' on all items."""
+    _ensure_synthetic_dataset()
     user_id, items, wear_logs, outfit_items = _build_simulated_backend_fixture()
     sparse_logs = wear_logs[:1]  # Only 1 outfit log -> 3 item events (< 10 user logs)
 
@@ -525,6 +539,7 @@ def test_score_purchase_compatibility() -> str:
 
 def run_all_tests() -> int:
     """Run all adapter tests and print PASS/FAIL summary."""
+    _ensure_synthetic_dataset()
     tests: list[tuple[str, Callable[[], str]]] = [
         ("1. Normalization & outfit wear-log expansion", test_normalization_types_and_outfit_expansion),
         ("2. recommend_outfits_from_records (Top-3)", test_recommend_outfits_from_records),

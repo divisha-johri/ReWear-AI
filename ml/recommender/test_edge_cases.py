@@ -24,7 +24,14 @@ try:
         normalize_mvp_category,
     )
     from ml.recommender.scorer import SCORE_KEYS, score_candidates
+    from ml.synthetic_data.generate_synthetic_data import (
+        generate_synthetic_dataset,
+        save_dataset,
+    )
 except ImportError:  # Support direct execution: python3 ml/recommender/test_edge_cases.py
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
     from candidate_gen import (  # type: ignore[no-redef]
         DEFAULT_DATASET_PATH,
         generate_candidate_outfits,
@@ -32,10 +39,22 @@ except ImportError:  # Support direct execution: python3 ml/recommender/test_edg
         normalize_mvp_category,
     )
     from scorer import SCORE_KEYS, score_candidates  # type: ignore[no-redef]
+    from ml.synthetic_data.generate_synthetic_data import (
+        generate_synthetic_dataset,
+        save_dataset,
+    )
+
+
+def _ensure_synthetic_dataset(dataset_path: Path = DEFAULT_DATASET_PATH) -> Path:
+    """Generate the isolated synthetic dataset if it does not exist on disk."""
+    if not dataset_path.exists():
+        save_dataset(generate_synthetic_dataset(seed=42), dataset_path)
+    return dataset_path
 
 
 def _load_synthetic_user_ids(dataset_path: Path) -> list[str]:
     """Read synthetic user IDs from the dataset JSON, strictly filtering is_synthetic=True."""
+    _ensure_synthetic_dataset(dataset_path)
     with dataset_path.open("r", encoding="utf-8") as fh:
         payload = json.load(fh)
 
@@ -104,6 +123,7 @@ def check_sparse_cold_start_user(dataset_path: Path) -> str:
 
 def check_hot_summer_casual(dataset_path: Path) -> str:
     """Check 2: Hot summer casual context on active user prints top scored outfit."""
+    _ensure_synthetic_dataset(dataset_path)
     wardrobe = load_synthetic_user_data("syn_user_active", dataset_path=dataset_path)
     candidates = generate_candidate_outfits(wardrobe.clothing_items, max_candidates=200)
     ranked = score_candidates(
@@ -123,6 +143,7 @@ def check_hot_summer_casual(dataset_path: Path) -> str:
 
 def check_cold_winter_formal(dataset_path: Path) -> str:
     """Check 3: Cold winter formal context on active user prints top scored outfit."""
+    _ensure_synthetic_dataset(dataset_path)
     wardrobe = load_synthetic_user_data("syn_user_active", dataset_path=dataset_path)
     candidates = generate_candidate_outfits(wardrobe.clothing_items, max_candidates=200)
     ranked = score_candidates(
@@ -157,6 +178,7 @@ def check_empty_wardrobe(_dataset_path: Path) -> str:
 
 def check_single_category_shirts_only(_dataset_path: Path) -> str:
     """Check 5: Incomplete wardrobe with only shirts returns an empty list cleanly."""
+    _ensure_synthetic_dataset(DEFAULT_DATASET_PATH)
     wardrobe = load_synthetic_user_data("syn_user_active", dataset_path=DEFAULT_DATASET_PATH)
     shirts_only = [
         item
@@ -180,6 +202,7 @@ def check_single_category_shirts_only(_dataset_path: Path) -> str:
 
 def run_all_checks(dataset_path: Path = DEFAULT_DATASET_PATH) -> int:
     """Execute all 5 edge-case checks, print PASS/FAIL lines, and return exit code."""
+    _ensure_synthetic_dataset(dataset_path)
     checks: list[tuple[str, Callable[[Path], str]]] = [
         ("1. Sparse / cold-start synthetic user", check_sparse_cold_start_user),
         ("2. Hot summer casual context (active user)", check_hot_summer_casual),
