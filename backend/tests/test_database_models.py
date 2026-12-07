@@ -89,7 +89,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
                 style_preferences={"styles": ["minimal", "smart-casual"]},
                 climate_zone="temperate",
             )
-            user = User(**user_in.model_dump())
+            user = User(**user_in.model_dump(), password_hash="dummy-test-hash")
             db.add(user)
             db.flush()
 
@@ -218,8 +218,8 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
     def test_cross_user_ownership_enforced_by_foreign_keys(self) -> None:
         with self.SessionLocal() as db:
-            user_a = User(email="alice@example.com")
-            user_b = User(email="bob@example.com")
+            user_a = User(email="alice@example.com", password_hash="dummy-test-hash")
+            user_b = User(email="bob@example.com", password_hash="dummy-test-hash")
             db.add_all([user_a, user_b])
             db.flush()
 
@@ -252,7 +252,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
     def test_constraints_and_cascade_delete(self) -> None:
         with self.SessionLocal() as db:
-            user = User(email="cascade@example.com")
+            user = User(email="cascade@example.com", password_hash="dummy-test-hash")
             db.add(user)
             db.flush()
 
@@ -278,7 +278,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
     def test_deleting_outfit_cascades_wear_logs_and_enforces_target_constraint(self) -> None:
         with self.SessionLocal() as db:
-            user = User(email="outfit-cascade@example.com")
+            user = User(email="outfit-cascade@example.com", password_hash="dummy-test-hash")
             db.add(user)
             db.flush()
 
@@ -326,7 +326,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
     def test_usage_prediction_composite_fk_cascade_and_relationships(self) -> None:
         with self.SessionLocal() as db:
-            user = User(email="pred-cascade@example.com")
+            user = User(email="pred-cascade@example.com", password_hash="dummy-test-hash")
             db.add(user)
             db.flush()
 
