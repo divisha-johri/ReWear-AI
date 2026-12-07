@@ -40,10 +40,14 @@ SCORE_KEYS = ("C", "O", "W", "P", "U")
 NEUTRAL_COLORS = frozenset(
     {
         "white",
+        "off-white",
+        "off_white",
         "black",
         "charcoal",
         "grey",
         "gray",
+        "light gray",
+        "light_gray",
         "navy",
         "indigo",
         "cream",
@@ -64,6 +68,7 @@ CLASHING_COLOR_PAIRS = frozenset(
         frozenset({"red", "green"}),
         frozenset({"orange", "purple"}),
         frozenset({"burgundy", "orange"}),
+        frozenset({"maroon", "orange"}),
         frozenset({"pink", "orange"}),
         frozenset({"yellow", "purple"}),
         frozenset({"red", "pink"}),
@@ -158,9 +163,16 @@ def _infer_formality(item: dict[str, Any]) -> str:
     mvp_cat = normalize_mvp_category(item)
     if subcat in {"activewear", "joggers", "athletic_shoes"}:
         return "athletic"
-    if subcat in {"blazer", "coat", "trousers"} or mvp_cat == "dress":
+    if (
+        subcat in {"blazer", "coat", "trousers"}
+        or mvp_cat == "dress"
+        or (not subcat and mvp_cat == "trousers")
+    ):
         return "formal"
-    if subcat in {"shirt", "chinos", "loafers", "boots", "sweater"}:
+    if (
+        subcat in {"shirt", "chinos", "loafers", "boots", "sweater"}
+        or (not subcat and mvp_cat == "shirt")
+    ):
         return "smart_casual"
     return "casual"
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import re
 import sys
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -21,7 +22,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from ml.recommender.candidate_gen import generate_candidate_outfits  # noqa: E402
+from ml.recommender.candidate_gen import (  # noqa: E402
+    generate_candidate_outfits,
+    normalize_mvp_category,
+)
 from ml.recommender.scorer import score_candidates  # noqa: E402
 from ml.usage_predictor.baseline_predictor import (  # noqa: E402
     HistoryGuardConfig,
@@ -114,6 +118,42 @@ def _to_iso_date(value: Any) -> str | None:
     return date.fromisoformat(text).isoformat()
 
 
+_COLOR_ALIASES: dict[str, str] = {
+    "off_white": "ivory",
+    "light_gray": "gray",
+    "light_grey": "gray",
+    "maroon": "burgundy",
+    "light_blue": "light_blue",
+}
+
+
+def _normalize_single_color(raw_color: Any) -> str | None:
+    """Normalize a single color label into snake_case and canonical scorer vocabulary."""
+    if raw_color is None:
+        return None
+    cleaned = re.sub(r"[\s-]+", "_", str(raw_color).strip().lower()).strip("_")
+    if not cleaned or cleaned == "unknown":
+        return None
+    return _COLOR_ALIASES.get(cleaned, cleaned)
+
+
+def _normalize_color(
+    raw_color: Any,
+    palette_names: Sequence[Any] | None = None,
+) -> str | None:
+    """Normalize a primary color label, falling back to color_palette_names if absent/unknown."""
+    primary = _normalize_single_color(raw_color)
+    if primary is not None:
+        return primary
+
+    if isinstance(palette_names, (list, tuple)):
+        for entry in palette_names:
+            candidate = _normalize_single_color(entry)
+            if candidate is not None:
+                return candidate
+    return None
+
+
 def _normalize_season(raw_season: Any) -> str | None:
     """Normalize backend season or season_tags list into a single season string."""
     if raw_season is None:
@@ -150,14 +190,35 @@ def normalize_clothing_item(
     item: Any,
     *,
     default_user_id: str | None = None,
+    fallback_uncertain_to_predicted: bool = False,
 ) -> dict[str, Any] | None:
     """Normalize a backend-like clothing item into the ML schema (``is_synthetic=False``).
 
     Returns ``None`` if the record lacks a valid ID or category.
+    Items with ``category="uncertain"`` are kept unroutable by default unless
+    ``fallback_uncertain_to_predicted=True`` resolves them via ``predicted_category``.
     """
     raw = _to_plain_mapping(item)
     item_id = _to_str_id(raw.get("id") or raw.get("item_id"))
     category = str(raw.get("category") or "").strip()
+
+    attrs = raw.get("attributes")
+    attributes = dict(attrs) if isinstance(attrs, Mapping) else {}
+
+    if category.lower() == "uncertain":
+        if fallback_uncertain_to_predicted:
+            predicted_cat = str(
+                raw.get("predicted_category")
+                or attributes.get("predicted_category")
+                or ""
+            ).strip()
+            if predicted_cat and predicted_cat.lower() != "uncertain":
+                category = predicted_cat
+            else:
+                category = "uncertain"
+        else:
+            category = "uncertain"
+
     if not item_id or not category:
         return None
 
@@ -167,16 +228,20 @@ def normalize_clothing_item(
         price_raw = raw.get("price_inr")
     price_inr = _to_float_price(price_raw, default=0.0)
 
-    attrs = raw.get("attributes")
-    attributes = dict(attrs) if isinstance(attrs, Mapping) else {}
+    raw_color = raw.get("color") if raw.get("color") is not None else raw.get("primary_color")
+    palette_names = (
+        raw.get("color_palette_names")
+        if raw.get("color_palette_names") is not None
+        else attributes.get("color_palette_names")
+    )
 
     return {
         "id": item_id,
         "user_id": user_id,
-        "name": str(raw.get("name") or "Unnamed Item").strip() or "Unnamed Item",
+        "name": str(raw.get("name") or raw.get("item_name") or "Unnamed Item").strip() or "Unnamed Item",
         "category": category,
         "subcategory": raw.get("subcategory") if raw.get("subcategory") is not None else raw.get("sub_category"),
-        "color": raw.get("color") if raw.get("color") is not None else raw.get("primary_color"),
+        "color": _normalize_color(raw_color, palette_names=palette_names),
         "brand": raw.get("brand"),
         "size": raw.get("size"),
         "season": _normalize_season(
@@ -382,6 +447,7 @@ def recommend_outfits_from_records(
     top_k: int = 3,
     reference_time: datetime | str | None = None,
     weights: Mapping[str, float] | None = None,
+    fallback_uncertain_to_predicted: bool = False,
 ) -> list[dict[str, Any]]:
     """Recommend Top-K outfits from backend-like wardrobe items and wear logs."""
     if top_k < 1:
@@ -393,7 +459,14 @@ def recommend_outfits_from_records(
     norm_items = [
         normalized
         for raw in items
-        if (normalized := normalize_clothing_item(raw, default_user_id=default_user_id)) is not None
+        if (
+            normalized := normalize_clothing_item(
+                raw,
+                default_user_id=default_user_id,
+                fallback_uncertain_to_predicted=fallback_uncertain_to_predicted,
+            )
+        )
+        is not None
         and not normalized["is_archived"]
     ]
     if not norm_items:
@@ -529,3 +602,172 @@ def predict_usage_from_records(
     result["model_source"] = model_source
     result["is_synthetic"] = False
     return result
+
+
+def _role_bucket_for_mvp(mvp_category: str | None) -> str | None:
+    """Map an MVP category to its candidate-generation role bucket."""
+    if mvp_category in {"shirt", "T-shirt"}:
+        return "top"
+    if mvp_category in {"jeans", "trousers", "skirt"}:
+        return "bottom"
+    if mvp_category == "dress":
+        return "dress"
+    if mvp_category == "jacket":
+        return "outerwear"
+    if mvp_category == "shoes":
+        return "shoes"
+    if mvp_category == "accessories":
+        return "accessories"
+    return None
+
+
+def score_purchase_compatibility(
+    candidate_item: Any,
+    wardrobe_items: Sequence[Any],
+    *,
+    wear_logs: Sequence[Any] | None = None,
+    outfit_items: Mapping[Any, Sequence[Any]] | None = None,
+    user: Any | None = None,
+    occasion: str | None = "casual",
+    season: str | None = None,
+    weather_condition: str | None = None,
+    temperature_c: float | None = None,
+    top_k: int = 3,
+    reference_time: datetime | str | None = None,
+    weights: Mapping[str, float] | None = None,
+    fallback_uncertain_to_predicted: bool = False,
+) -> dict[str, Any]:
+    """Score how well a prospective purchase integrates with an existing wardrobe.
+
+    Returns ``compatibility_score`` (0.0-1.0 float) and ``top_matching_outfits``
+    so backend can populate ``PurchaseCheck.compatibility_score`` alongside
+    Member 3's visual redundancy check.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be at least 1.")
+
+    norm_user = normalize_user_record(user)
+    default_user_id = norm_user["id"] if norm_user else None
+
+    norm_wardrobe = [
+        normalized
+        for raw in wardrobe_items
+        if (
+            normalized := normalize_clothing_item(
+                raw,
+                default_user_id=default_user_id,
+                fallback_uncertain_to_predicted=fallback_uncertain_to_predicted,
+            )
+        )
+        is not None
+        and not normalized["is_archived"]
+    ]
+    existing_ids = {item["id"] for item in norm_wardrobe}
+
+    raw_candidate = _to_plain_mapping(candidate_item)
+    if not _to_str_id(raw_candidate.get("id") or raw_candidate.get("item_id")):
+        cand_id = "purchase_candidate"
+        while cand_id in existing_ids:
+            cand_id = f"purchase_candidate_{uuid.uuid4().hex[:6]}"
+        raw_candidate["id"] = cand_id
+    if "price" in raw_candidate and "purchase_price" not in raw_candidate and "price_inr" not in raw_candidate:
+        raw_candidate["purchase_price"] = raw_candidate["price"]
+
+    norm_candidate = normalize_clothing_item(
+        raw_candidate,
+        default_user_id=default_user_id,
+        fallback_uncertain_to_predicted=fallback_uncertain_to_predicted,
+    )
+
+    if norm_candidate is None or not norm_wardrobe:
+        return {
+            "compatibility_score": 0.0,
+            "top_matching_outfits": [],
+            "matching_outfit_count": 0,
+            "candidate_item": norm_candidate,
+            "is_synthetic": False,
+        }
+
+    cand_role = _role_bucket_for_mvp(normalize_mvp_category(norm_candidate))
+    if cand_role is None:
+        return {
+            "compatibility_score": 0.0,
+            "top_matching_outfits": [],
+            "matching_outfit_count": 0,
+            "candidate_item": norm_candidate,
+            "is_synthetic": False,
+        }
+
+    # Keep only wardrobe items that can co-occur with the candidate (excluding other items in its role)
+    # so candidate_item is never crowded out of max_candidates by existing closet combinations.
+    cand_id = norm_candidate["id"]
+    if cand_role in {"top", "bottom"}:
+        filtered_wardrobe = [
+            it
+            for it in norm_wardrobe
+            if it["id"] != cand_id
+            and _role_bucket_for_mvp(normalize_mvp_category(it)) not in {cand_role, "dress"}
+        ]
+    elif cand_role == "dress":
+        filtered_wardrobe = [
+            it
+            for it in norm_wardrobe
+            if it["id"] != cand_id
+            and _role_bucket_for_mvp(normalize_mvp_category(it)) not in {"top", "bottom", "dress"}
+        ]
+    else:
+        filtered_wardrobe = [
+            it
+            for it in norm_wardrobe
+            if it["id"] != cand_id
+            and _role_bucket_for_mvp(normalize_mvp_category(it)) != cand_role
+        ]
+
+    engine_items = _as_engine_copies([norm_candidate, *filtered_wardrobe])
+    all_candidates = generate_candidate_outfits(engine_items, max_candidates=1000)
+    matching_candidates = [c for c in all_candidates if cand_id in c["item_ids"]]
+
+    if not matching_candidates:
+        return {
+            "compatibility_score": 0.0,
+            "top_matching_outfits": [],
+            "matching_outfit_count": 0,
+            "candidate_item": norm_candidate,
+            "is_synthetic": False,
+        }
+
+    norm_logs = (
+        normalize_wear_logs(
+            wear_logs,
+            outfit_items=outfit_items,
+            default_user_id=default_user_id,
+        )
+        if wear_logs is not None
+        else None
+    )
+    engine_wardrobe = _as_engine_copies([norm_candidate, *norm_wardrobe])
+    engine_logs = _as_engine_copies(norm_logs) if norm_logs is not None else None
+
+    ranked = score_candidates(
+        matching_candidates,
+        user=norm_user,
+        wardrobe_items=engine_wardrobe,
+        wear_logs=engine_logs,
+        occasion=occasion,
+        season=season,
+        weather_condition=weather_condition,
+        temperature_c=temperature_c,
+        reference_time=reference_time,
+        weights=weights,
+    )
+
+    top_matches = [_restore_live_provenance_in_outfit(entry) for entry in ranked[:top_k]]
+    compat_score = round(sum(o["score"] for o in top_matches) / len(top_matches), 4)
+
+    return {
+        "compatibility_score": max(0.0, min(1.0, compat_score)),
+        "top_matching_outfits": top_matches,
+        "matching_outfit_count": len(ranked),
+        "candidate_item": norm_candidate,
+        "is_synthetic": False,
+    }

@@ -20,11 +20,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ml.recommender.scorer import (  # noqa: E402
+    _color_pair_score,
+    _infer_formality,
+    score_compatibility,
+)
 from ml.service import (  # noqa: E402
+    _normalize_color,
     normalize_clothing_item,
     normalize_wear_logs,
     predict_usage_from_records,
     recommend_outfits_from_records,
+    score_purchase_compatibility,
 )
 
 
@@ -353,6 +360,169 @@ def test_empty_and_invalid_wardrobes() -> str:
     return "empty/invalid/incomplete wardrobes returned [] cleanly"
 
 
+def test_member3_color_normalization_and_scorer_alignment() -> str:
+    """Case 6: Verify Member 3 BASIC_COLORS_RGB normalization and scorer color consistency."""
+    assert _normalize_color("off-white") == "ivory"
+    assert _normalize_color("Off White") == "ivory"
+    assert _normalize_color("light gray") == "gray"
+    assert _normalize_color("light grey") == "gray"
+    assert _normalize_color("maroon") == "burgundy"
+    assert _normalize_color("light blue") == "light_blue"
+    assert _normalize_color("unknown") is None
+    assert _normalize_color("") is None
+
+    # Fallback to color_palette_names when primary color is missing or unknown
+    vision_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Vision Shirt",
+            "category": "shirt",
+            "primary_color": "unknown",
+            "color_palette_names": ["unknown", "off-white", "navy"],
+        }
+    )
+    assert vision_item is not None and vision_item["color"] == "ivory"
+
+    attr_palette_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Palette Trousers",
+            "category": "trousers",
+            "color": None,
+            "attributes": {"color_palette_names": ["light gray", "charcoal"]},
+        }
+    )
+    assert attr_palette_item is not None and attr_palette_item["color"] == "gray"
+
+    # Direct scorer alignment for raw Member 3 strings and clashing maroon+orange
+    assert _color_pair_score("off-white", "navy") == 0.94
+    assert _color_pair_score("light gray", "red") == 0.88
+    assert _color_pair_score("maroon", "orange") == 0.25
+
+    compat = score_compatibility(
+        {
+            "items": [
+                {"id": "1", "category": "shirt", "color": "off-white"},
+                {"id": "2", "category": "trousers", "color": "light gray"},
+            ]
+        }
+    )
+    assert compat > 0.85, f"Expected high neutral/formality compatibility, got {compat}"
+    return "off-white->ivory, light gray->gray, maroon->burgundy, palette fallback & scorer verified"
+
+
+def test_uncertain_category_and_missing_subcategory_formality() -> str:
+    """Case 7: Verify 'uncertain' default vs fallback flag and missing-subcategory formality."""
+    uid = uuid.uuid4()
+    uncertain_item = {
+        "id": uuid.uuid4(),
+        "user_id": uid,
+        "name": "Ambiguous Top",
+        "category": "uncertain",
+        "predicted_category": "shirt",
+        "color": "off-white",
+    }
+    bottom_item = {
+        "id": uuid.uuid4(),
+        "user_id": uid,
+        "name": "Vision Trousers",
+        "category": "trousers",
+        "subcategory": None,
+        "color": "light gray",
+    }
+
+    norm_default = normalize_clothing_item(uncertain_item)
+    assert norm_default is not None and norm_default["category"] == "uncertain"
+
+    # Default keeps 'uncertain' unroutable -> no outfits can be formed with only uncertain + trousers
+    assert recommend_outfits_from_records([uncertain_item, bottom_item], []) == []
+
+    # Opt-in fallback resolves via predicted_category (or attributes["predicted_category"])
+    norm_fallback = normalize_clothing_item(uncertain_item, fallback_uncertain_to_predicted=True)
+    assert norm_fallback is not None and norm_fallback["category"] == "shirt"
+
+    attr_uncertain = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Attr Predicted",
+            "category": "uncertain",
+            "attributes": {"predicted_category": "T-shirt"},
+        },
+        fallback_uncertain_to_predicted=True,
+    )
+    assert attr_uncertain is not None and attr_uncertain["category"] == "T-shirt"
+
+    recs = recommend_outfits_from_records(
+        [uncertain_item, bottom_item],
+        [],
+        fallback_uncertain_to_predicted=True,
+    )
+    assert len(recs) == 1 and recs[0]["is_synthetic"] is False
+
+    # Missing subcategory formality inference for Member 3 MVP categories
+    assert _infer_formality({"category": "shirt", "subcategory": None}) == "smart_casual"
+    assert _infer_formality({"category": "trousers", "subcategory": None}) == "formal"
+    assert _infer_formality({"category": "bottoms", "subcategory": "chinos"}) == "smart_casual"
+    return "uncertain unroutable by default, fallback_uncertain_to_predicted & shirt/trousers formality verified"
+
+
+def test_score_purchase_compatibility() -> str:
+    """Case 8: Verify score_purchase_compatibility() on matching, clashing, and incomplete cases."""
+    user_id, items, wear_logs, outfit_items = _build_simulated_backend_fixture()
+
+    good_candidate = {
+        "item_name": "Off-White Oxford Shirt",
+        "category": "shirt",
+        "color": "off-white",
+        "price": Decimal("1899.00"),
+    }
+    good_res = score_purchase_compatibility(
+        good_candidate,
+        items,
+        wear_logs=wear_logs,
+        outfit_items=outfit_items,
+        user={"id": user_id},
+        occasion="work",
+        season="winter",
+        temperature_c=14.0,
+        top_k=3,
+    )
+    assert 0.0 < good_res["compatibility_score"] <= 1.0
+    assert 1 <= len(good_res["top_matching_outfits"]) <= 3
+    assert good_res["is_synthetic"] is False
+    cand_id = good_res["candidate_item"]["id"]
+    for outfit in good_res["top_matching_outfits"]:
+        assert outfit["is_synthetic"] is False
+        assert cand_id in outfit["item_ids"]
+
+    # Optional layer (jacket) candidate should also match outfits
+    jacket_res = score_purchase_compatibility(
+        {"item_name": "Light Gray Jacket", "category": "jacket", "color": "light gray"},
+        items,
+        occasion="work",
+        season="winter",
+        temperature_c=10.0,
+    )
+    assert jacket_res["compatibility_score"] > 0.0
+    assert jacket_res["matching_outfit_count"] > 0
+
+    # Empty wardrobe or unroutable 'uncertain' candidate returns 0.0 cleanly
+    empty_res = score_purchase_compatibility(good_candidate, [])
+    assert empty_res["compatibility_score"] == 0.0 and empty_res["top_matching_outfits"] == []
+
+    uncertain_res = score_purchase_compatibility(
+        {"item_name": "Unclear Item", "category": "uncertain", "predicted_category": "shirt"},
+        items,
+    )
+    assert uncertain_res["compatibility_score"] == 0.0 and uncertain_res["top_matching_outfits"] == []
+
+    return (
+        f"shirt_compat={good_res['compatibility_score']:.4f} "
+        f"(matches={good_res['matching_outfit_count']}), "
+        f"jacket_compat={jacket_res['compatibility_score']:.4f}"
+    )
+
+
 def run_all_tests() -> int:
     """Run all adapter tests and print PASS/FAIL summary."""
     tests: list[tuple[str, Callable[[], str]]] = [
@@ -361,6 +531,9 @@ def run_all_tests() -> int:
         ("3. predict_usage_from_records (ML & baseline)", test_predict_usage_ml_and_baseline_modes),
         ("4. Cold-start user minimum-history guard", test_cold_start_user_guard),
         ("5. Empty / invalid / incomplete wardrobes", test_empty_and_invalid_wardrobes),
+        ("6. Member 3 color normalization & scorer alignment", test_member3_color_normalization_and_scorer_alignment),
+        ("7. Uncertain category & missing-subcategory formality", test_uncertain_category_and_missing_subcategory_formality),
+        ("8. score_purchase_compatibility", test_score_purchase_compatibility),
     ]
 
     passed = 0
