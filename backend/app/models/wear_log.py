@@ -46,7 +46,7 @@ class WearLog(TimestampMixin, Base):
     )
     outfit_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("outfits.id", ondelete="SET NULL"),
+        ForeignKey("outfits.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )

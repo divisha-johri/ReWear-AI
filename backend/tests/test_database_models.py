@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
@@ -275,6 +275,54 @@ class DatabaseArchitectureTests(unittest.TestCase):
 
             remaining_items = db.scalars(select(ClothingItem)).all()
             self.assertEqual(remaining_items, [])
+
+    def test_deleting_outfit_cascades_wear_logs_and_enforces_target_constraint(self) -> None:
+        with self.SessionLocal() as db:
+            user = User(email="outfit-cascade@example.com")
+            db.add(user)
+            db.flush()
+
+            item = ClothingItem(user_id=user.id, name="Denim Jacket", category="outerwear")
+            outfit = Outfit(user_id=user.id, name="Weekend Layers")
+            db.add_all([item, outfit])
+            db.flush()
+
+            outfit_only_log = WearLog(user_id=user.id, outfit_id=outfit.id)
+            combined_log = WearLog(user_id=user.id, outfit_id=outfit.id, clothing_item_id=item.id)
+            item_only_log = WearLog(user_id=user.id, clothing_item_id=item.id)
+            db.add_all([outfit_only_log, combined_log, item_only_log])
+            db.commit()
+
+            outfit_id = outfit.id
+            item_only_log_id = item_only_log.id
+
+        # Delete the outfit in a fresh session (relying on DB ON DELETE CASCADE)
+        with self.SessionLocal() as db:
+            persisted_outfit = db.get(Outfit, outfit_id)
+            self.assertIsNotNone(persisted_outfit)
+            db.delete(persisted_outfit)
+            db.commit()
+
+            remaining_logs = db.scalars(select(WearLog)).all()
+            self.assertEqual([log.id for log in remaining_logs], [item_only_log_id])
+
+            # CheckConstraint target_present must still reject logs with neither target
+            db.add(WearLog(user_id=remaining_logs[0].user_id))
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Verify SQL-level ON DELETE CASCADE when deleting an outfit directly
+            outfit2 = Outfit(user_id=remaining_logs[0].user_id, name="Direct SQL Cascade")
+            db.add(outfit2)
+            db.flush()
+            db.add(WearLog(user_id=remaining_logs[0].user_id, outfit_id=outfit2.id))
+            db.commit()
+
+            db.execute(delete(Outfit).where(Outfit.id == outfit2.id))
+            db.commit()
+            remaining_after_sql_delete = db.scalars(select(WearLog)).all()
+            self.assertEqual([log.id for log in remaining_after_sql_delete], [item_only_log_id])
 
     def test_pydantic_update_and_validation_schemas(self) -> None:
         with self.assertRaises(ValidationError):
