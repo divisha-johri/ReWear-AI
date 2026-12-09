@@ -27,6 +27,7 @@ from ml.classifier import GarmentClassifier  # noqa: E402
 from ml.color_extractor import extract_dominant_colors  # noqa: E402
 from ml.config import (  # noqa: E402
     BASIC_COLORS_RGB,
+    CONFIDENCE_THRESHOLD,
     MVP_CATEGORIES,
     SIMILARITY_THRESHOLD,
     UNCERTAINTY_THRESHOLD,
@@ -90,7 +91,8 @@ def test_config_locked_categories_and_thresholds() -> None:
         "accessories",
     ]
     assert len(MVP_CATEGORIES) == 9
-    assert UNCERTAINTY_THRESHOLD == pytest.approx(0.60)
+    assert UNCERTAINTY_THRESHOLD == pytest.approx(0.40)
+    assert CONFIDENCE_THRESHOLD == pytest.approx(UNCERTAINTY_THRESHOLD)
     assert SIMILARITY_THRESHOLD == pytest.approx(0.82)
     assert len(BASIC_COLORS_RGB) >= 10
 
@@ -171,7 +173,7 @@ def test_classifier_trained_weights_output_and_uncertain_fallback(backbone: str)
     )
     assert classifier.has_trained_head is True
 
-    # Uniform synthetic input should yield low confidence (< 0.60) -> "uncertain".
+    # Uniform synthetic input should yield low confidence (< 0.40) -> "uncertain".
     sample_img = _make_rgb_image((120, 120, 120), size=(224, 224))
     result = classifier.predict(sample_img, top_k=3)
 
@@ -200,17 +202,26 @@ def test_classifier_uncertainty_threshold_boundary() -> None:
     classifier = GarmentClassifier(backbone="mobilenet_v3_large", pretrained=False)
     sample_img = _make_rgb_image((30, 60, 120), size=(224, 224))
 
-    # Flat logits -> softmax = 1/9 (~0.1111 < 0.60) -> must fall back to "uncertain".
+    # Flat logits -> softmax = 1/9 (~0.1111 < 0.40) -> must fall back to "uncertain".
     classifier.model = _FixedLogitModel([0.0] * len(MVP_CATEGORIES))
     low_conf = classifier.predict(sample_img)
     assert low_conf["confidence"] < UNCERTAINTY_THRESHOLD
     assert low_conf["is_uncertain"] is True
     assert low_conf["category"] == "uncertain"
 
-    # Strong logit on index 2 ("jeans") -> softmax > 0.60 -> must return "jeans".
-    confident_logits = [0.0] * len(MVP_CATEGORIES)
-    confident_logits[2] = 5.0
-    classifier.model = _FixedLogitModel(confident_logits)
+    # Tight boundary just below threshold (~0.38 < 0.40) -> still "uncertain".
+    below_logits = [0.0] * len(MVP_CATEGORIES)
+    below_logits[2] = math.log(8 * 0.38 / 0.62)
+    classifier.model = _FixedLogitModel(below_logits)
+    below_conf = classifier.predict(sample_img)
+    assert below_conf["confidence"] == pytest.approx(0.38, abs=1e-3)
+    assert below_conf["is_uncertain"] is True
+    assert below_conf["category"] == "uncertain"
+
+    # Tight boundary just above threshold (~0.42 >= 0.40) on "jeans" -> must return "jeans".
+    above_logits = [0.0] * len(MVP_CATEGORIES)
+    above_logits[2] = math.log(8 * 0.42 / 0.58)
+    classifier.model = _FixedLogitModel(above_logits)
     high_conf = classifier.predict(sample_img)
     assert high_conf["confidence"] >= UNCERTAINTY_THRESHOLD
     assert high_conf["is_uncertain"] is False
