@@ -28,14 +28,32 @@ class UsagePrediction {
   }
 
   factory UsagePrediction.fromJson(Map<String, dynamic> json) {
+    final rawCurrentCpw =
+        json['current_cost_per_wear'] ??
+        json['currentCPW'] ??
+        json['currentCostPerWear'];
+    final rawPredictedCpw =
+        json['predicted_cost_per_wear_30_days'] ??
+        json['predicted_cost_per_wear'] ??
+        json['predictedCPW'] ??
+        json['predictedCostPerWear30Days'];
+    final rawTotalWears = json['total_wears'] ?? json['totalWears'];
+    final rawPredictedWears = json['predicted_wears'] ?? json['predictedWears'];
+
     return UsagePrediction(
       status: (json['status'] ?? 'not_enough_data').toString(),
-      currentCostPerWear:
-          (json['current_cost_per_wear'] as num?)?.toDouble() ?? 0.0,
-      predictedCostPerWear30Days:
-          (json['predicted_cost_per_wear_30_days'] as num?)?.toDouble() ?? 0.0,
-      totalWears: (json['total_wears'] as num?)?.toInt() ?? 0,
-      predictedWears: (json['predicted_wears'] as num?)?.toInt() ?? 0,
+      currentCostPerWear: rawCurrentCpw is num
+          ? rawCurrentCpw.toDouble()
+          : double.tryParse(rawCurrentCpw?.toString() ?? '') ?? 0.0,
+      predictedCostPerWear30Days: rawPredictedCpw is num
+          ? rawPredictedCpw.toDouble()
+          : double.tryParse(rawPredictedCpw?.toString() ?? '') ?? 0.0,
+      totalWears: rawTotalWears is num
+          ? rawTotalWears.toInt()
+          : int.tryParse(rawTotalWears?.toString() ?? '') ?? 0,
+      predictedWears: rawPredictedWears is num
+          ? rawPredictedWears.toInt()
+          : int.tryParse(rawPredictedWears?.toString() ?? '') ?? 0,
       message: (json['message'] ?? '').toString(),
     );
   }

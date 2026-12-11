@@ -19,20 +19,29 @@ class PurchaseCheckResult {
   factory PurchaseCheckResult.fromJson(
     Map<String, dynamic> json,
   ) {
+    final rawRedundancy =
+        json['redundancy_score'] ?? json['redundancyScore'];
+    final rawCompatibility =
+        json['compatibility_score'] ?? json['compatibilityScore'];
+    final rawSimilar =
+        (json['similar_items'] ??
+                json['similarItems'] ??
+                json['matching_item_ids'])
+            as List<dynamic>?;
+
     return PurchaseCheckResult(
-      redundancyScore:
-          (json['redundancy_score'] as num?)?.toDouble() ?? 0.0,
+      redundancyScore: rawRedundancy is num
+          ? rawRedundancy.toDouble()
+          : double.tryParse(rawRedundancy?.toString() ?? '') ?? 0.0,
       verdict: (json['verdict'] ?? 'Unknown').toString(),
-      compatibilityScore:
-          (json['compatibility_score'] as num?)?.toDouble() ?? 0.0,
-      explanation: (json['explanation'] ?? '').toString(),
+      compatibilityScore: rawCompatibility is num
+          ? rawCompatibility.toDouble()
+          : double.tryParse(rawCompatibility?.toString() ?? '') ?? 0.0,
+      explanation:
+          (json['explanation'] ?? json['analysis_summary'] ?? '').toString(),
       similarItems:
-          (json['similar_items'] as List<dynamic>?)
-                  ?.map((item) => item.toString())
-                  .toList() ??
-              [],
-      recommendation:
-          (json['recommendation'] ?? '').toString(),
+          rawSimilar?.map((item) => item.toString()).toList() ?? const [],
+      recommendation: (json['recommendation'] ?? '').toString(),
     );
   }
 

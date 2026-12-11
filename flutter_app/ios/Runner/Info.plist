@@ -24,6 +24,10 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSCameraUsageDescription</key>
+	<string>ReWear AI needs camera access to capture photos of your clothing items.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>ReWear AI needs photo library access to select clothing photos from your gallery.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
