@@ -1,11 +1,14 @@
 import os
 import secrets
 import unittest
+import uuid
 from collections.abc import Generator
 from datetime import datetime, timezone
+from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -15,6 +18,14 @@ from app.core.rate_limit import limiter
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
+from app.models.clothing_item import ClothingItem
+from app.models.user import User
+from app.models.wear_log import WearLog
+from app.services.wear_tracking import (
+    _build_locked_items_query,
+    _supports_row_locking,
+    sync_clothing_items_wear_stats,
+)
 
 
 class OutfitsAndWearLogsTests(unittest.TestCase):
@@ -531,3 +542,106 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
             returned_worn_at = returned_worn_at.replace(tzinfo=timezone.utc)
         self.assertGreaterEqual(returned_worn_at, before_create.replace(microsecond=0))
         self.assertLessEqual(returned_worn_at, after_create)
+
+    def test_wear_stat_sync_uses_ordered_for_update_on_postgresql_and_works_on_sqlite(self) -> None:
+        user_id = uuid.uuid4()
+        smaller_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+        larger_id = uuid.UUID("00000000-0000-0000-0000-000000000002")
+
+        # SQLite test session disables FOR UPDATE while PostgreSQL dialect enables it
+        with self.SessionLocal() as sqlite_db:
+            self.assertFalse(_supports_row_locking(sqlite_db))
+            sqlite_stmt = _build_locked_items_query(
+                user_id=user_id,
+                ordered_item_ids=[smaller_id, larger_id],
+                use_for_update=False,
+            )
+            sqlite_sql = str(sqlite_stmt.compile(dialect=sqlite.dialect()))
+            self.assertIn("ORDER BY clothing_items.id ASC", sqlite_sql)
+            self.assertNotIn("FOR UPDATE", sqlite_sql)
+
+        # PostgreSQL dialect emits ordered SELECT ... FOR UPDATE before WearLog read
+        pg_bind = MagicMock()
+        pg_bind.dialect = postgresql.dialect()
+        pg_db = MagicMock(spec=Session)
+        pg_db.get_bind.return_value = pg_bind
+        self.assertTrue(_supports_row_locking(pg_db))
+
+        mock_item = MagicMock(spec=ClothingItem, id=smaller_id)
+        pg_db.scalars.return_value.all.return_value = [mock_item]
+        pg_db.execute.return_value.all.return_value = []
+
+        # Pass IDs in reverse order to verify deterministic lock ordering
+        sync_clothing_items_wear_stats(pg_db, user_id=user_id, item_ids=[larger_id, smaller_id])
+
+        pg_db.scalars.assert_called_once()
+        pg_db.execute.assert_called_once()
+        locked_stmt = pg_db.scalars.call_args.args[0]
+        self.assertTrue(locked_stmt.get_execution_options().get("populate_existing"))
+        pg_sql = str(locked_stmt.compile(dialect=postgresql.dialect()))
+        self.assertIn("ORDER BY clothing_items.id ASC", pg_sql)
+        self.assertTrue(pg_sql.rstrip().endswith("FOR NO KEY UPDATE"))
+
+        in_values = locked_stmt.compile(dialect=postgresql.dialect()).params["id_1"]
+        self.assertEqual(in_values, [smaller_id, larger_id])
+
+    def test_wear_stat_sync_transaction_rollback_and_cross_session_consistency(self) -> None:
+        with self.SessionLocal() as setup_db:
+            user = User(email="concurrency@example.com", password_hash="dummy-test-hash")
+            setup_db.add(user)
+            setup_db.flush()
+            item = ClothingItem(user_id=user.id, name="Oxford Shirt", category="tops")
+            setup_db.add(item)
+            setup_db.commit()
+            user_id = user.id
+            item_id = item.id
+
+        t1 = datetime(2026, 7, 1, 9, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 7, 5, 18, 0, tzinfo=timezone.utc)
+
+        # 1. Rolled-back transaction must leave wear_count and last_worn_at untouched
+        with self.SessionLocal() as db_rollback:
+            db_rollback.add(WearLog(user_id=user_id, clothing_item_id=item_id, worn_at=t1))
+            db_rollback.flush()
+            sync_clothing_items_wear_stats(db_rollback, user_id=user_id, item_ids=[item_id])
+            db_rollback.rollback()
+
+        with self.SessionLocal() as verify_db:
+            clean_item = verify_db.scalar(select(ClothingItem).where(ClothingItem.id == item_id))
+            assert clean_item is not None
+            self.assertEqual(clean_item.wear_count, 0)
+            self.assertIsNone(clean_item.last_worn_at)
+
+        # 2. Session A caches item in identity map; Session B commits a wear log;
+        #    Session A adds another wear log and syncs -> populate_existing reconciles both logs.
+        session_a = self.SessionLocal()
+        try:
+            cached_item = session_a.scalar(select(ClothingItem).where(ClothingItem.id == item_id))
+            assert cached_item is not None
+            self.assertEqual(cached_item.wear_count, 0)
+
+            with self.SessionLocal() as session_b:
+                session_b.add(WearLog(user_id=user_id, clothing_item_id=item_id, worn_at=t2))
+                session_b.flush()
+                sync_clothing_items_wear_stats(session_b, user_id=user_id, item_ids=[item_id])
+                session_b.commit()
+
+            session_a.add(WearLog(user_id=user_id, clothing_item_id=item_id, worn_at=t1))
+            session_a.flush()
+            sync_clothing_items_wear_stats(session_a, user_id=user_id, item_ids=[item_id])
+            session_a.commit()
+        finally:
+            session_a.close()
+
+        with self.SessionLocal() as final_db:
+            refreshed = final_db.scalar(select(ClothingItem).where(ClothingItem.id == item_id))
+            assert refreshed is not None
+            self.assertEqual(refreshed.wear_count, 2)
+            self.assertIsNotNone(refreshed.last_worn_at)
+            assert refreshed.last_worn_at is not None
+            last_worn = (
+                refreshed.last_worn_at.replace(tzinfo=timezone.utc)
+                if refreshed.last_worn_at.tzinfo is None
+                else refreshed.last_worn_at.astimezone(timezone.utc)
+            )
+            self.assertEqual(last_worn, t2)

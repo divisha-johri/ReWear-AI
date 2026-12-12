@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.base import utc_now
@@ -45,6 +45,37 @@ def get_affected_clothing_item_ids(
     return affected
 
 
+def _supports_row_locking(db: Session) -> bool:
+    """Return True when the bound dialect supports SELECT ... FOR UPDATE."""
+    bind = db.get_bind()
+    if bind is None:
+        return False
+    return bind.dialect.name != "sqlite"
+
+
+def _build_locked_items_query(
+    *,
+    user_id: uuid.UUID,
+    ordered_item_ids: list[uuid.UUID],
+    use_for_update: bool,
+) -> Select[tuple[ClothingItem]]:
+    """Build deterministic ClothingItem query ordered by ID to prevent lock-order deadlocks."""
+    stmt = (
+        select(ClothingItem)
+        .where(
+            ClothingItem.user_id == user_id,
+            ClothingItem.id.in_(ordered_item_ids),
+        )
+        .order_by(ClothingItem.id.asc())
+        .execution_options(populate_existing=True)
+    )
+    if use_for_update:
+        # Use FOR NO KEY UPDATE so concurrent child WearLog/OutfitItem inserts (which take
+        # FOR KEY SHARE on clothing_items) do not deadlock, while sync updates still serialize.
+        stmt = stmt.with_for_update(key_share=True)
+    return stmt
+
+
 def sync_clothing_items_wear_stats(
     db: Session,
     *,
@@ -52,21 +83,22 @@ def sync_clothing_items_wear_stats(
     item_ids: Iterable[uuid.UUID],
 ) -> None:
     """Recompute wear_count and last_worn_at from WearLog records for the given items."""
-    target_ids = set(item_ids)
-    if not target_ids:
+    ordered_ids = sorted(set(item_ids))
+    if not ordered_ids:
         return
 
-    items = list(
-        db.scalars(
-            select(ClothingItem).where(
-                ClothingItem.user_id == user_id,
-                ClothingItem.id.in_(target_ids),
-            )
-        ).all()
+    # Lock target ClothingItem rows in deterministic ID order before reading WearLog rows
+    # so concurrent transactions under PostgreSQL READ COMMITTED serialize updates cleanly.
+    items_stmt = _build_locked_items_query(
+        user_id=user_id,
+        ordered_item_ids=ordered_ids,
+        use_for_update=_supports_row_locking(db),
     )
+    items = list(db.scalars(items_stmt).all())
     if not items:
         return
 
+    target_ids = set(ordered_ids)
     rows = db.execute(
         select(
             WearLog.id,
@@ -81,8 +113,8 @@ def sync_clothing_items_wear_stats(
         .where(
             WearLog.user_id == user_id,
             or_(
-                WearLog.clothing_item_id.in_(target_ids),
-                OutfitItem.clothing_item_id.in_(target_ids),
+                WearLog.clothing_item_id.in_(ordered_ids),
+                OutfitItem.clothing_item_id.in_(ordered_ids),
             ),
         )
     ).all()
