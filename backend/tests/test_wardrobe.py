@@ -2,6 +2,7 @@ import os
 import secrets
 import tempfile
 import unittest
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +20,7 @@ from app.core.rate_limit import limiter
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
+from app.models.clothing_item import ClothingItem
 from app.services.storage import LocalPrivateStorage
 
 # Minimal valid image headers/signatures for magic-byte validation tests
@@ -111,6 +113,13 @@ class WardrobeApiTests(unittest.TestCase):
         token = login.json()["access_token"]
         return user_id, {"Authorization": f"Bearer {token}"}
 
+    def _set_item_image_url_in_db(self, item_id: str, value: str | None) -> None:
+        with self.SessionLocal() as db:
+            db_item = db.get(ClothingItem, uuid.UUID(item_id))
+            assert db_item is not None
+            db_item.image_url = value
+            db.commit()
+
     def test_add_get_update_delete_clothing_item(self) -> None:
         alice_id, alice_headers = self._register_and_login("alice@example.com", "Alice")
         bob_id, _ = self._register_and_login("bob@example.com", "Bob")
@@ -166,6 +175,59 @@ class WardrobeApiTests(unittest.TestCase):
         self.assertEqual(updated["color"], "tan")
         self.assertEqual(updated["brand"], "COS")
         self.assertEqual(updated["attributes"], {"fit": "tailored"})
+
+        # Disallowed or spoofed server-managed image_url schemes rejected with 422
+        for bad_url in (
+            "local://users/123/items/456/fake.png",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:image/png;base64,AAAA",
+            "/relative/path.png",
+            "https://",
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/wardrobe/items",
+                    headers=alice_headers,
+                    json={"name": "Bad URL", "category": "tops", "image_url": bad_url},
+                ).status_code,
+                422,
+            )
+            self.assertEqual(
+                self.client.patch(
+                    f"/wardrobe/items/{item_id}",
+                    headers=alice_headers,
+                    json={"image_url": bad_url},
+                ).status_code,
+                422,
+            )
+
+        # Whitespace-only required name/category rejected with 422; valid padded strings stripped
+        for bad_payload in (
+            {"name": "   ", "category": "tops"},
+            {"name": "Shirt", "category": "  \t "},
+        ):
+            self.assertEqual(
+                self.client.post("/wardrobe/items", headers=alice_headers, json=bad_payload).status_code,
+                422,
+            )
+        for bad_patch in ({"name": "   "}, {"category": "   "}):
+            self.assertEqual(
+                self.client.patch(
+                    f"/wardrobe/items/{item_id}",
+                    headers=alice_headers,
+                    json=bad_patch,
+                ).status_code,
+                422,
+            )
+        trimmed = self.client.patch(
+            f"/wardrobe/items/{item_id}",
+            headers=alice_headers,
+            json={"name": "  Trimmed Coat  ", "category": "  outerwear  "},
+        )
+        self.assertEqual(trimmed.status_code, 200)
+        self.assertEqual(trimmed.json()["name"], "Trimmed Coat")
+        self.assertEqual(trimmed.json()["category"], "outerwear")
 
         # Delete item
         del_res = self.client.delete(f"/wardrobe/items/{item_id}", headers=alice_headers)
@@ -561,14 +623,7 @@ class WardrobeApiTests(unittest.TestCase):
             "https://cdn.example.com/external.png",
             bob_ref,
         ):
-            self.assertEqual(
-                self.client.patch(
-                    f"/wardrobe/items/{item_id}",
-                    headers=alice_headers,
-                    json={"image_url": bad_ref},
-                ).status_code,
-                200,
-            )
+            self._set_item_image_url_in_db(item_id, bad_ref)
             bad_res = self.client.get(
                 f"/wardrobe/items/{item_id}/image",
                 headers=alice_headers,
@@ -602,14 +657,7 @@ class WardrobeApiTests(unittest.TestCase):
             f"local://users/{alice_id}/items/{item_id}",
             f"local://users/{alice_id}/items/{item_id}/",
         ):
-            self.assertEqual(
-                self.client.patch(
-                    f"/wardrobe/items/{item_id}",
-                    headers=alice_headers,
-                    json={"image_url": dir_ref},
-                ).status_code,
-                200,
-            )
+            self._set_item_image_url_in_db(item_id, dir_ref)
             self.assertEqual(
                 self.client.get(f"/wardrobe/items/{item_id}/image", headers=alice_headers).status_code,
                 404,
@@ -618,13 +666,9 @@ class WardrobeApiTests(unittest.TestCase):
         # Symlink inside item folder pointing outside base_dir -> 404
         symlink_path = stored_path.parent / "escape.png"
         os.symlink(secret_file, symlink_path)
-        self.assertEqual(
-            self.client.patch(
-                f"/wardrobe/items/{item_id}",
-                headers=alice_headers,
-                json={"image_url": f"local://users/{alice_id}/items/{item_id}/escape.png"},
-            ).status_code,
-            200,
+        self._set_item_image_url_in_db(
+            item_id,
+            f"local://users/{alice_id}/items/{item_id}/escape.png",
         )
         symlink_res = self.client.get(
             f"/wardrobe/items/{item_id}/image",
@@ -696,13 +740,13 @@ class WardrobeApiTests(unittest.TestCase):
         self.assertEqual(no_img_patch.status_code, 200)
         self.assertTrue(path1.is_file())
 
-        # 2. PATCH with identical image_url keeps existing file intact
+        # 2. PATCH attempting to submit local:// directly returns 422 and keeps existing file intact
         same_img_patch = self.client.patch(
             f"/wardrobe/items/{item1_id}",
             headers=alice_headers,
             json={"image_url": ref1},
         )
-        self.assertEqual(same_img_patch.status_code, 200)
+        self.assertEqual(same_img_patch.status_code, 422)
         self.assertTrue(path1.is_file())
 
         # 3. Failed validation or DB commit failure preserves old file
@@ -761,7 +805,7 @@ class WardrobeApiTests(unittest.TestCase):
         self.assertEqual(ext_patch.json()["image_url"], "https://cdn.example.com/sweater.jpg")
         self.assertFalse(path2.exists())
 
-        # 6. Re-upload then PATCH to another local:// file in same item deletes old, preserves new
+        # 6. Storage-level cleanup with server-managed local:// replacement deletes old, preserves new
         upload3 = self.client.post(
             f"/wardrobe/items/{item1_id}/image",
             headers=alice_headers,
@@ -771,32 +815,19 @@ class WardrobeApiTests(unittest.TestCase):
         ref3 = upload3.json()["image_url"]
         path3 = self.storage.resolve_reference(ref3)
 
-        new_local_ref = self.storage.save_item_image(
-            user_id=alice_id,
-            item_id=item1_id,
-            data=VALID_JPEG_BYTES,
-            extension=".jpg",
-        )
-        new_local_path = self.storage.resolve_reference(new_local_ref)
-        swap_patch = self.client.patch(
-            f"/wardrobe/items/{item1_id}",
+        upload4 = self.client.post(
+            f"/wardrobe/items/{item1_id}/image",
             headers=alice_headers,
-            json={"image_url": new_local_ref},
+            files={"file": ("v4.jpg", VALID_JPEG_BYTES, "image/jpeg")},
         )
-        self.assertEqual(swap_patch.status_code, 200)
+        self.assertEqual(upload4.status_code, 200)
+        new_local_path = self.storage.resolve_reference(upload4.json()["image_url"])
         self.assertFalse(path3.exists())
         self.assertTrue(new_local_path.is_file())
 
         # 7. Clearing or replacing a cross-user or cross-item local:// ref must NEVER delete their file
         for foreign_ref in (ref_bob, ref_item2):
-            self.assertEqual(
-                self.client.patch(
-                    f"/wardrobe/items/{item1_id}",
-                    headers=alice_headers,
-                    json={"image_url": foreign_ref},
-                ).status_code,
-                200,
-            )
+            self._set_item_image_url_in_db(item1_id, foreign_ref)
             self.assertEqual(
                 self.client.patch(
                     f"/wardrobe/items/{item1_id}",
@@ -807,3 +838,23 @@ class WardrobeApiTests(unittest.TestCase):
             )
             self.assertTrue(path_bob.is_file())
             self.assertTrue(path_item2.is_file())
+
+        # 8. Post-commit OSError during storage cleanup logs warning and does not fail request with 500
+        upload5 = self.client.post(
+            f"/wardrobe/items/{item1_id}/image",
+            headers=alice_headers,
+            files={"file": ("v5.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(upload5.status_code, 200)
+        with (
+            patch.object(Path, "unlink", side_effect=PermissionError("locked")),
+            self.assertLogs("app.services.storage", level="WARNING") as log_ctx,
+        ):
+            clear_err_res = self.client.patch(
+                f"/wardrobe/items/{item1_id}",
+                headers=alice_headers,
+                json={"image_url": None},
+            )
+        self.assertEqual(clear_err_res.status_code, 200)
+        self.assertIsNone(clear_err_res.json()["image_url"])
+        self.assertTrue(any("Failed to remove private image file" in msg for msg in log_ctx.output))

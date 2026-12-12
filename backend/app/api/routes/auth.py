@@ -1,16 +1,26 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, get_storage_backend
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
 from app.core.security import create_access_token, hash_password, verify_password
 from app.db.session import get_db
+from app.models.clothing_item import ClothingItem
+from app.models.purchase_check import PurchaseCheck
 from app.models.user import User
-from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse
-from app.schemas.user import UserRead
+from app.schemas.auth import (
+    AccountDeleteRequest,
+    ChangePasswordRequest,
+    LoginRequest,
+    PasswordChangeResponse,
+    RegisterRequest,
+    TokenResponse,
+)
+from app.schemas.user import UserProfileUpdate, UserRead
+from app.services.storage import ImageStorageBackend
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -19,6 +29,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
     "/register",
     response_model=UserRead,
     status_code=status.HTTP_201_CREATED,
+    responses={
+        409: {"description": "Email is already registered."},
+        429: {"description": "Rate limit exceeded."},
+    },
 )
 @limiter.limit("5/minute")
 def register_user(
@@ -53,7 +67,15 @@ def register_user(
     return user
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    responses={
+        401: {"description": "Invalid email or password."},
+        403: {"description": "Inactive user account."},
+        429: {"description": "Rate limit exceeded."},
+    },
+)
 @limiter.limit("10/minute")
 def login_user(
     request: Request,
@@ -84,9 +106,178 @@ def login_user(
     )
 
 
-@router.get("/me", response_model=UserRead)
+@router.get(
+    "/me",
+    response_model=UserRead,
+    responses={
+        401: {"description": "Authentication required or invalid/expired token."},
+        403: {"description": "Authenticated user account is inactive."},
+    },
+)
 def read_current_user(
     current_user: User = Depends(get_current_active_user),
 ) -> User:
     """Return the currently authenticated user's public profile."""
     return current_user
+
+
+@router.patch(
+    "/me",
+    response_model=UserRead,
+    summary="Update current user profile",
+    description="Partially update the currently authenticated user's profile information.",
+    responses={
+        401: {"description": "Authentication required or invalid/expired token."},
+        403: {"description": "Authenticated user account is inactive."},
+        409: {"description": "Email is already registered."},
+    },
+)
+def update_current_user(
+    payload: UserProfileUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+) -> User:
+    """Partially update the currently authenticated active user's profile."""
+    updates = payload.model_dump(exclude_unset=True)
+
+    if "email" in updates:
+        new_email = updates["email"]
+        existing_user = db.scalar(
+            select(User).where(
+                func.lower(User.email) == new_email,
+                User.id != current_user.id,
+            )
+        )
+        if existing_user is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Email is already registered",
+            )
+
+    for field, value in updates.items():
+        setattr(current_user, field, value)
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email is already registered",
+        ) from exc
+
+    db.refresh(current_user)
+    return current_user
+
+
+@router.post(
+    "/change-password",
+    response_model=PasswordChangeResponse,
+    summary="Change current user password",
+    description="Verify the current password and update it to a new Argon2-hashed password.",
+    responses={
+        400: {"description": "Current password is incorrect or new password matches current password."},
+        401: {"description": "Authentication required or invalid/expired token."},
+        403: {"description": "Authenticated user account is inactive."},
+        429: {"description": "Rate limit exceeded."},
+    },
+)
+@limiter.limit("5/minute")
+def change_password(
+    request: Request,
+    payload: ChangePasswordRequest,
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+) -> PasswordChangeResponse:
+    """Change the authenticated user's password after verifying their current password."""
+    if not current_user.password_hash or not verify_password(
+        payload.current_password,
+        current_user.password_hash,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+
+    if verify_password(payload.new_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must be different from the current password",
+        )
+
+    current_user.password_hash = hash_password(payload.new_password)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(current_user)
+    return PasswordChangeResponse(message="Password updated successfully")
+
+
+@router.delete(
+    "/me",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete current user account",
+    description=(
+        "Permanently delete the authenticated user's account, cascade-delete all dependent "
+        "records, and remove privately stored wardrobe and purchase-check images."
+    ),
+    responses={
+        400: {"description": "Password confirmation failed."},
+        401: {"description": "Authentication required or invalid/expired token."},
+        403: {"description": "Authenticated user account is inactive."},
+        429: {"description": "Rate limit exceeded."},
+    },
+)
+@limiter.limit("5/minute")
+def delete_current_user(
+    request: Request,
+    payload: AccountDeleteRequest,
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+    storage: ImageStorageBackend = Depends(get_storage_backend),
+) -> Response:
+    """Delete the authenticated user's account, dependent DB records, and private images."""
+    if not current_user.password_hash or not verify_password(
+        payload.password,
+        current_user.password_hash,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+
+    item_refs = [
+        (item_id, image_url)
+        for item_id, image_url in db.execute(
+            select(ClothingItem.id, ClothingItem.image_url).where(
+                ClothingItem.user_id == current_user.id,
+                ClothingItem.image_url.is_not(None),
+            )
+        ).all()
+    ]
+    purchase_check_refs = [
+        (check_id, image_url)
+        for check_id, image_url in db.execute(
+            select(PurchaseCheck.id, PurchaseCheck.image_url).where(
+                PurchaseCheck.user_id == current_user.id,
+                PurchaseCheck.image_url.is_not(None),
+            )
+        ).all()
+    ]
+
+    user_id = current_user.id
+    try:
+        db.delete(current_user)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    storage.delete_user_images(
+        user_id=user_id,
+        item_references=item_refs,
+        purchase_check_references=purchase_check_refs,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

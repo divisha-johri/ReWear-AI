@@ -274,6 +274,14 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
             404,
         )
         self.assertEqual(
+            self.client.patch(
+                f"/wear-logs/{alice_log['id']}",
+                headers=bob_headers,
+                json={"notes": "Hijack attempt"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
             self.client.delete(f"/wear-logs/{alice_log['id']}", headers=bob_headers).status_code,
             404,
         )
@@ -399,10 +407,36 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
         self.assertEqual(shirt_empty["wear_count"], 0)
         self.assertIsNone(shirt_empty["last_worn_at"])
 
-        # 7. Listing and retrieving wear logs works
+        # 7. Listing, filtering, pagination, and validation on GET /wear-logs and GET /outfits
         logs_list = self.client.get("/wear-logs", headers=alice_headers)
         self.assertEqual(logs_list.status_code, 200)
         self.assertEqual(len(logs_list.json()), 1)
+        by_item = self.client.get(
+            f"/wear-logs?clothing_item_id={jeans['id']}",
+            headers=alice_headers,
+        )
+        self.assertEqual(by_item.status_code, 200)
+        self.assertEqual(len(by_item.json()), 1)
+        by_other_item = self.client.get(
+            f"/wear-logs?clothing_item_id={shirt['id']}",
+            headers=alice_headers,
+        )
+        self.assertEqual(by_other_item.status_code, 200)
+        self.assertEqual(by_other_item.json(), [])
+        by_occasion = self.client.get("/wear-logs?occasion=BRUNCH", headers=alice_headers)
+        self.assertEqual(by_occasion.status_code, 200)
+        self.assertEqual(len(by_occasion.json()), 1)
+        paginated_logs = self.client.get("/wear-logs?skip=1&limit=1", headers=alice_headers)
+        self.assertEqual(paginated_logs.status_code, 200)
+        self.assertEqual(paginated_logs.json(), [])
+        self.assertEqual(
+            self.client.get("/wear-logs?limit=201", headers=alice_headers).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.get("/outfits?limit=201", headers=alice_headers).status_code,
+            422,
+        )
         single_log = self.client.get(f"/wear-logs/{log1_data['id']}", headers=alice_headers)
         self.assertEqual(single_log.status_code, 200)
 
@@ -457,6 +491,10 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
         )
         self.assertEqual(self.client.get("/wear-logs").status_code, 401)
         self.assertEqual(self.client.get(f"/wear-logs/{fake_id}").status_code, 401)
+        self.assertEqual(
+            self.client.patch(f"/wear-logs/{fake_id}", json={"notes": "Unauth"}).status_code,
+            401,
+        )
         self.assertEqual(self.client.delete(f"/wear-logs/{fake_id}").status_code, 401)
 
         openapi_paths = self.client.get("/openapi.json").json()["paths"]
@@ -542,6 +580,94 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
             returned_worn_at = returned_worn_at.replace(tzinfo=timezone.utc)
         self.assertGreaterEqual(returned_worn_at, before_create.replace(microsecond=0))
         self.assertLessEqual(returned_worn_at, after_create)
+
+        # Extreme out-of-range worn_at timestamps rejected with 422 on POST and PATCH
+        for bad_ts in ("1969-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2101-01-01T00:00:00Z"):
+            self.assertEqual(
+                self.client.post(
+                    "/wear-logs",
+                    headers=alice_headers,
+                    json={"clothing_item_id": shirt["id"], "worn_at": bad_ts},
+                ).status_code,
+                422,
+            )
+            self.assertEqual(
+                self.client.patch(
+                    f"/wear-logs/{wear_log['id']}",
+                    headers=alice_headers,
+                    json={"worn_at": bad_ts},
+                ).status_code,
+                422,
+            )
+
+        # Whitespace-only Outfit name rejected (422) and valid padded name trimmed
+        self.assertEqual(
+            self.client.post(
+                "/outfits",
+                headers=alice_headers,
+                json={"name": "   "},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/outfits/{outfit['id']}",
+                headers=alice_headers,
+                json={"name": "  \t  "},
+            ).status_code,
+            422,
+        )
+        trimmed_outfit = self.client.patch(
+            f"/outfits/{outfit['id']}",
+            headers=alice_headers,
+            json={"name": "  Trimmed Outfit  "},
+        )
+        self.assertEqual(trimmed_outfit.status_code, 200)
+        self.assertEqual(trimmed_outfit.json()["name"], "Trimmed Outfit")
+
+    def test_deleting_item_resyncs_sibling_items_for_cascade_deleted_dual_target_wear_logs(self) -> None:
+        _uid, alice_headers = self._register_and_login("alice-sibling-sync@example.com", "Alice")
+        shirt = self._create_item(alice_headers, name="Shirt", category="tops")
+        jeans = self._create_item(alice_headers, name="Jeans", category="bottoms")
+
+        outfit = self.client.post(
+            "/outfits",
+            headers=alice_headers,
+            json={"name": "Combo", "clothing_item_ids": [shirt["id"], jeans["id"]]},
+        ).json()
+
+        t_solo = "2026-05-01T09:00:00Z"
+        t_dual = "2026-06-10T12:00:00Z"
+        # One solo log on jeans and one dual-target log on shirt + outfit
+        self.assertEqual(
+            self.client.post(
+                "/wear-logs",
+                headers=alice_headers,
+                json={"clothing_item_id": jeans["id"], "worn_at": t_solo},
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/wear-logs",
+                headers=alice_headers,
+                json={"clothing_item_id": shirt["id"], "outfit_id": outfit["id"], "worn_at": t_dual},
+            ).status_code,
+            201,
+        )
+
+        jeans_before = self.client.get(f"/wardrobe/items/{jeans['id']}", headers=alice_headers).json()
+        self.assertEqual(jeans_before["wear_count"], 2)
+        self.assertTrue(jeans_before["last_worn_at"].startswith("2026-06-10T12:00:00"))
+
+        # Deleting shirt cascades the dual-target wear log; sibling jeans must resync cleanly to 1 wear
+        self.assertEqual(
+            self.client.delete(f"/wardrobe/items/{shirt['id']}", headers=alice_headers).status_code,
+            204,
+        )
+        jeans_after = self.client.get(f"/wardrobe/items/{jeans['id']}", headers=alice_headers).json()
+        self.assertEqual(jeans_after["wear_count"], 1)
+        self.assertTrue(jeans_after["last_worn_at"].startswith("2026-05-01T09:00:00"))
 
     def test_wear_stat_sync_uses_ordered_for_update_on_postgresql_and_works_on_sqlite(self) -> None:
         user_id = uuid.uuid4()

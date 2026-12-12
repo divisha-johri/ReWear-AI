@@ -2,33 +2,56 @@ import uuid
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     File,
     HTTPException,
     Path as FastAPIPath,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
 )
-from sqlalchemy import func, select
+from pydantic import ValidationError
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_active_user
-from app.core.config import get_settings
+from app.api.deps import get_current_active_user, get_storage_backend
+from app.core.config import Settings, get_settings
+from app.core.rate_limit import limiter
+from app.db.base import utc_now
 from app.db.session import get_db
 from app.models.clothing_item import ClothingItem
+from app.models.clothing_item_embedding import ClothingItemEmbedding
+from app.models.outfit_item import OutfitItem
 from app.models.user import User
+from app.models.wear_log import WearLog
 from app.schemas.clothing_item import (
     ClothingItemCreateRequest,
     ClothingItemRead,
     ClothingItemUpdate,
 )
+from app.schemas.vision import (
+    ClothingItemEmbeddingRead,
+    ClothingItemEmbeddingStatusResponse,
+    VisionTopPrediction,
+    WardrobeImageAnalysisResponse,
+    WardrobeImageAnalyzeRequest,
+)
 from app.services.storage import (
     ImageStorageBackend,
-    get_image_storage,
     validate_image_upload,
 )
+from app.services.vision_integration import (
+    EMBEDDING_DIMENSION,
+    VisionCheckpointError,
+    VisionDependencyError,
+    VisionInferenceError,
+    VisionServiceDisabledError,
+    analyze_wardrobe_item_image,
+)
+from app.services.wear_tracking import sync_clothing_items_wear_stats
 
 router = APIRouter(
     prefix="/wardrobe",
@@ -38,11 +61,6 @@ router = APIRouter(
         403: {"description": "Authenticated user account is inactive."},
     },
 )
-
-
-def get_storage_backend() -> ImageStorageBackend:
-    """Provide the configured image storage backend."""
-    return get_image_storage()
 
 
 def _get_owned_item(
@@ -63,6 +81,33 @@ def _get_owned_item(
             detail="Clothing item not found",
         )
     return item
+
+
+def _delete_stale_embeddings(
+    db: Session,
+    *,
+    item_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> None:
+    db.execute(
+        delete(ClothingItemEmbedding).where(
+            ClothingItemEmbedding.clothing_item_id == item_id,
+            ClothingItemEmbedding.user_id == user_id,
+        )
+    )
+
+
+def _clear_stale_vision_state(db: Session, *, item: ClothingItem) -> None:
+    """Remove persisted embeddings and cached vision_analysis when an item's image changes."""
+    _delete_stale_embeddings(db, item_id=item.id, user_id=item.user_id)
+    if isinstance(item.attributes, dict) and "vision_analysis" in item.attributes:
+        updated_attrs = dict(item.attributes)
+        updated_attrs.pop("vision_analysis", None)
+        item.attributes = updated_attrs or None
+
+
+def _configured_embedding_model_version(settings: Settings) -> str:
+    return settings.VISION_EMBEDDING_MODEL_VERSION.strip() or "resnet50-imagenet-v1"
 
 
 @router.post(
@@ -193,10 +238,14 @@ def update_wardrobe_item(
     for field, value in updates.items():
         setattr(item, field, value)
 
+    image_changed = "image_url" in updates and item.image_url != old_image_reference
+    if image_changed:
+        _clear_stale_vision_state(db, item=item)
+
     db.commit()
     db.refresh(item)
 
-    if "image_url" in updates and old_image_reference and item.image_url != old_image_reference:
+    if image_changed and old_image_reference:
         storage.delete_image(
             old_image_reference,
             user_id=current_user.id,
@@ -223,7 +272,37 @@ def delete_wardrobe_item(
     item = _get_owned_item(db, item_id=item_id, user_id=current_user.id)
     old_image_reference = item.image_url
 
+    linked_outfit_ids = list(
+        db.scalars(
+            select(WearLog.outfit_id)
+            .where(
+                WearLog.user_id == current_user.id,
+                WearLog.clothing_item_id == item.id,
+                WearLog.outfit_id.is_not(None),
+            )
+            .distinct()
+        ).all()
+    )
+    sibling_item_ids: set[uuid.UUID] = set()
+    if linked_outfit_ids:
+        sibling_item_ids.update(
+            db.scalars(
+                select(OutfitItem.clothing_item_id).where(
+                    OutfitItem.user_id == current_user.id,
+                    OutfitItem.outfit_id.in_(linked_outfit_ids),
+                    OutfitItem.clothing_item_id != item.id,
+                )
+            ).all()
+        )
+
     db.delete(item)
+    db.flush()
+    if sibling_item_ids:
+        sync_clothing_items_wear_stats(
+            db,
+            user_id=current_user.id,
+            item_ids=sibling_item_ids,
+        )
     db.commit()
     storage.delete_image(
         old_image_reference,
@@ -246,9 +325,12 @@ def delete_wardrobe_item(
         404: {"description": "Clothing item not found."},
         413: {"description": "Uploaded file exceeds maximum allowed size."},
         415: {"description": "Unsupported image MIME type."},
+        429: {"description": "Rate limit exceeded."},
     },
 )
+@limiter.limit("30/minute")
 async def upload_wardrobe_item_image(
+    request: Request,
     item_id: uuid.UUID = FastAPIPath(description="UUID of the clothing item."),
     file: UploadFile = File(..., description="Image file (JPEG, PNG, or WebP)."),
     current_user: User = Depends(get_current_active_user),
@@ -276,6 +358,8 @@ async def upload_wardrobe_item_image(
 
     try:
         item.image_url = new_image_reference
+        if old_image_reference != new_image_reference:
+            _clear_stale_vision_state(db, item=item)
         db.commit()
     except Exception:
         db.rollback()
@@ -344,4 +428,257 @@ def get_wardrobe_item_image(
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+@router.get(
+    "/items/{item_id}/embedding",
+    response_model=ClothingItemEmbeddingStatusResponse,
+    summary="Get clothing item embedding status",
+    description=(
+        "Check whether a visual embedding exists for an owned clothing item under the "
+        "configured VISION_EMBEDDING_MODEL_VERSION and return metadata without the vector."
+    ),
+    responses={
+        404: {"description": "Clothing item not found."},
+    },
+)
+def get_wardrobe_item_embedding_status(
+    item_id: uuid.UUID = FastAPIPath(description="UUID of the clothing item."),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+) -> ClothingItemEmbeddingStatusResponse:
+    """Return whether a persisted embedding exists for an owned clothing item."""
+    item = _get_owned_item(db, item_id=item_id, user_id=current_user.id)
+    model_version = _configured_embedding_model_version(get_settings())
+    row = db.execute(
+        select(
+            ClothingItemEmbedding.model_version,
+            ClothingItemEmbedding.embedding_dim,
+            ClothingItemEmbedding.extracted_at,
+        ).where(
+            ClothingItemEmbedding.clothing_item_id == item.id,
+            ClothingItemEmbedding.user_id == current_user.id,
+            ClothingItemEmbedding.model_version == model_version,
+        )
+    ).first()
+
+    if row is None:
+        return ClothingItemEmbeddingStatusResponse(
+            item_id=item.id,
+            exists=False,
+            model_version=model_version,
+            embedding_dim=None,
+            extracted_at=None,
+        )
+
+    return ClothingItemEmbeddingStatusResponse(
+        item_id=item.id,
+        exists=True,
+        model_version=row.model_version,
+        embedding_dim=row.embedding_dim,
+        extracted_at=row.extracted_at,
+    )
+
+
+@router.post(
+    "/items/{item_id}/analyze",
+    response_model=WardrobeImageAnalysisResponse,
+    summary="Analyze a clothing item's stored image",
+    description=(
+        "Run lazy-loaded garment classification, dominant color extraction, and 2048-d "
+        "visual embedding extraction on an owned clothing item's privately stored image."
+    ),
+    responses={
+        404: {"description": "Clothing item or privately stored image not found."},
+        422: {"description": "Invalid analysis request options."},
+        429: {"description": "Rate limit exceeded."},
+        503: {"description": "Vision analysis is disabled, missing checkpoints/dependencies, or unavailable."},
+    },
+)
+@limiter.limit("20/minute")
+async def analyze_wardrobe_item_stored_image(
+    request: Request,
+    item_id: uuid.UUID = FastAPIPath(description="UUID of the clothing item."),
+    payload: WardrobeImageAnalyzeRequest = Body(default_factory=WardrobeImageAnalyzeRequest),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+    storage: ImageStorageBackend = Depends(get_storage_backend),
+) -> WardrobeImageAnalysisResponse:
+    """Analyze an owned clothing item's privately stored image and persist its embedding."""
+    item = _get_owned_item(db, item_id=item_id, user_id=current_user.id)
+    settings = get_settings()
+    if not settings.VISION_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Vision features are disabled. Set VISION_ENABLED=true once vision "
+                "dependencies and checkpoints are configured."
+            ),
+        )
+
+    try:
+        image_bytes, _media_type = storage.read_item_image(
+            item.image_url,
+            user_id=current_user.id,
+            item_id=item.id,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Clothing item image not found",
+        ) from exc
+
+    try:
+        analysis = await analyze_wardrobe_item_image(
+            image_bytes,
+            backbone=payload.backbone,
+            include_embedding=payload.include_embedding,
+            color_clusters=payload.color_clusters,
+            settings=settings,
+        )
+    except (
+        VisionServiceDisabledError,
+        VisionCheckpointError,
+        VisionDependencyError,
+        VisionInferenceError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    classification_details = analysis.get("classification_details")
+    if not isinstance(classification_details, dict):
+        classification_details = {}
+
+    raw_top_preds = classification_details.get("top_predictions") or []
+    try:
+        top_predictions = [
+            VisionTopPrediction.model_validate(entry)
+            for entry in raw_top_preds
+            if isinstance(entry, dict)
+        ]
+        backbone_name = str(
+            classification_details.get("backbone")
+            or payload.backbone
+            or settings.VISION_BACKBONE
+        )
+        has_trained_head = bool(classification_details.get("has_trained_head", False))
+        category = str(analysis["category"])
+        predicted_category = str(analysis.get("predicted_category") or category)
+        confidence = float(analysis["confidence"])
+        is_uncertain = bool(analysis["is_uncertain"])
+        primary_color = (
+            str(analysis["color"])[:50] if analysis.get("color") is not None else None
+        )
+        palette_names = [
+            str(name) for name in (analysis.get("color_palette_names") or [])
+        ]
+        hex_codes = [
+            str(code) for code in (analysis.get("dominant_hex_codes") or [])
+        ]
+        preview_response = WardrobeImageAnalysisResponse(
+            item_id=item.id,
+            category=category,
+            predicted_category=predicted_category,
+            confidence=confidence,
+            is_uncertain=is_uncertain,
+            backbone=backbone_name,
+            has_trained_head=has_trained_head,
+            top_predictions=top_predictions,
+            color=primary_color,
+            color_palette_names=palette_names,
+            dominant_hex_codes=hex_codes,
+            applied=False,
+            embedding_persisted=False,
+            embedding_record=None,
+            item=ClothingItemRead.model_validate(item),
+        )
+    except (KeyError, TypeError, ValueError, ValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision analysis returned an invalid payload.",
+        ) from exc
+
+    embedding_record: ClothingItemEmbedding | None = None
+    embedding_vector = analysis.get("embedding") if payload.include_embedding else None
+    if payload.include_embedding and isinstance(embedding_vector, list):
+        model_version = _configured_embedding_model_version(settings)
+        now_dt = utc_now()
+        embedding_record = db.scalar(
+            select(ClothingItemEmbedding).where(
+                ClothingItemEmbedding.clothing_item_id == item.id,
+                ClothingItemEmbedding.user_id == current_user.id,
+                ClothingItemEmbedding.model_version == model_version,
+            )
+        )
+        if embedding_record is None:
+            embedding_record = ClothingItemEmbedding(
+                user_id=current_user.id,
+                clothing_item_id=item.id,
+                model_name="resnet50",
+                model_version=model_version,
+                embedding_dim=EMBEDDING_DIMENSION,
+                embedding=embedding_vector,
+                source_image_ref=item.image_url,
+                extracted_at=now_dt,
+            )
+            db.add(embedding_record)
+        else:
+            embedding_record.model_name = "resnet50"
+            embedding_record.embedding_dim = EMBEDDING_DIMENSION
+            embedding_record.embedding = embedding_vector
+            embedding_record.source_image_ref = item.image_url
+            embedding_record.extracted_at = now_dt
+
+    applied = False
+    if payload.apply_suggestions:
+        if not preview_response.is_uncertain and preview_response.category != "uncertain":
+            item.category = preview_response.category[:60]
+        if preview_response.color:
+            item.color = preview_response.color[:50]
+        existing_attrs = dict(item.attributes) if isinstance(item.attributes, dict) else {}
+        existing_attrs["vision_analysis"] = {
+            "category": preview_response.category,
+            "predicted_category": preview_response.predicted_category,
+            "confidence": preview_response.confidence,
+            "is_uncertain": preview_response.is_uncertain,
+            "backbone": preview_response.backbone,
+            "color_palette_names": preview_response.color_palette_names,
+            "dominant_hex_codes": preview_response.dominant_hex_codes,
+        }
+        item.attributes = existing_attrs
+        applied = True
+
+    if embedding_record is not None or applied:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        if embedding_record is not None:
+            db.refresh(embedding_record)
+        db.refresh(item)
+
+    return WardrobeImageAnalysisResponse(
+        item_id=item.id,
+        category=preview_response.category,
+        predicted_category=preview_response.predicted_category,
+        confidence=preview_response.confidence,
+        is_uncertain=preview_response.is_uncertain,
+        backbone=preview_response.backbone,
+        has_trained_head=preview_response.has_trained_head,
+        top_predictions=preview_response.top_predictions,
+        color=preview_response.color,
+        color_palette_names=preview_response.color_palette_names,
+        dominant_hex_codes=preview_response.dominant_hex_codes,
+        applied=applied,
+        embedding_persisted=embedding_record is not None,
+        embedding_record=(
+            ClothingItemEmbeddingRead.model_validate(embedding_record)
+            if embedding_record is not None
+            else None
+        ),
+        item=ClothingItemRead.model_validate(item),
     )

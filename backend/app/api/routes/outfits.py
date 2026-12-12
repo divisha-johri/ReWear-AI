@@ -9,6 +9,7 @@ from app.db.session import get_db
 from app.models.clothing_item import ClothingItem
 from app.models.outfit import Outfit
 from app.models.outfit_item import OutfitItem
+from app.models.recommendation import Recommendation
 from app.models.user import User
 from app.models.wear_log import WearLog
 from app.schemas.outfit import OutfitCreateRequest, OutfitDetailRead, OutfitUpdate
@@ -295,6 +296,25 @@ def delete_outfit(
             WearLog.user_id == current_user.id,
             WearLog.outfit_id == outfit.id,
             WearLog.clothing_item_id.is_not(None),
+        )
+        .values(outfit_id=None)
+    )
+
+    db.execute(
+        update(Recommendation)
+        .where(
+            Recommendation.user_id == current_user.id,
+            Recommendation.outfit_id == outfit.id,
+            Recommendation.status == "saved",
+        )
+        .values(outfit_id=None, status="accepted")
+    )
+    db.execute(
+        update(Recommendation)
+        .where(
+            Recommendation.user_id == current_user.id,
+            Recommendation.outfit_id == outfit.id,
+            Recommendation.status != "saved",
         )
         .values(outfit_id=None)
     )
