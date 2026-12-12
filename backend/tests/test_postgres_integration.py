@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import secrets
 import threading
 import time
+import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -12,6 +14,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, inspect, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import IntegrityError
@@ -19,9 +22,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import app.models  # noqa: F401
 from app.core.config import get_settings
-from app.db.session import create_db_engine, create_session_factory
+from app.core.rate_limit import limiter
+from app.db.session import create_db_engine, create_session_factory, get_db
+from app.main import app
 from app.models import (
     ClothingItem,
+    ClothingItemEmbedding,
     Outfit,
     OutfitItem,
     PurchaseCheck,
@@ -180,6 +186,7 @@ def test_postgres_alembic_migration_upgrade_downgrade_and_check(
             "alembic_version",
             "users",
             "clothing_items",
+            "clothing_item_embeddings",
             "outfits",
             "outfit_items",
             "wear_logs",
@@ -294,6 +301,70 @@ def test_postgres_model_constraints_foreign_keys_and_ownership(
         with pytest.raises(IntegrityError):
             db.commit()
         db.rollback()
+
+        db.add(
+            ClothingItemEmbedding(
+                user_id=alice.id,
+                clothing_item_id=bob_item.id,
+                model_name="resnet50",
+                model_version="resnet50-imagenet-v1",
+                embedding_dim=2048,
+                embedding=[0.01] * 2048,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        db.add(
+            ClothingItemEmbedding(
+                user_id=alice.id,
+                clothing_item_id=alice_item.id,
+                model_name="resnet50",
+                model_version="resnet50-imagenet-v1",
+                embedding_dim=512,
+                embedding=[0.01] * 512,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        alice_emb = ClothingItemEmbedding(
+            user_id=alice.id,
+            clothing_item_id=alice_item.id,
+            model_name="resnet50",
+            model_version="resnet50-imagenet-v1",
+            embedding_dim=2048,
+            embedding=[0.02] * 2048,
+        )
+        db.add(alice_emb)
+        db.commit()
+
+        db.add(
+            ClothingItemEmbedding(
+                user_id=alice.id,
+                clothing_item_id=alice_item.id,
+                model_name="resnet50",
+                model_version="resnet50-imagenet-v1",
+                embedding_dim=2048,
+                embedding=[0.03] * 2048,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        db.delete(alice_item)
+        db.commit()
+        assert (
+            db.scalars(
+                select(ClothingItemEmbedding).where(
+                    ClothingItemEmbedding.user_id == alice.id
+                )
+            ).all()
+            == []
+        )
 
         # Valid target_present check constraint
         db.add(WearLog(user_id=alice.id))
@@ -463,3 +534,399 @@ def test_postgres_transaction_rollback_and_blocked_reader_isolation(
         assert item_after.last_worn_at == t_committed
         logs = verify_db.scalars(select(WearLog).where(WearLog.clothing_item_id == item_id)).all()
         assert len(logs) == 1
+
+
+@pytest.mark.postgres
+def test_postgres_user_deletion_cascades_all_dependent_tables(
+    pg_migrated_session_factory: sessionmaker[Session],
+) -> None:
+    """Verify PostgreSQL ON DELETE CASCADE clears all user-owned child tables without FK violations."""
+    with pg_migrated_session_factory() as db:
+        alice = User(email="pg-del-alice@example.com", password_hash="argon2-dummy-hash")
+        bob = User(email="pg-del-bob@example.com", password_hash="argon2-dummy-hash")
+        db.add_all([alice, bob])
+        db.flush()
+
+        alice_item = ClothingItem(user_id=alice.id, name="Alice Shirt", category="shirt")
+        bob_item = ClothingItem(user_id=bob.id, name="Bob Jeans", category="jeans")
+        db.add_all([alice_item, bob_item])
+        db.flush()
+
+        alice_outfit = Outfit(user_id=alice.id, name="Alice Look")
+        db.add(alice_outfit)
+        db.flush()
+
+        db.add_all(
+            [
+                ClothingItemEmbedding(
+                    user_id=alice.id,
+                    clothing_item_id=alice_item.id,
+                    model_name="resnet50",
+                    model_version="resnet50-imagenet-v1",
+                    embedding_dim=2048,
+                    embedding=[0.01] * 2048,
+                ),
+                OutfitItem(user_id=alice.id, outfit_id=alice_outfit.id, clothing_item_id=alice_item.id),
+                WearLog(user_id=alice.id, clothing_item_id=alice_item.id, outfit_id=alice_outfit.id),
+                WearLog(user_id=alice.id, outfit_id=alice_outfit.id),
+                Recommendation(
+                    user_id=alice.id,
+                    outfit_id=alice_outfit.id,
+                    recommendation_type="outfit",
+                    title="Saved Look",
+                    status="saved",
+                ),
+                UsagePrediction(
+                    user_id=alice.id,
+                    clothing_item_id=alice_item.id,
+                    prediction_horizon_days=30,
+                    predicted_wears=3.0,
+                ),
+                PurchaseCheck(
+                    user_id=alice.id,
+                    item_name="Candidate",
+                    category="jacket",
+                    verdict="unique",
+                ),
+            ]
+        )
+        db.commit()
+        alice_id = alice.id
+        bob_id = bob.id
+
+    with pg_migrated_session_factory() as db:
+        target = db.get(User, alice_id)
+        assert target is not None
+        db.delete(target)
+        db.commit()
+
+        assert db.get(User, alice_id) is None
+        for model_cls in (
+            ClothingItem,
+            ClothingItemEmbedding,
+            Outfit,
+            OutfitItem,
+            WearLog,
+            Recommendation,
+            UsagePrediction,
+            PurchaseCheck,
+        ):
+            assert db.scalars(select(model_cls).where(model_cls.user_id == alice_id)).all() == []
+        assert len(db.scalars(select(ClothingItem).where(ClothingItem.user_id == bob_id)).all()) == 1
+
+
+@pytest.mark.postgres
+def test_postgres_get_wardrobe_item_embedding_status(
+    pg_migrated_session_factory: sessionmaker[Session],
+) -> None:
+    """Verify GET /wardrobe/items/{id}/embedding end-to-end against PostgreSQL."""
+    prev_secret = os.environ.get("JWT_SECRET_KEY")
+    prev_version = os.environ.get("VISION_EMBEDDING_MODEL_VERSION")
+
+    def override_get_db() -> Generator[Session, None, None]:
+        db = pg_migrated_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
+    os.environ.pop("VISION_EMBEDDING_MODEL_VERSION", None)
+    get_settings.cache_clear()
+    limiter.reset()
+    app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        with TestClient(app) as client:
+            for email, name in (
+                ("pg-emb-alice@example.com", "Alice"),
+                ("pg-emb-bob@example.com", "Bob"),
+            ):
+                reg = client.post(
+                    "/auth/register",
+                    json={"email": email, "full_name": name, "password": "StrongPassword!123"},
+                )
+                assert reg.status_code == 201
+
+            alice_login = client.post(
+                "/auth/login",
+                json={"email": "pg-emb-alice@example.com", "password": "StrongPassword!123"},
+            )
+            bob_login = client.post(
+                "/auth/login",
+                json={"email": "pg-emb-bob@example.com", "password": "StrongPassword!123"},
+            )
+            alice_headers = {"Authorization": f"Bearer {alice_login.json()['access_token']}"}
+            bob_headers = {"Authorization": f"Bearer {bob_login.json()['access_token']}"}
+
+            item_res = client.post(
+                "/wardrobe/items",
+                headers=alice_headers,
+                json={"name": "PG Coat", "category": "outerwear"},
+            )
+            assert item_res.status_code == 201
+            item_id = item_res.json()["id"]
+
+            # Unauthenticated and foreign access rejected cleanly
+            assert client.get(f"/wardrobe/items/{item_id}/embedding").status_code == 401
+            assert (
+                client.get(f"/wardrobe/items/{item_id}/embedding", headers=bob_headers).status_code
+                == 404
+            )
+            assert (
+                client.get(
+                    f"/wardrobe/items/{uuid.uuid4()}/embedding", headers=alice_headers
+                ).status_code
+                == 404
+            )
+
+            # Missing embedding returns exists=False gracefully
+            missing_res = client.get(
+                f"/wardrobe/items/{item_id}/embedding",
+                headers=alice_headers,
+            )
+            assert missing_res.status_code == 200
+            assert missing_res.json() == {
+                "item_id": item_id,
+                "exists": False,
+                "model_version": "resnet50-imagenet-v1",
+                "embedding_dim": None,
+                "extracted_at": None,
+            }
+
+            # Insert a persisted embedding for the configured version directly in PostgreSQL
+            extracted_ts = datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc)
+            with pg_migrated_session_factory() as db:
+                db_item = db.get(ClothingItem, uuid.UUID(item_id))
+                assert db_item is not None
+                db.add(
+                    ClothingItemEmbedding(
+                        user_id=db_item.user_id,
+                        clothing_item_id=db_item.id,
+                        model_name="resnet50",
+                        model_version="resnet50-imagenet-v1",
+                        embedding_dim=2048,
+                        embedding=[0.25] * 2048,
+                        extracted_at=extracted_ts,
+                    )
+                )
+                db.commit()
+
+            present_res = client.get(
+                f"/wardrobe/items/{item_id}/embedding",
+                headers=alice_headers,
+            )
+            assert present_res.status_code == 200
+            present_body = present_res.json()
+            assert "embedding" not in present_body
+            assert present_body["item_id"] == item_id
+            assert present_body["exists"] is True
+            assert present_body["model_version"] == "resnet50-imagenet-v1"
+            assert present_body["embedding_dim"] == 2048
+            assert datetime.fromisoformat(present_body["extracted_at"]) == extracted_ts
+
+            # Different configured VISION_EMBEDDING_MODEL_VERSION reports exists=False
+            os.environ["VISION_EMBEDDING_MODEL_VERSION"] = "resnet50-custom-v2"
+            get_settings.cache_clear()
+            other_res = client.get(
+                f"/wardrobe/items/{item_id}/embedding",
+                headers=alice_headers,
+            )
+            assert other_res.status_code == 200
+            assert other_res.json() == {
+                "item_id": item_id,
+                "exists": False,
+                "model_version": "resnet50-custom-v2",
+                "embedding_dim": None,
+                "extracted_at": None,
+            }
+    finally:
+        app.dependency_overrides.clear()
+        limiter.reset()
+        if prev_secret is None:
+            os.environ.pop("JWT_SECRET_KEY", None)
+        else:
+            os.environ["JWT_SECRET_KEY"] = prev_secret
+        if prev_version is None:
+            os.environ.pop("VISION_EMBEDDING_MODEL_VERSION", None)
+        else:
+            os.environ["VISION_EMBEDDING_MODEL_VERSION"] = prev_version
+        get_settings.cache_clear()
+
+
+@pytest.mark.postgres
+def test_postgres_delete_recommendation_and_usage_prediction(
+    pg_migrated_session_factory: sessionmaker[Session],
+) -> None:
+    """Verify DELETE /recommendations/{id} and DELETE /usage-predictions/{id} on PostgreSQL."""
+    prev_secret = os.environ.get("JWT_SECRET_KEY")
+
+    def override_get_db() -> Generator[Session, None, None]:
+        db = pg_migrated_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
+    get_settings.cache_clear()
+    limiter.reset()
+    app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        with TestClient(app) as client:
+            for email, name in (
+                ("pg-delrec-alice@example.com", "Alice"),
+                ("pg-delrec-bob@example.com", "Bob"),
+            ):
+                assert (
+                    client.post(
+                        "/auth/register",
+                        json={"email": email, "full_name": name, "password": "StrongPassword!123"},
+                    ).status_code
+                    == 201
+                )
+
+            alice_token = client.post(
+                "/auth/login",
+                json={"email": "pg-delrec-alice@example.com", "password": "StrongPassword!123"},
+            ).json()["access_token"]
+            bob_token = client.post(
+                "/auth/login",
+                json={"email": "pg-delrec-bob@example.com", "password": "StrongPassword!123"},
+            ).json()["access_token"]
+            alice_headers = {"Authorization": f"Bearer {alice_token}"}
+            bob_headers = {"Authorization": f"Bearer {bob_token}"}
+
+            item_res = client.post(
+                "/wardrobe/items",
+                headers=alice_headers,
+                json={"name": "PG Oxford", "category": "shirt"},
+            )
+            assert item_res.status_code == 201
+            item_id = uuid.UUID(item_res.json()["id"])
+
+            outfit_res = client.post(
+                "/outfits",
+                headers=alice_headers,
+                json={
+                    "name": "PG Saved Outfit",
+                    "items": [{"clothing_item_id": str(item_id), "role": "top", "sort_order": 0}],
+                },
+            )
+            assert outfit_res.status_code == 201
+            outfit_id = uuid.UUID(outfit_res.json()["id"])
+
+            with pg_migrated_session_factory() as db:
+                db_item = db.get(ClothingItem, item_id)
+                assert db_item is not None
+                rec_saved = Recommendation(
+                    user_id=db_item.user_id,
+                    outfit_id=outfit_id,
+                    recommendation_type="outfit",
+                    title="Saved Look",
+                    status="saved",
+                    suggested_item_ids=[str(item_id)],
+                )
+                rec_kept = Recommendation(
+                    user_id=db_item.user_id,
+                    outfit_id=outfit_id,
+                    recommendation_type="outfit",
+                    title="Second Linked Look",
+                    status="saved",
+                    suggested_item_ids=[str(item_id)],
+                )
+                pred_deleted = UsagePrediction(
+                    user_id=db_item.user_id,
+                    clothing_item_id=item_id,
+                    prediction_horizon_days=30,
+                    predicted_wears=4.0,
+                )
+                pred_kept = UsagePrediction(
+                    user_id=db_item.user_id,
+                    clothing_item_id=item_id,
+                    prediction_horizon_days=30,
+                    predicted_wears=5.0,
+                )
+                db.add_all([rec_saved, rec_kept, pred_deleted, pred_kept])
+                db.commit()
+                rec_saved_id = rec_saved.id
+                rec_kept_id = rec_kept.id
+                pred_deleted_id = pred_deleted.id
+                pred_kept_id = pred_kept.id
+
+            # Auth & ownership enforcement
+            assert client.delete(f"/recommendations/{rec_saved_id}").status_code == 401
+            assert client.delete(f"/usage-predictions/{pred_deleted_id}").status_code == 401
+            assert (
+                client.delete(
+                    f"/recommendations/{rec_saved_id}", headers=bob_headers
+                ).status_code
+                == 404
+            )
+            assert (
+                client.delete(
+                    f"/usage-predictions/{pred_deleted_id}", headers=bob_headers
+                ).status_code
+                == 404
+            )
+            assert (
+                client.delete(
+                    f"/recommendations/{uuid.uuid4()}", headers=alice_headers
+                ).status_code
+                == 404
+            )
+            assert (
+                client.delete(
+                    f"/usage-predictions/{uuid.uuid4()}", headers=alice_headers
+                ).status_code
+                == 404
+            )
+
+            # Delete saved recommendation -> 204; saved Outfit + sibling Recommendation survive
+            del_rec = client.delete(f"/recommendations/{rec_saved_id}", headers=alice_headers)
+            assert del_rec.status_code == 204
+            assert del_rec.content == b""
+            assert (
+                client.get(f"/recommendations/{rec_saved_id}", headers=alice_headers).status_code
+                == 404
+            )
+            assert client.get(f"/outfits/{outfit_id}", headers=alice_headers).status_code == 200
+
+            # Delete usage prediction -> 204; ClothingItem + sibling prediction survive
+            del_pred = client.delete(f"/usage-predictions/{pred_deleted_id}", headers=alice_headers)
+            assert del_pred.status_code == 204
+            assert del_pred.content == b""
+            assert (
+                client.get(
+                    f"/usage-predictions/{pred_deleted_id}", headers=alice_headers
+                ).status_code
+                == 404
+            )
+            assert (
+                client.get(f"/wardrobe/items/{item_id}", headers=alice_headers).status_code
+                == 200
+            )
+
+            # Existing cascade / SET NULL behavior remains preserved on parent deletes (and saved status resets)
+            assert client.delete(f"/outfits/{outfit_id}", headers=alice_headers).status_code == 204
+            with pg_migrated_session_factory() as db:
+                surviving_rec = db.get(Recommendation, rec_kept_id)
+                assert surviving_rec is not None
+                assert surviving_rec.outfit_id is None
+                assert surviving_rec.status == "accepted"
+
+            assert (
+                client.delete(f"/wardrobe/items/{item_id}", headers=alice_headers).status_code
+                == 204
+            )
+            with pg_migrated_session_factory() as db:
+                assert db.get(UsagePrediction, pred_kept_id) is None
+    finally:
+        app.dependency_overrides.clear()
+        limiter.reset()
+        if prev_secret is None:
+            os.environ.pop("JWT_SECRET_KEY", None)
+        else:
+            os.environ["JWT_SECRET_KEY"] = prev_secret
+        get_settings.cache_clear()

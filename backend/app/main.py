@@ -1,8 +1,8 @@
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import _rate_limit_exceeded_handler
@@ -15,6 +15,9 @@ from app.api.routes import (
     analytics_router,
     auth_router,
     outfits_router,
+    purchase_checks_router,
+    recommendations_router,
+    usage_predictions_router,
     wardrobe_router,
     wear_logs_router,
 )
@@ -36,6 +39,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings or get_settings()
     cors_origins = resolved.get_cors_allowed_origins()
     allow_credentials = resolved.CORS_ALLOW_CREDENTIALS and "*" not in cors_origins
+    disable_api_docs = (
+        resolved.ENVIRONMENT.strip().lower() == "production" and not resolved.DEBUG
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -46,6 +52,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="ReWear AI API",
         description="Backend API for ReWear AI smart wardrobe management.",
         version="0.1.0",
+        docs_url=None if disable_api_docs else "/docs",
+        redoc_url=None if disable_api_docs else "/redoc",
+        openapi_url=None if disable_api_docs else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -54,6 +63,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         RateLimitExceeded,
         _rate_limit_exceeded_handler,
     )
+
+    @application.middleware("http")
+    async def add_security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
     if cors_origins:
         application.add_middleware(
@@ -69,8 +89,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(outfits_router)
     application.include_router(wear_logs_router)
     application.include_router(analytics_router)
+    application.include_router(recommendations_router)
+    application.include_router(usage_predictions_router)
+    application.include_router(purchase_checks_router)
 
-    @application.get("/")
+    @application.get(
+        "/",
+        responses={
+            200: {"description": "Service is running."},
+            429: {"description": "Rate limit exceeded."},
+        },
+    )
     @limiter.limit("100/minute")
     def read_root(request: Request) -> dict[str, str]:
         """Return basic service info."""
@@ -81,6 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=None,
         responses={
             200: {"description": "Service and database connection are healthy."},
+            429: {"description": "Rate limit exceeded."},
             503: {"description": "Database connection is unavailable."},
         },
     )

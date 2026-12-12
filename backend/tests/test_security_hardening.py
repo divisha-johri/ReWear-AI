@@ -250,3 +250,98 @@ class SecurityHardeningTests(unittest.TestCase):
             {"status": "unhealthy", "detail": "Database connection unavailable"},
         )
         self.assertNotIn("secret", unhealthy.text)
+
+    def test_global_security_headers_and_production_docs_gating(self) -> None:
+        # 1. Global security headers attached to API responses
+        root_res = self.client.get("/")
+        self.assertEqual(root_res.status_code, 200)
+        self.assertEqual(root_res.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(root_res.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(root_res.headers.get("referrer-policy"), "no-referrer")
+
+        # 2. Docs remain enabled outside production even when DEBUG=false
+        dev_app = create_app(
+            Settings(
+                _env_file=None,
+                JWT_SECRET_KEY=secrets.token_hex(32),
+                ENVIRONMENT="development",
+                DEBUG=False,
+            )
+        )
+        with TestClient(dev_app) as dev_client:
+            self.assertEqual(dev_client.get("/docs").status_code, 200)
+            self.assertEqual(dev_client.get("/redoc").status_code, 200)
+            self.assertEqual(dev_client.get("/openapi.json").status_code, 200)
+
+        # 3. Docs, redoc, and openapi.json disabled when ENVIRONMENT=production and DEBUG=false
+        prod_app = create_app(
+            Settings(
+                _env_file=None,
+                JWT_SECRET_KEY=secrets.token_hex(32),
+                ENVIRONMENT="production",
+                DEBUG=False,
+            )
+        )
+        with TestClient(prod_app) as prod_client:
+            root_prod = prod_client.get("/")
+            self.assertEqual(root_prod.status_code, 200)
+            self.assertEqual(root_prod.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(prod_client.get("/docs").status_code, 404)
+            self.assertEqual(prod_client.get("/redoc").status_code, 404)
+            self.assertEqual(prod_client.get("/openapi.json").status_code, 404)
+
+        # 4. Production with DEBUG=true allows docs explicitly
+        prod_debug_app = create_app(
+            Settings(
+                _env_file=None,
+                JWT_SECRET_KEY=secrets.token_hex(32),
+                ENVIRONMENT="production",
+                DEBUG=True,
+            )
+        )
+        with TestClient(prod_debug_app) as prod_debug_client:
+            self.assertEqual(prod_debug_client.get("/openapi.json").status_code, 200)
+
+    def test_openapi_contract_security_and_response_codes(self) -> None:
+        spec = self.client.get("/openapi.json").json()
+        public_ops = {
+            ("get", "/"),
+            ("get", "/health"),
+            ("post", "/auth/register"),
+            ("post", "/auth/login"),
+        }
+        rate_limited_ops = {
+            ("get", "/"),
+            ("get", "/health"),
+            ("post", "/auth/register"),
+            ("post", "/auth/login"),
+            ("post", "/auth/change-password"),
+            ("delete", "/auth/me"),
+            ("post", "/wardrobe/items/{item_id}/image"),
+            ("post", "/wardrobe/items/{item_id}/analyze"),
+            ("post", "/recommendations/outfits"),
+            ("post", "/usage-predictions"),
+            ("post", "/purchase-checks"),
+        }
+
+        discovered_ops: set[tuple[str, str]] = set()
+        for path, path_item in spec["paths"].items():
+            for method, op in path_item.items():
+                if method.lower() not in {"get", "post", "put", "patch", "delete"}:
+                    continue
+                key = (method.lower(), path)
+                discovered_ops.add(key)
+                responses = op.get("responses", {})
+                if key in public_ops:
+                    self.assertNotIn("security", op)
+                else:
+                    self.assertIn("security", op, msg=f"Missing Bearer security in OpenAPI for {key}")
+                    self.assertIn("401", responses, msg=f"Missing 401 doc for {key}")
+                    self.assertIn("403", responses, msg=f"Missing 403 doc for {key}")
+                if key in rate_limited_ops:
+                    self.assertIn("429", responses, msg=f"Missing 429 doc for {key}")
+
+        self.assertGreaterEqual(len(discovered_ops), 48)
+        self.assertIn("409", spec["paths"]["/auth/register"]["post"]["responses"])
+        self.assertIn("401", spec["paths"]["/auth/login"]["post"]["responses"])
+        self.assertIn("403", spec["paths"]["/auth/login"]["post"]["responses"])
