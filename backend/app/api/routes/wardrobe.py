@@ -184,15 +184,25 @@ def update_wardrobe_item(
     item_id: uuid.UUID = FastAPIPath(description="UUID of the clothing item."),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
+    storage: ImageStorageBackend = Depends(get_storage_backend),
 ) -> ClothingItem:
     """Partially update a clothing item owned by the authenticated user."""
     item = _get_owned_item(db, item_id=item_id, user_id=current_user.id)
+    old_image_reference = item.image_url
     updates = payload.model_dump(exclude_unset=True)
     for field, value in updates.items():
         setattr(item, field, value)
 
     db.commit()
     db.refresh(item)
+
+    if "image_url" in updates and old_image_reference and item.image_url != old_image_reference:
+        storage.delete_image(
+            old_image_reference,
+            user_id=current_user.id,
+            item_id=item.id,
+        )
+
     return item
 
 
@@ -215,7 +225,11 @@ def delete_wardrobe_item(
 
     db.delete(item)
     db.commit()
-    storage.delete_image(old_image_reference)
+    storage.delete_image(
+        old_image_reference,
+        user_id=current_user.id,
+        item_id=item.id,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -265,11 +279,19 @@ async def upload_wardrobe_item_image(
         db.commit()
     except Exception:
         db.rollback()
-        storage.delete_image(new_image_reference)
+        storage.delete_image(
+            new_image_reference,
+            user_id=current_user.id,
+            item_id=item.id,
+        )
         raise
 
     if old_image_reference and old_image_reference != new_image_reference:
-        storage.delete_image(old_image_reference)
+        storage.delete_image(
+            old_image_reference,
+            user_id=current_user.id,
+            item_id=item.id,
+        )
 
     db.refresh(item)
     return item

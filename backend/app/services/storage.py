@@ -86,7 +86,13 @@ class ImageStorageBackend(ABC):
         """Persist image bytes and return a stored database reference."""
 
     @abstractmethod
-    def delete_image(self, reference: str | None) -> None:
+    def delete_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID | None = None,
+        item_id: uuid.UUID | None = None,
+    ) -> None:
         """Safely delete a previously stored image reference if managed by this backend."""
 
     @abstractmethod
@@ -140,11 +146,38 @@ class LocalPrivateStorage(ImageStorageBackend):
         target_path.write_bytes(data)
         return f"{_LOCAL_SCHEME}{relative_key}"
 
-    def delete_image(self, reference: str | None) -> None:
+    def _resolve_owned_item_reference(
+        self,
+        reference: str,
+        *,
+        user_id: uuid.UUID,
+        item_id: uuid.UUID,
+    ) -> Path:
+        target_path = self.resolve_reference(reference)
+        relative_key = reference.removeprefix(_LOCAL_SCHEME).strip().lstrip("/\\")
+        expected_prefix = f"users/{user_id}/items/{item_id}/"
+        if not relative_key.startswith(expected_prefix):
+            raise ValueError("Stored image reference does not match item ownership scope.")
+        return target_path
+
+    def delete_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID | None = None,
+        item_id: uuid.UUID | None = None,
+    ) -> None:
         if not reference or not reference.startswith(_LOCAL_SCHEME):
             return
         try:
-            target_path = self.resolve_reference(reference)
+            if user_id is not None and item_id is not None:
+                target_path = self._resolve_owned_item_reference(
+                    reference,
+                    user_id=user_id,
+                    item_id=item_id,
+                )
+            else:
+                target_path = self.resolve_reference(reference)
         except ValueError:
             return
         if target_path.is_file():
@@ -160,11 +193,11 @@ class LocalPrivateStorage(ImageStorageBackend):
         if not reference or not reference.startswith(_LOCAL_SCHEME):
             raise FileNotFoundError("No private local image stored for this item.")
 
-        target_path = self.resolve_reference(reference)
-        relative_key = reference.removeprefix(_LOCAL_SCHEME).strip().lstrip("/\\")
-        expected_prefix = f"users/{user_id}/items/{item_id}/"
-        if not relative_key.startswith(expected_prefix):
-            raise ValueError("Stored image reference does not match item ownership scope.")
+        target_path = self._resolve_owned_item_reference(
+            reference,
+            user_id=user_id,
+            item_id=item_id,
+        )
 
         if not target_path.is_file():
             raise FileNotFoundError("Stored image file does not exist.")

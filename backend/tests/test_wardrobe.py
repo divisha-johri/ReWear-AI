@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -630,3 +632,178 @@ class WardrobeApiTests(unittest.TestCase):
         )
         self.assertEqual(symlink_res.status_code, 404)
         self.assertNotIn(str(self.storage.base_dir), symlink_res.text)
+
+    def test_patch_image_url_cleanup_and_safety(self) -> None:
+        alice_id, alice_headers = self._register_and_login("alice-cleanup@example.com", "Alice")
+        bob_id, bob_headers = self._register_and_login("bob-cleanup@example.com", "Bob")
+
+        item1 = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Cashmere Sweater", "category": "tops"},
+        ).json()
+        item1_id = item1["id"]
+
+        item2 = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Silk Skirt", "category": "bottoms"},
+        ).json()
+        item2_id = item2["id"]
+
+        bob_item = self.client.post(
+            "/wardrobe/items",
+            headers=bob_headers,
+            json={"name": "Bob Jacket", "category": "outerwear"},
+        ).json()
+        bob_item_id = bob_item["id"]
+
+        # Upload initial images for Alice's item1, Alice's item2, and Bob's item
+        upload1 = self.client.post(
+            f"/wardrobe/items/{item1_id}/image",
+            headers=alice_headers,
+            files={"file": ("sweater.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(upload1.status_code, 200)
+        ref1 = upload1.json()["image_url"]
+        path1 = self.storage.resolve_reference(ref1)
+        self.assertTrue(path1.is_file())
+
+        upload_item2 = self.client.post(
+            f"/wardrobe/items/{item2_id}/image",
+            headers=alice_headers,
+            files={"file": ("skirt.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(upload_item2.status_code, 200)
+        ref_item2 = upload_item2.json()["image_url"]
+        path_item2 = self.storage.resolve_reference(ref_item2)
+
+        upload_bob = self.client.post(
+            f"/wardrobe/items/{bob_item_id}/image",
+            headers=bob_headers,
+            files={"file": ("jacket.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(upload_bob.status_code, 200)
+        ref_bob = upload_bob.json()["image_url"]
+        path_bob = self.storage.resolve_reference(ref_bob)
+
+        # 1. PATCH without image_url keeps existing file intact
+        no_img_patch = self.client.patch(
+            f"/wardrobe/items/{item1_id}",
+            headers=alice_headers,
+            json={"brand": "Uniqlo"},
+        )
+        self.assertEqual(no_img_patch.status_code, 200)
+        self.assertTrue(path1.is_file())
+
+        # 2. PATCH with identical image_url keeps existing file intact
+        same_img_patch = self.client.patch(
+            f"/wardrobe/items/{item1_id}",
+            headers=alice_headers,
+            json={"image_url": ref1},
+        )
+        self.assertEqual(same_img_patch.status_code, 200)
+        self.assertTrue(path1.is_file())
+
+        # 3. Failed validation or DB commit failure preserves old file
+        bad_patch = self.client.patch(
+            f"/wardrobe/items/{item1_id}",
+            headers=alice_headers,
+            json={"name": None, "image_url": None},
+        )
+        self.assertEqual(bad_patch.status_code, 422)
+        self.assertTrue(path1.is_file())
+
+        with patch.object(
+            Session,
+            "commit",
+            side_effect=OperationalError("COMMIT", {}, Exception("simulated commit failure")),
+        ):
+            with self.assertRaises(OperationalError):
+                self.client.patch(
+                    f"/wardrobe/items/{item1_id}",
+                    headers=alice_headers,
+                    json={"image_url": None},
+                )
+        self.assertTrue(path1.is_file())
+        self.assertEqual(
+            self.client.get(f"/wardrobe/items/{item1_id}", headers=alice_headers).json()["image_url"],
+            ref1,
+        )
+
+        # 4. PATCH to null cleans up old local:// file after DB commit
+        clear_patch = self.client.patch(
+            f"/wardrobe/items/{item1_id}",
+            headers=alice_headers,
+            json={"image_url": None},
+        )
+        self.assertEqual(clear_patch.status_code, 200)
+        self.assertIsNone(clear_patch.json()["image_url"])
+        self.assertFalse(path1.exists())
+
+        # 5. Re-upload then PATCH to external URL cleans up old local:// file
+        upload2 = self.client.post(
+            f"/wardrobe/items/{item1_id}/image",
+            headers=alice_headers,
+            files={"file": ("sweater.jpg", VALID_JPEG_BYTES, "image/jpeg")},
+        )
+        self.assertEqual(upload2.status_code, 200)
+        ref2 = upload2.json()["image_url"]
+        path2 = self.storage.resolve_reference(ref2)
+        self.assertTrue(path2.is_file())
+
+        ext_patch = self.client.patch(
+            f"/wardrobe/items/{item1_id}",
+            headers=alice_headers,
+            json={"image_url": "https://cdn.example.com/sweater.jpg"},
+        )
+        self.assertEqual(ext_patch.status_code, 200)
+        self.assertEqual(ext_patch.json()["image_url"], "https://cdn.example.com/sweater.jpg")
+        self.assertFalse(path2.exists())
+
+        # 6. Re-upload then PATCH to another local:// file in same item deletes old, preserves new
+        upload3 = self.client.post(
+            f"/wardrobe/items/{item1_id}/image",
+            headers=alice_headers,
+            files={"file": ("v3.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(upload3.status_code, 200)
+        ref3 = upload3.json()["image_url"]
+        path3 = self.storage.resolve_reference(ref3)
+
+        new_local_ref = self.storage.save_item_image(
+            user_id=alice_id,
+            item_id=item1_id,
+            data=VALID_JPEG_BYTES,
+            extension=".jpg",
+        )
+        new_local_path = self.storage.resolve_reference(new_local_ref)
+        swap_patch = self.client.patch(
+            f"/wardrobe/items/{item1_id}",
+            headers=alice_headers,
+            json={"image_url": new_local_ref},
+        )
+        self.assertEqual(swap_patch.status_code, 200)
+        self.assertFalse(path3.exists())
+        self.assertTrue(new_local_path.is_file())
+
+        # 7. Clearing or replacing a cross-user or cross-item local:// ref must NEVER delete their file
+        for foreign_ref in (ref_bob, ref_item2):
+            self.assertEqual(
+                self.client.patch(
+                    f"/wardrobe/items/{item1_id}",
+                    headers=alice_headers,
+                    json={"image_url": foreign_ref},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.patch(
+                    f"/wardrobe/items/{item1_id}",
+                    headers=alice_headers,
+                    json={"image_url": None},
+                ).status_code,
+                200,
+            )
+            self.assertTrue(path_bob.is_file())
+            self.assertTrue(path_item2.is_file())
