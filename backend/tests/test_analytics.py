@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
 from app.core.config import get_settings
+from app.core.rate_limit import limiter
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -23,6 +24,7 @@ class AnalyticsApiTests(unittest.TestCase):
         self._prev_secret = os.environ.get("JWT_SECRET_KEY")
         os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
         get_settings.cache_clear()
+        limiter.reset()
 
         self.engine = create_engine(
             "sqlite:///:memory:",

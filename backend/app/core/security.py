@@ -27,12 +27,31 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 
+_INSECURE_SECRET_PLACEHOLDERS = {
+    "changeme",
+    "change-me",
+    "default",
+    "dev-secret",
+    "jwt-secret",
+    "replace-me",
+    "secret",
+    "your-secret-key",
+}
+_MIN_JWT_SECRET_LENGTH = 32
+
+
 def get_jwt_secret(settings: Settings | None = None) -> str:
-    """Return the configured JWT signing secret or fail if unset."""
+    """Return the configured JWT signing secret or fail if missing or insecure."""
     resolved = settings or get_settings()
     secret = (resolved.JWT_SECRET_KEY or "").strip()
     if not secret:
         raise RuntimeError("JWT_SECRET_KEY environment variable must be set.")
+    if (secret.startswith("<") and secret.endswith(">")) or secret.lower() in _INSECURE_SECRET_PLACEHOLDERS:
+        raise RuntimeError("JWT_SECRET_KEY must not use a placeholder or default value.")
+    if len(secret) < _MIN_JWT_SECRET_LENGTH:
+        raise RuntimeError(
+            f"JWT_SECRET_KEY must be at least {_MIN_JWT_SECRET_LENGTH} characters long."
+        )
     return secret
 
 
