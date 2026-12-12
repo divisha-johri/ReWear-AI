@@ -2,7 +2,16 @@ import json
 from functools import lru_cache
 from urllib.parse import urlsplit
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+SUPPORTED_VISION_BACKBONES = {
+    "mobilenetv3_large": "mobilenet_v3_large",
+    "mobilenet_v3_large": "mobilenet_v3_large",
+    "resnet50": "resnet50",
+    "resnet_50": "resnet50",
+}
 
 
 def _is_valid_cors_origin(origin: str) -> bool:
@@ -37,9 +46,26 @@ class Settings(BaseSettings):
         "http://127.0.0.1:8080"
     )
     CORS_ALLOW_CREDENTIALS: bool = True
+    ML_ENABLED: bool = False
+    VISION_ENABLED: bool = False
+    VISION_BACKBONE: str = "mobilenet_v3_large"
+    VISION_CHECKPOINT_PATH: str | None = None
+    VISION_PRETRAINED: bool = False
+    VISION_EMBEDDING_MODEL_VERSION: str = "resnet50-imagenet-v1"
     STORAGE_BACKEND: str = "local"
     MEDIA_STORAGE_DIR: str = "storage/private/wardrobe"
     MAX_IMAGE_UPLOAD_BYTES: int = 5 * 1024 * 1024
+
+    @field_validator("VISION_BACKBONE")
+    @classmethod
+    def _validate_vision_backbone(cls, value: str) -> str:
+        normalized = value.strip().lower().replace("-", "_")
+        canonical = SUPPORTED_VISION_BACKBONES.get(normalized)
+        if canonical is None:
+            raise ValueError(
+                "VISION_BACKBONE must be one of: mobilenet_v3_large, resnet50."
+            )
+        return canonical
 
     model_config = SettingsConfigDict(
         env_file=".env",

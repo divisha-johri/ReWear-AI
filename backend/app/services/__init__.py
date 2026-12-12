@@ -8,12 +8,36 @@ from app.services.analytics import (
     get_wardrobe_utilization,
     get_wear_frequency,
 )
+from app.services.ml_integration import (
+    MLDependencyError,
+    MLInferenceError,
+    MLIntegrationError,
+    MLServiceDisabledError,
+    predict_usage,
+    recommend_outfits,
+    score_purchase_compatibility,
+)
 from app.services.storage import (
     ALLOWED_IMAGE_MIME_TYPES,
     ImageStorageBackend,
     LocalPrivateStorage,
     get_image_storage,
     validate_image_upload,
+)
+from app.services.vision_integration import (
+    EMBEDDING_DIMENSION,
+    VisionCheckpointError,
+    VisionDependencyError,
+    VisionInferenceError,
+    VisionIntegrationError,
+    VisionServiceDisabledError,
+    analyze_wardrobe_item_image,
+    classify_garment_image,
+    evaluate_purchase_candidate_image,
+    extract_garment_image_colors,
+    extract_garment_image_embedding,
+    resolve_checkpoint_path,
+    validate_embedding_vector,
 )
 from app.services.wear_tracking import (
     get_affected_clothing_item_ids,
@@ -23,8 +47,23 @@ from app.services.wear_tracking import (
 
 __all__ = [
     "ALLOWED_IMAGE_MIME_TYPES",
+    "EMBEDDING_DIMENSION",
     "ImageStorageBackend",
     "LocalPrivateStorage",
+    "MLDependencyError",
+    "MLInferenceError",
+    "MLIntegrationError",
+    "MLServiceDisabledError",
+    "VisionCheckpointError",
+    "VisionDependencyError",
+    "VisionInferenceError",
+    "VisionIntegrationError",
+    "VisionServiceDisabledError",
+    "analyze_wardrobe_item_image",
+    "classify_garment_image",
+    "evaluate_purchase_candidate_image",
+    "extract_garment_image_colors",
+    "extract_garment_image_embedding",
     "get_affected_clothing_item_ids",
     "get_analytics_overview",
     "get_image_storage",
@@ -34,6 +73,11 @@ __all__ = [
     "get_wardrobe_utilization",
     "get_wear_frequency",
     "normalize_utc",
+    "predict_usage",
+    "recommend_outfits",
+    "resolve_checkpoint_path",
+    "score_purchase_compatibility",
     "sync_clothing_items_wear_stats",
+    "validate_embedding_vector",
     "validate_image_upload",
 ]

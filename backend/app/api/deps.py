@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User
+from app.services.storage import ImageStorageBackend, get_image_storage
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -50,3 +51,8 @@ def get_current_active_user(
             detail="Inactive user account",
         )
     return current_user
+
+
+def get_storage_backend() -> ImageStorageBackend:
+    """Provide the configured image storage backend."""
+    return get_image_storage()

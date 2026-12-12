@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import logging
+import shutil
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_IMAGE_MIME_TYPES: dict[str, str] = {
     "image/jpeg": ".jpg",
@@ -92,6 +97,7 @@ class ImageStorageBackend(ABC):
         *,
         user_id: uuid.UUID | None = None,
         item_id: uuid.UUID | None = None,
+        check_id: uuid.UUID | None = None,
     ) -> None:
         """Safely delete a previously stored image reference if managed by this backend."""
 
@@ -104,6 +110,37 @@ class ImageStorageBackend(ABC):
         item_id: uuid.UUID,
     ) -> tuple[bytes, str]:
         """Safely load image bytes and media type for an owned item image reference."""
+
+    @abstractmethod
+    def save_purchase_check_image(
+        self,
+        *,
+        user_id: uuid.UUID,
+        check_id: uuid.UUID,
+        data: bytes,
+        extension: str,
+    ) -> str:
+        """Persist a prospective purchase image privately and return its reference."""
+
+    @abstractmethod
+    def read_purchase_check_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID,
+        check_id: uuid.UUID,
+    ) -> tuple[bytes, str]:
+        """Safely load image bytes and media type for an owned purchase check image."""
+
+    @abstractmethod
+    def delete_user_images(
+        self,
+        *,
+        user_id: uuid.UUID,
+        item_references: Iterable[tuple[uuid.UUID, str | None]] = (),
+        purchase_check_references: Iterable[tuple[uuid.UUID, str | None]] = (),
+    ) -> None:
+        """Best-effort cleanup of all private images owned by a deleted user."""
 
 
 class LocalPrivateStorage(ImageStorageBackend):
@@ -128,11 +165,10 @@ class LocalPrivateStorage(ImageStorageBackend):
         relative_key = reference.removeprefix(_LOCAL_SCHEME)
         return self._safe_resolve(relative_key)
 
-    def save_item_image(
+    def _save_scoped_image(
         self,
         *,
-        user_id: uuid.UUID,
-        item_id: uuid.UUID,
+        relative_dir: str,
         data: bytes,
         extension: str,
     ) -> str:
@@ -140,65 +176,37 @@ class LocalPrivateStorage(ImageStorageBackend):
         if clean_ext not in ALLOWED_IMAGE_MIME_TYPES.values():
             raise ValueError("Unsupported image extension.")
 
-        relative_key = f"users/{user_id}/items/{item_id}/{uuid.uuid4().hex}{clean_ext}"
+        relative_key = f"{relative_dir}/{uuid.uuid4().hex}{clean_ext}"
         target_path = self._safe_resolve(relative_key)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_bytes(data)
         return f"{_LOCAL_SCHEME}{relative_key}"
 
-    def _resolve_owned_item_reference(
+    def _resolve_scoped_reference(
         self,
         reference: str,
         *,
-        user_id: uuid.UUID,
-        item_id: uuid.UUID,
+        expected_prefix: str,
     ) -> Path:
         target_path = self.resolve_reference(reference)
         relative_key = reference.removeprefix(_LOCAL_SCHEME).strip().lstrip("/\\")
-        expected_prefix = f"users/{user_id}/items/{item_id}/"
         if not relative_key.startswith(expected_prefix):
-            raise ValueError("Stored image reference does not match item ownership scope.")
+            raise ValueError("Stored image reference does not match resource ownership scope.")
         return target_path
 
-    def delete_image(
+    def _read_scoped_image(
         self,
         reference: str | None,
         *,
-        user_id: uuid.UUID | None = None,
-        item_id: uuid.UUID | None = None,
-    ) -> None:
-        if not reference or not reference.startswith(_LOCAL_SCHEME):
-            return
-        try:
-            if user_id is not None and item_id is not None:
-                target_path = self._resolve_owned_item_reference(
-                    reference,
-                    user_id=user_id,
-                    item_id=item_id,
-                )
-            else:
-                target_path = self.resolve_reference(reference)
-        except ValueError:
-            return
-        if target_path.is_file():
-            target_path.unlink()
-
-    def read_item_image(
-        self,
-        reference: str | None,
-        *,
-        user_id: uuid.UUID,
-        item_id: uuid.UUID,
+        expected_prefix: str,
     ) -> tuple[bytes, str]:
         if not reference or not reference.startswith(_LOCAL_SCHEME):
-            raise FileNotFoundError("No private local image stored for this item.")
+            raise FileNotFoundError("No private local image stored for this resource.")
 
-        target_path = self._resolve_owned_item_reference(
+        target_path = self._resolve_scoped_reference(
             reference,
-            user_id=user_id,
-            item_id=item_id,
+            expected_prefix=expected_prefix,
         )
-
         if not target_path.is_file():
             raise FileNotFoundError("Stored image file does not exist.")
 
@@ -209,6 +217,117 @@ class LocalPrivateStorage(ImageStorageBackend):
 
         detected_mime, _ext = detected
         return data, detected_mime
+
+    def save_item_image(
+        self,
+        *,
+        user_id: uuid.UUID,
+        item_id: uuid.UUID,
+        data: bytes,
+        extension: str,
+    ) -> str:
+        return self._save_scoped_image(
+            relative_dir=f"users/{user_id}/items/{item_id}",
+            data=data,
+            extension=extension,
+        )
+
+    def save_purchase_check_image(
+        self,
+        *,
+        user_id: uuid.UUID,
+        check_id: uuid.UUID,
+        data: bytes,
+        extension: str,
+    ) -> str:
+        return self._save_scoped_image(
+            relative_dir=f"users/{user_id}/purchase_checks/{check_id}",
+            data=data,
+            extension=extension,
+        )
+
+    def delete_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID | None = None,
+        item_id: uuid.UUID | None = None,
+        check_id: uuid.UUID | None = None,
+    ) -> None:
+        if not reference or not reference.startswith(_LOCAL_SCHEME):
+            return
+        try:
+            if user_id is not None and item_id is not None:
+                target_path = self._resolve_scoped_reference(
+                    reference,
+                    expected_prefix=f"users/{user_id}/items/{item_id}/",
+                )
+            elif user_id is not None and check_id is not None:
+                target_path = self._resolve_scoped_reference(
+                    reference,
+                    expected_prefix=f"users/{user_id}/purchase_checks/{check_id}/",
+                )
+            else:
+                target_path = self.resolve_reference(reference)
+            if target_path.is_file():
+                target_path.unlink()
+        except ValueError:
+            return
+        except OSError as exc:
+            logger.warning(
+                "Failed to remove private image file '%s': %s",
+                reference,
+                exc,
+            )
+
+    def read_item_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID,
+        item_id: uuid.UUID,
+    ) -> tuple[bytes, str]:
+        return self._read_scoped_image(
+            reference,
+            expected_prefix=f"users/{user_id}/items/{item_id}/",
+        )
+
+    def read_purchase_check_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID,
+        check_id: uuid.UUID,
+    ) -> tuple[bytes, str]:
+        return self._read_scoped_image(
+            reference,
+            expected_prefix=f"users/{user_id}/purchase_checks/{check_id}/",
+        )
+
+    def delete_user_images(
+        self,
+        *,
+        user_id: uuid.UUID,
+        item_references: Iterable[tuple[uuid.UUID, str | None]] = (),
+        purchase_check_references: Iterable[tuple[uuid.UUID, str | None]] = (),
+    ) -> None:
+        for item_id, ref in item_references:
+            self.delete_image(ref, user_id=user_id, item_id=item_id)
+        for check_id, ref in purchase_check_references:
+            self.delete_image(ref, user_id=user_id, check_id=check_id)
+
+        try:
+            user_dir = self._safe_resolve(f"users/{user_id}")
+            if user_dir != self.base_dir and user_dir.exists():
+                shutil.rmtree(user_dir)
+        except ValueError:
+            return
+        except OSError as exc:
+            logger.warning(
+                "Failed to remove private storage directory for user '%s': %s",
+                user_id,
+                exc,
+            )
 
 
 def get_image_storage(settings: Settings | None = None) -> ImageStorageBackend:

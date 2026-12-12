@@ -10,6 +10,7 @@ from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.clothing_item import ClothingItem
+    from app.models.clothing_item_embedding import ClothingItemEmbedding
     from app.models.outfit import Outfit
     from app.models.outfit_item import OutfitItem
     from app.models.purchase_check import PurchaseCheck
@@ -73,4 +74,10 @@ class User(TimestampMixin, Base):
         foreign_keys="[UsagePrediction.user_id]",
         cascade="all, delete-orphan",
         overlaps="usage_predictions",
+    )
+    clothing_item_embeddings: Mapped[list[ClothingItemEmbedding]] = relationship(
+        back_populates="user",
+        foreign_keys="[ClothingItemEmbedding.user_id]",
+        cascade="all, delete-orphan",
+        overlaps="embeddings",
     )

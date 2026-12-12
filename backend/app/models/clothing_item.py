@@ -24,6 +24,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from app.models.clothing_item_embedding import ClothingItemEmbedding
     from app.models.outfit_item import OutfitItem
     from app.models.usage_prediction import UsagePrediction
     from app.models.user import User
@@ -85,4 +86,10 @@ class ClothingItem(TimestampMixin, Base):
         foreign_keys="[UsagePrediction.clothing_item_id]",
         cascade="all, delete-orphan",
         overlaps="usage_predictions,user",
+    )
+    embeddings: Mapped[list[ClothingItemEmbedding]] = relationship(
+        back_populates="clothing_item",
+        foreign_keys="[ClothingItemEmbedding.clothing_item_id]",
+        cascade="all, delete-orphan",
+        overlaps="clothing_item_embeddings,user",
     )
