@@ -23,6 +23,7 @@ from app.models import (
 )
 from app.schemas import (
     ClothingItemCreate,
+    ClothingItemCreateRequest,
     ClothingItemRead,
     ClothingItemUpdate,
     OutfitCreate,
@@ -429,7 +430,7 @@ class DatabaseArchitectureTests(unittest.TestCase):
             )
 
         user_update = UserUpdate(full_name="Updated Name")
-        item_update = ClothingItemUpdate(wear_count=5)
+        item_update = ClothingItemUpdate(brand="Uniqlo")
         outfit_update = OutfitUpdate(is_favorite=True)
         outfit_item_update = OutfitItemUpdate(sort_order=2)
         wear_log_update = WearLogUpdate(notes="Updated note")
@@ -438,10 +439,38 @@ class DatabaseArchitectureTests(unittest.TestCase):
         pred_update = UsagePredictionUpdate(predicted_wears=4.0)
 
         self.assertEqual(user_update.model_dump(exclude_unset=True), {"full_name": "Updated Name"})
-        self.assertEqual(item_update.model_dump(exclude_unset=True), {"wear_count": 5})
+        self.assertEqual(item_update.model_dump(exclude_unset=True), {"brand": "Uniqlo"})
         self.assertEqual(outfit_update.model_dump(exclude_unset=True), {"is_favorite": True})
         self.assertEqual(outfit_item_update.model_dump(exclude_unset=True), {"sort_order": 2})
         self.assertEqual(wear_log_update.model_dump(exclude_unset=True), {"notes": "Updated note"})
         self.assertEqual(rec_update.model_dump(exclude_unset=True), {"status": "accepted"})
         self.assertEqual(check_update.model_dump(exclude_unset=True), {"verdict": "skip"})
         self.assertEqual(pred_update.model_dump(exclude_unset=True), {"predicted_wears": 4.0})
+
+        # Server-managed wear stats must be excluded from API write schemas but kept in Read/DB Create
+        self.assertNotIn("wear_count", ClothingItemCreateRequest.model_fields)
+        self.assertNotIn("last_worn_at", ClothingItemCreateRequest.model_fields)
+        self.assertNotIn("wear_count", ClothingItemUpdate.model_fields)
+        self.assertNotIn("last_worn_at", ClothingItemUpdate.model_fields)
+        self.assertIn("wear_count", ClothingItemCreate.model_fields)
+        self.assertIn("last_worn_at", ClothingItemCreate.model_fields)
+        self.assertIn("wear_count", ClothingItemRead.model_fields)
+        self.assertIn("last_worn_at", ClothingItemRead.model_fields)
+
+        # Explicit null values on non-nullable DB fields must be rejected
+        for kwargs in ({"name": None}, {"category": None}, {"is_archived": None}):
+            with self.assertRaises(ValidationError):
+                ClothingItemUpdate(**kwargs)
+
+        for kwargs in ({"name": None}, {"is_favorite": None}, {"is_favourite": None}):
+            with self.assertRaises(ValidationError):
+                OutfitUpdate(**kwargs)
+
+        for kwargs in ({"worn_at": None}, {"clothing_item_id": None, "outfit_id": None}):
+            with self.assertRaises(ValidationError):
+                WearLogUpdate(**kwargs)
+
+        # Nullable fields remain clearable
+        self.assertEqual(ClothingItemUpdate(color=None).model_dump(exclude_unset=True), {"color": None})
+        self.assertEqual(OutfitUpdate(description=None).model_dump(exclude_unset=True), {"description": None})
+        self.assertEqual(WearLogUpdate(notes=None).model_dump(exclude_unset=True), {"notes": None})

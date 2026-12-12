@@ -3,7 +3,9 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+
+from app.schemas._validators import reject_null
 
 
 class ClothingItemBase(BaseModel):
@@ -20,8 +22,6 @@ class ClothingItemBase(BaseModel):
     image_url: str | None = Field(default=None, max_length=500)
     purchase_price: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
     purchase_date: date | None = None
-    wear_count: int = Field(default=0, ge=0)
-    last_worn_at: datetime | None = None
     is_archived: bool = False
     attributes: dict[str, Any] | None = None
 
@@ -30,10 +30,12 @@ class ClothingItemCreate(ClothingItemBase):
     """Schema for creating a ClothingItem with an explicit user_id (internal/DB)."""
 
     user_id: uuid.UUID
+    wear_count: int = Field(default=0, ge=0)
+    last_worn_at: datetime | None = None
 
 
 class ClothingItemCreateRequest(ClothingItemBase):
-    """API request payload for creating a ClothingItem (user_id is derived from JWT)."""
+    """API request payload for creating a ClothingItem (user_id and wear stats are server-managed)."""
 
 
 class ClothingItemUpdate(BaseModel):
@@ -50,10 +52,13 @@ class ClothingItemUpdate(BaseModel):
     image_url: str | None = Field(default=None, max_length=500)
     purchase_price: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
     purchase_date: date | None = None
-    wear_count: int | None = Field(default=None, ge=0)
-    last_worn_at: datetime | None = None
     is_archived: bool | None = None
     attributes: dict[str, Any] | None = None
+
+    @field_validator("name", "category", "is_archived", mode="before")
+    @classmethod
+    def _reject_null_non_nullable(cls, value: Any, info: ValidationInfo) -> Any:
+        return reject_null(value, info)
 
 
 class ClothingItemRead(ClothingItemBase):
@@ -63,5 +68,7 @@ class ClothingItemRead(ClothingItemBase):
 
     id: uuid.UUID
     user_id: uuid.UUID
+    wear_count: int = Field(default=0, ge=0)
+    last_worn_at: datetime | None = None
     created_at: datetime
     updated_at: datetime

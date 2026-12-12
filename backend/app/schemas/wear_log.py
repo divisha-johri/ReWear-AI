@@ -1,7 +1,10 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+
+from app.schemas._validators import reject_null
 
 
 class WearLogBase(BaseModel):
@@ -48,6 +51,22 @@ class WearLogUpdate(BaseModel):
     weather_condition: str | None = Field(default=None, max_length=80)
     temperature_c: float | None = None
     notes: str | None = None
+
+    @field_validator("worn_at", mode="before")
+    @classmethod
+    def _reject_null_non_nullable(cls, value: Any, info: ValidationInfo) -> Any:
+        return reject_null(value, info)
+
+    @model_validator(mode="after")
+    def validate_target_not_cleared(self) -> "WearLogUpdate":
+        if (
+            "clothing_item_id" in self.model_fields_set
+            and "outfit_id" in self.model_fields_set
+            and self.clothing_item_id is None
+            and self.outfit_id is None
+        ):
+            raise ValueError("Either clothing_item_id or outfit_id must remain set.")
+        return self
 
 
 class WearLogRead(WearLogBase):

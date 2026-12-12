@@ -1,7 +1,18 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+
+from app.schemas._validators import reject_null
 
 from app.schemas.clothing_item import ClothingItemRead
 from app.schemas.outfit_item import OutfitItemRead
@@ -88,6 +99,11 @@ class OutfitUpdate(BaseModel):
         default=None,
         description="If provided, replaces the outfit's items using clothing item UUIDs.",
     )
+
+    @field_validator("name", "is_favorite", mode="before")
+    @classmethod
+    def _reject_null_non_nullable(cls, value: Any, info: ValidationInfo) -> Any:
+        return reject_null(value, info)
 
     @model_validator(mode="after")
     def validate_items_input(self) -> "OutfitUpdate":

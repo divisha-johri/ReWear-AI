@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
 from app.core.config import get_settings
+from app.core.rate_limit import limiter
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -23,6 +24,7 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
         self._prev_secret = os.environ.get("JWT_SECRET_KEY")
         os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
         get_settings.cache_clear()
+        limiter.reset()
 
         self.engine = create_engine(
             "sqlite:///:memory:",
@@ -451,3 +453,81 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
         self.assertIn("/outfits/{outfit_id}", openapi_paths)
         self.assertIn("/wear-logs", openapi_paths)
         self.assertIn("/wear-logs/{log_id}", openapi_paths)
+
+    def test_patch_outfit_and_wear_log_reject_explicit_null_non_nullable_fields(self) -> None:
+        _, alice_headers = self._register_and_login("alice-patch-null@example.com", "Alice")
+        shirt = self._create_item(alice_headers, name="Poplin Shirt", category="tops")
+        outfit = self.client.post(
+            "/outfits",
+            headers=alice_headers,
+            json={
+                "name": "Office Smart",
+                "description": "Crisp weekday look",
+                "is_favorite": True,
+                "clothing_item_ids": [shirt["id"]],
+            },
+        ).json()
+
+        for payload in ({"name": None}, {"is_favorite": None}, {"is_favourite": None}):
+            res = self.client.patch(
+                f"/outfits/{outfit['id']}",
+                headers=alice_headers,
+                json=payload,
+            )
+            self.assertEqual(res.status_code, 422)
+
+        clear_outfit = self.client.patch(
+            f"/outfits/{outfit['id']}",
+            headers=alice_headers,
+            json={"description": None},
+        )
+        self.assertEqual(clear_outfit.status_code, 200)
+        self.assertIsNone(clear_outfit.json()["description"])
+        self.assertEqual(clear_outfit.json()["name"], "Office Smart")
+        self.assertTrue(clear_outfit.json()["is_favorite"])
+
+        wear_log = self.client.post(
+            "/wear-logs",
+            headers=alice_headers,
+            json={
+                "clothing_item_id": shirt["id"],
+                "worn_at": "2026-06-01T09:00:00Z",
+                "notes": "Morning commute",
+            },
+        ).json()
+
+        for payload in (
+            {"worn_at": None},
+            {"clothing_item_id": None, "outfit_id": None},
+            {"clothing_item_id": None},
+        ):
+            res = self.client.patch(
+                f"/wear-logs/{wear_log['id']}",
+                headers=alice_headers,
+                json=payload,
+            )
+            self.assertEqual(res.status_code, 422)
+
+        clear_log = self.client.patch(
+            f"/wear-logs/{wear_log['id']}",
+            headers=alice_headers,
+            json={"notes": None},
+        )
+        self.assertEqual(clear_log.status_code, 200)
+        self.assertIsNone(clear_log.json()["notes"])
+        self.assertTrue(clear_log.json()["worn_at"].startswith("2026-06-01T09:00:00"))
+
+        # POST /wear-logs accepts explicit worn_at: null and defaults to UTC now
+        before_create = datetime.now(timezone.utc)
+        null_worn_at_post = self.client.post(
+            "/wear-logs",
+            headers=alice_headers,
+            json={"clothing_item_id": shirt["id"], "worn_at": None},
+        )
+        after_create = datetime.now(timezone.utc)
+        self.assertEqual(null_worn_at_post.status_code, 201)
+        returned_worn_at = datetime.fromisoformat(null_worn_at_post.json()["worn_at"])
+        if returned_worn_at.tzinfo is None:
+            returned_worn_at = returned_worn_at.replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual(returned_worn_at, before_create.replace(microsecond=0))
+        self.assertLessEqual(returned_worn_at, after_create)
