@@ -1,12 +1,8 @@
-from pydantic import BaseModel, Field, field_validator
+from typing import Literal
 
-from app.schemas.user import EMAIL_PATTERN
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-
-def _normalize_email(value: object) -> object:
-    if isinstance(value, str):
-        return value.strip().lower()
-    return value
+from app.schemas.user import EMAIL_PATTERN, normalize_email_value, strip_optional_text
 
 
 class RegisterRequest(BaseModel):
@@ -19,15 +15,12 @@ class RegisterRequest(BaseModel):
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email(cls, value: object) -> object:
-        return _normalize_email(value)
+        return normalize_email_value(value)
 
     @field_validator("full_name", mode="before")
     @classmethod
     def strip_full_name(cls, value: object) -> object:
-        if isinstance(value, str):
-            stripped = value.strip()
-            return stripped or None
-        return value
+        return strip_optional_text(value)
 
 
 class LoginRequest(BaseModel):
@@ -39,7 +32,7 @@ class LoginRequest(BaseModel):
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email(cls, value: object) -> object:
-        return _normalize_email(value)
+        return normalize_email_value(value)
 
 
 class TokenResponse(BaseModel):
@@ -48,3 +41,32 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+
+
+class ChangePasswordRequest(BaseModel):
+    """Payload for updating an authenticated user's password."""
+
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+    @model_validator(mode="after")
+    def _reject_password_reuse(self) -> "ChangePasswordRequest":
+        if self.new_password == self.current_password:
+            raise ValueError("New password must be different from the current password.")
+        return self
+
+
+class PasswordChangeResponse(BaseModel):
+    """Confirmation message returned after updating a user's password."""
+
+    message: str
+
+
+class AccountDeleteRequest(BaseModel):
+    """Confirmation payload required to permanently delete a user account."""
+
+    password: str = Field(..., min_length=1, max_length=128)
+    confirm: Literal[True] = Field(
+        ...,
+        description="Must be true to confirm permanent account deletion.",
+    )

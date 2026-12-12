@@ -1,10 +1,27 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from app.schemas._validators import reject_null
+
+_MIN_WORN_AT = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MAX_WORN_AT = datetime(2100, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+
+def validate_worn_at_range(value: datetime | None) -> datetime | None:
+    """Restrict worn_at timestamps to 1970..2100 UTC to prevent unbounded analytics spans."""
+    if value is None:
+        return None
+    utc_dt = (
+        value.replace(tzinfo=timezone.utc)
+        if value.tzinfo is None
+        else value.astimezone(timezone.utc)
+    )
+    if utc_dt < _MIN_WORN_AT or utc_dt > _MAX_WORN_AT:
+        raise ValueError("worn_at must be between 1970-01-01 and 2100-12-31 UTC.")
+    return value
 
 
 class WearLogBase(BaseModel):
@@ -34,6 +51,11 @@ class WearLogCreate(WearLogBase):
 class WearLogCreateRequest(WearLogBase):
     """API request payload for recording a wear log (user_id derived from JWT)."""
 
+    @field_validator("worn_at")
+    @classmethod
+    def _validate_worn_at_range(cls, value: datetime | None) -> datetime | None:
+        return validate_worn_at_range(value)
+
     @model_validator(mode="after")
     def validate_target_present(self) -> "WearLogCreateRequest":
         if self.clothing_item_id is None and self.outfit_id is None:
@@ -56,6 +78,11 @@ class WearLogUpdate(BaseModel):
     @classmethod
     def _reject_null_non_nullable(cls, value: Any, info: ValidationInfo) -> Any:
         return reject_null(value, info)
+
+    @field_validator("worn_at")
+    @classmethod
+    def _validate_worn_at_range(cls, value: datetime | None) -> datetime | None:
+        return validate_worn_at_range(value)
 
     @model_validator(mode="after")
     def validate_target_not_cleared(self) -> "WearLogUpdate":

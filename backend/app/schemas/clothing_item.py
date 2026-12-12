@@ -2,10 +2,33 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from app.schemas._validators import reject_null
+from app.schemas._validators import reject_null, strip_required_text
+
+
+def validate_client_image_url(value: object) -> object:
+    """Validate client-supplied image URLs; local:// references remain server-managed."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("image_url must be a valid URL string.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("image_url cannot contain whitespace.")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "local":
+        raise ValueError(
+            "local:// image references are server-managed and cannot be submitted directly."
+        )
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("image_url must be an absolute http:// or https:// URL.")
+    return cleaned
 
 
 class ClothingItemBase(BaseModel):
@@ -37,6 +60,16 @@ class ClothingItemCreate(ClothingItemBase):
 class ClothingItemCreateRequest(ClothingItemBase):
     """API request payload for creating a ClothingItem (user_id and wear stats are server-managed)."""
 
+    @field_validator("name", "category", mode="before")
+    @classmethod
+    def _strip_required_fields(cls, value: object, info: ValidationInfo) -> object:
+        return strip_required_text(value, info)
+
+    @field_validator("image_url", mode="before")
+    @classmethod
+    def _validate_client_image_url(cls, value: object) -> object:
+        return validate_client_image_url(value)
+
 
 class ClothingItemUpdate(BaseModel):
     """Schema for partially updating a ClothingItem."""
@@ -59,6 +92,16 @@ class ClothingItemUpdate(BaseModel):
     @classmethod
     def _reject_null_non_nullable(cls, value: Any, info: ValidationInfo) -> Any:
         return reject_null(value, info)
+
+    @field_validator("name", "category", mode="before")
+    @classmethod
+    def _strip_required_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        return strip_required_text(value, info)
+
+    @field_validator("image_url", mode="before")
+    @classmethod
+    def _validate_client_image_url(cls, value: object) -> object:
+        return validate_client_image_url(value)
 
 
 class ClothingItemRead(ClothingItemBase):

@@ -12,7 +12,14 @@ from app.schemas.analytics import (
     WardrobeUtilizationResponse,
     WearFrequencyResponse,
 )
-from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse
+from app.schemas.auth import (
+    AccountDeleteRequest,
+    ChangePasswordRequest,
+    LoginRequest,
+    PasswordChangeResponse,
+    RegisterRequest,
+    TokenResponse,
+)
 from app.schemas.clothing_item import (
     ClothingItemCreate,
     ClothingItemCreateRequest,
@@ -29,24 +36,54 @@ from app.schemas.outfit import (
     OutfitUpdate,
 )
 from app.schemas.outfit_item import OutfitItemCreate, OutfitItemRead, OutfitItemUpdate
-from app.schemas.purchase_check import PurchaseCheckCreate, PurchaseCheckRead, PurchaseCheckUpdate
+from app.schemas.purchase_check import (
+    PurchaseCheckAnalyzeOptions,
+    PurchaseCheckAnalyzeResponse,
+    PurchaseCheckCreate,
+    PurchaseCheckDetailRead,
+    PurchaseCheckListResponse,
+    PurchaseCheckRead,
+    PurchaseCheckUpdate,
+)
 from app.schemas.recommendation import (
+    OutfitRecommendationGenerateRequest,
     RecommendationCreate,
+    RecommendationDetailRead,
+    RecommendationGenerationResponse,
+    RecommendationListResponse,
     RecommendationRead,
+    RecommendationSaveOutfitRequest,
+    RecommendationStatusUpdate,
     RecommendationUpdate,
 )
 from app.schemas.usage_prediction import (
     UsagePredictionCreate,
+    UsagePredictionDetailRead,
+    UsagePredictionGenerateRequest,
+    UsagePredictionGenerationResponse,
+    UsagePredictionInsufficientItem,
+    UsagePredictionListResponse,
     UsagePredictionRead,
     UsagePredictionUpdate,
 )
-from app.schemas.user import UserCreate, UserRead, UserUpdate
+from app.schemas.user import UserCreate, UserProfileUpdate, UserRead, UserUpdate
+from app.schemas.vision import (
+    ClothingItemEmbeddingRead,
+    ClothingItemEmbeddingStatusResponse,
+    VisionTopPrediction,
+    WardrobeImageAnalysisResponse,
+    WardrobeImageAnalyzeRequest,
+)
 from app.schemas.wear_log import WearLogCreate, WearLogCreateRequest, WearLogRead, WearLogUpdate
 
 __all__ = [
+    "AccountDeleteRequest",
     "AnalyticsOverviewResponse",
+    "ChangePasswordRequest",
     "ClothingItemCreate",
     "ClothingItemCreateRequest",
+    "ClothingItemEmbeddingRead",
+    "ClothingItemEmbeddingStatusResponse",
     "ClothingItemRead",
     "ClothingItemUpdate",
     "DistributionBucket",
@@ -65,22 +102,42 @@ __all__ = [
     "OutfitUpdate",
     "OutfitUsageItem",
     "OutfitUsageResponse",
+    "OutfitRecommendationGenerateRequest",
+    "PasswordChangeResponse",
+    "PurchaseCheckAnalyzeOptions",
+    "PurchaseCheckAnalyzeResponse",
     "PurchaseCheckCreate",
+    "PurchaseCheckDetailRead",
+    "PurchaseCheckListResponse",
     "PurchaseCheckRead",
     "PurchaseCheckUpdate",
     "RecommendationCreate",
+    "RecommendationDetailRead",
+    "RecommendationGenerationResponse",
+    "RecommendationListResponse",
     "RecommendationRead",
+    "RecommendationSaveOutfitRequest",
+    "RecommendationStatusUpdate",
     "RecommendationUpdate",
     "RegisterRequest",
     "TokenResponse",
     "UnusedItemsResponse",
     "UsagePredictionCreate",
+    "UsagePredictionDetailRead",
+    "UsagePredictionGenerateRequest",
+    "UsagePredictionGenerationResponse",
+    "UsagePredictionInsufficientItem",
+    "UsagePredictionListResponse",
     "UsagePredictionRead",
     "UsagePredictionUpdate",
     "UserCreate",
+    "UserProfileUpdate",
     "UserRead",
     "UserUpdate",
+    "VisionTopPrediction",
     "WardrobeDistributionResponse",
+    "WardrobeImageAnalysisResponse",
+    "WardrobeImageAnalyzeRequest",
     "WardrobeUtilizationResponse",
     "WearFrequencyResponse",
     "WearLogCreate",

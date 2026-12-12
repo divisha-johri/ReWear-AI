@@ -12,7 +12,7 @@ from pydantic import (
     model_validator,
 )
 
-from app.schemas._validators import reject_null
+from app.schemas._validators import reject_null, strip_required_text
 
 from app.schemas.clothing_item import ClothingItemRead
 from app.schemas.outfit_item import OutfitItemRead
@@ -56,6 +56,11 @@ class OutfitCreateRequest(OutfitBase):
         default=None,
         description="Convenience list of owned clothing item UUIDs to include in the outfit.",
     )
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_required_name(cls, value: Any, info: ValidationInfo) -> Any:
+        return strip_required_text(value, info)
 
     @model_validator(mode="after")
     def validate_items_input(self) -> "OutfitCreateRequest":
@@ -104,6 +109,11 @@ class OutfitUpdate(BaseModel):
     @classmethod
     def _reject_null_non_nullable(cls, value: Any, info: ValidationInfo) -> Any:
         return reject_null(value, info)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_required_name(cls, value: Any, info: ValidationInfo) -> Any:
+        return strip_required_text(value, info)
 
     @model_validator(mode="after")
     def validate_items_input(self) -> "OutfitUpdate":
