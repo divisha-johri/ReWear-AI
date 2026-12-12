@@ -13,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 import app.models  # noqa: F401
 from app.api.routes.wardrobe import get_storage_backend
 from app.core.config import get_settings
+from app.core.rate_limit import limiter
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -34,6 +35,7 @@ class WardrobeApiTests(unittest.TestCase):
         os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
         os.environ["MAX_IMAGE_UPLOAD_BYTES"] = "1024"
         get_settings.cache_clear()
+        limiter.reset()
 
         self._temp_dir = tempfile.TemporaryDirectory()
         self.storage = LocalPrivateStorage(Path(self._temp_dir.name))
@@ -336,6 +338,10 @@ class WardrobeApiTests(unittest.TestCase):
             ).status_code,
             401,
         )
+        self.assertEqual(
+            self.client.get(f"/wardrobe/items/{fake_id}/image").status_code,
+            401,
+        )
 
     def test_cross_user_access_returns_404(self) -> None:
         _, alice_headers = self._register_and_login("alice@example.com", "Alice")
@@ -372,6 +378,13 @@ class WardrobeApiTests(unittest.TestCase):
             ).status_code,
             404,
         )
+        self.assertEqual(
+            self.client.get(
+                f"/wardrobe/items/{item_id}/image",
+                headers=bob_headers,
+            ).status_code,
+            404,
+        )
 
         # Verify Alice's item remains intact
         alice_item = self.client.get(f"/wardrobe/items/{item_id}", headers=alice_headers)
@@ -388,3 +401,232 @@ class WardrobeApiTests(unittest.TestCase):
         self.assertIn("/wardrobe/items", paths)
         self.assertIn("/wardrobe/items/{item_id}", paths)
         self.assertIn("/wardrobe/items/{item_id}/image", paths)
+        self.assertIn("get", paths["/wardrobe/items/{item_id}/image"])
+        self.assertIn("post", paths["/wardrobe/items/{item_id}/image"])
+
+    def test_server_managed_wear_stats_cannot_be_manipulated_via_wardrobe_api(self) -> None:
+        _, alice_headers = self._register_and_login("alice-stats@example.com", "Alice")
+
+        create_res = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={
+                "name": "White Tee",
+                "category": "tops",
+                "wear_count": 50,
+                "last_worn_at": "2026-01-01T00:00:00Z",
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        created = create_res.json()
+        self.assertEqual(created["wear_count"], 0)
+        self.assertIsNone(created["last_worn_at"])
+
+        wear_res = self.client.post(
+            "/wear-logs",
+            headers=alice_headers,
+            json={"clothing_item_id": created["id"], "worn_at": "2026-05-01T10:00:00Z"},
+        )
+        self.assertEqual(wear_res.status_code, 201)
+
+        patch_res = self.client.patch(
+            f"/wardrobe/items/{created['id']}",
+            headers=alice_headers,
+            json={
+                "brand": "COS",
+                "wear_count": 999,
+                "last_worn_at": None,
+            },
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        patched = patch_res.json()
+        self.assertEqual(patched["brand"], "COS")
+        self.assertEqual(patched["wear_count"], 1)
+        self.assertIsNotNone(patched["last_worn_at"])
+        self.assertTrue(patched["last_worn_at"].startswith("2026-05-01T10:00:00"))
+
+    def test_patch_wardrobe_item_rejects_explicit_null_non_nullable_fields(self) -> None:
+        _, alice_headers = self._register_and_login("alice-null@example.com", "Alice")
+        created = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Denim Jacket", "category": "outerwear", "color": "indigo"},
+        ).json()
+
+        for payload in ({"name": None}, {"category": None}, {"is_archived": None}):
+            res = self.client.patch(
+                f"/wardrobe/items/{created['id']}",
+                headers=alice_headers,
+                json=payload,
+            )
+            self.assertEqual(res.status_code, 422)
+
+        clear_res = self.client.patch(
+            f"/wardrobe/items/{created['id']}",
+            headers=alice_headers,
+            json={"color": None},
+        )
+        self.assertEqual(clear_res.status_code, 200)
+        cleared = clear_res.json()
+        self.assertIsNone(cleared["color"])
+        self.assertEqual(cleared["name"], "Denim Jacket")
+        self.assertEqual(cleared["category"], "outerwear")
+        self.assertFalse(cleared["is_archived"])
+
+    def test_private_image_retrieval_and_safety_checks(self) -> None:
+        alice_id, alice_headers = self._register_and_login("alice-img@example.com", "Alice")
+        _, bob_headers = self._register_and_login("bob-img@example.com", "Bob")
+
+        alice_item = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Silk Scarf", "category": "accessories"},
+        ).json()
+        item_id = alice_item["id"]
+
+        # Item without stored image -> 404
+        missing_initial = self.client.get(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+        )
+        self.assertEqual(missing_initial.status_code, 404)
+
+        # Nonexistent item -> 404
+        self.assertEqual(
+            self.client.get(
+                "/wardrobe/items/00000000-0000-0000-0000-000000000099/image",
+                headers=alice_headers,
+            ).status_code,
+            404,
+        )
+
+        # Upload PNG, JPEG, WebP and verify owner retrieval returns exact bytes and MIME type
+        for filename, payload, expected_mime in (
+            ("scarf.png", VALID_PNG_BYTES, "image/png"),
+            ("scarf.jpg", VALID_JPEG_BYTES, "image/jpeg"),
+            ("scarf.webp", VALID_WEBP_BYTES, "image/webp"),
+        ):
+            upload = self.client.post(
+                f"/wardrobe/items/{item_id}/image",
+                headers=alice_headers,
+                files={"file": (filename, payload, expected_mime)},
+            )
+            self.assertEqual(upload.status_code, 200)
+
+            res = self.client.get(
+                f"/wardrobe/items/{item_id}/image",
+                headers=alice_headers,
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.headers["content-type"], expected_mime)
+            self.assertEqual(res.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(res.content, payload)
+            # Ensure private filesystem paths are never leaked in headers
+            header_dump = " ".join(f"{k}:{v}" for k, v in res.headers.items())
+            self.assertNotIn(str(self.storage.base_dir), header_dump)
+
+        # Cross-user retrieval of an existing uploaded image -> 404
+        self.assertEqual(
+            self.client.get(
+                f"/wardrobe/items/{item_id}/image",
+                headers=bob_headers,
+            ).status_code,
+            404,
+        )
+
+        # Bob uploads his own image; Alice cannot access it by forging Bob's local:// reference
+        bob_item = self.client.post(
+            "/wardrobe/items",
+            headers=bob_headers,
+            json={"name": "Bob Hat", "category": "accessories"},
+        ).json()
+        bob_upload = self.client.post(
+            f"/wardrobe/items/{bob_item['id']}/image",
+            headers=bob_headers,
+            files={"file": ("hat.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(bob_upload.status_code, 200)
+        bob_ref = bob_upload.json()["image_url"]
+
+        # Create a secret file outside base_dir to verify traversal cannot read it
+        secret_file = self.storage.base_dir.parent / "secret.png"
+        secret_file.write_bytes(VALID_PNG_BYTES)
+
+        for bad_ref in (
+            "local://../secret.png",
+            "local://../../secret.png",
+            "local://",
+            "https://cdn.example.com/external.png",
+            bob_ref,
+        ):
+            self.assertEqual(
+                self.client.patch(
+                    f"/wardrobe/items/{item_id}",
+                    headers=alice_headers,
+                    json={"image_url": bad_ref},
+                ).status_code,
+                200,
+            )
+            bad_res = self.client.get(
+                f"/wardrobe/items/{item_id}/image",
+                headers=alice_headers,
+            )
+            self.assertEqual(bad_res.status_code, 404)
+            self.assertNotIn(str(self.storage.base_dir), bad_res.text)
+
+        # Non-image bytes inside storage -> 404; missing file on disk -> 404
+        reupload = self.client.post(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+            files={"file": ("clean.png", VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(reupload.status_code, 200)
+        stored_path = self.storage.resolve_reference(reupload.json()["image_url"])
+
+        stored_path.write_bytes(b"corrupted-not-an-image")
+        self.assertEqual(
+            self.client.get(f"/wardrobe/items/{item_id}/image", headers=alice_headers).status_code,
+            404,
+        )
+
+        stored_path.unlink()
+        self.assertEqual(
+            self.client.get(f"/wardrobe/items/{item_id}/image", headers=alice_headers).status_code,
+            404,
+        )
+
+        # Directory reference inside item folder -> 404
+        for dir_ref in (
+            f"local://users/{alice_id}/items/{item_id}",
+            f"local://users/{alice_id}/items/{item_id}/",
+        ):
+            self.assertEqual(
+                self.client.patch(
+                    f"/wardrobe/items/{item_id}",
+                    headers=alice_headers,
+                    json={"image_url": dir_ref},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.get(f"/wardrobe/items/{item_id}/image", headers=alice_headers).status_code,
+                404,
+            )
+
+        # Symlink inside item folder pointing outside base_dir -> 404
+        symlink_path = stored_path.parent / "escape.png"
+        os.symlink(secret_file, symlink_path)
+        self.assertEqual(
+            self.client.patch(
+                f"/wardrobe/items/{item_id}",
+                headers=alice_headers,
+                json={"image_url": f"local://users/{alice_id}/items/{item_id}/escape.png"},
+            ).status_code,
+            200,
+        )
+        symlink_res = self.client.get(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+        )
+        self.assertEqual(symlink_res.status_code, 404)
+        self.assertNotIn(str(self.storage.base_dir), symlink_res.text)

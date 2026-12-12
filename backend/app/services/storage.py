@@ -89,6 +89,16 @@ class ImageStorageBackend(ABC):
     def delete_image(self, reference: str | None) -> None:
         """Safely delete a previously stored image reference if managed by this backend."""
 
+    @abstractmethod
+    def read_item_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID,
+        item_id: uuid.UUID,
+    ) -> tuple[bytes, str]:
+        """Safely load image bytes and media type for an owned item image reference."""
+
 
 class LocalPrivateStorage(ImageStorageBackend):
     """Private filesystem image storage with path-traversal protection."""
@@ -139,6 +149,33 @@ class LocalPrivateStorage(ImageStorageBackend):
             return
         if target_path.is_file():
             target_path.unlink()
+
+    def read_item_image(
+        self,
+        reference: str | None,
+        *,
+        user_id: uuid.UUID,
+        item_id: uuid.UUID,
+    ) -> tuple[bytes, str]:
+        if not reference or not reference.startswith(_LOCAL_SCHEME):
+            raise FileNotFoundError("No private local image stored for this item.")
+
+        target_path = self.resolve_reference(reference)
+        relative_key = reference.removeprefix(_LOCAL_SCHEME).strip().lstrip("/\\")
+        expected_prefix = f"users/{user_id}/items/{item_id}/"
+        if not relative_key.startswith(expected_prefix):
+            raise ValueError("Stored image reference does not match item ownership scope.")
+
+        if not target_path.is_file():
+            raise FileNotFoundError("Stored image file does not exist.")
+
+        data = target_path.read_bytes()
+        detected = detect_image_format(data)
+        if detected is None:
+            raise ValueError("Stored file is not a supported image format.")
+
+        detected_mime, _ext = detected
+        return data, detected_mime
 
 
 def get_image_storage(settings: Settings | None = None) -> ImageStorageBackend:

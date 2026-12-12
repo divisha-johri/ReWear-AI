@@ -273,3 +273,53 @@ async def upload_wardrobe_item_image(
 
     db.refresh(item)
     return item
+
+
+@router.get(
+    "/items/{item_id}/image",
+    summary="Get a clothing item image",
+    description=(
+        "Retrieve the privately stored image for an owned clothing item "
+        "with its verified image media type."
+    ),
+    responses={
+        200: {
+            "description": "Private clothing item image bytes.",
+            "content": {
+                "image/jpeg": {},
+                "image/png": {},
+                "image/webp": {},
+            },
+        },
+        404: {"description": "Clothing item or stored image not found."},
+    },
+    response_class=Response,
+)
+def get_wardrobe_item_image(
+    item_id: uuid.UUID = FastAPIPath(description="UUID of the clothing item."),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+    storage: ImageStorageBackend = Depends(get_storage_backend),
+) -> Response:
+    """Serve a privately stored image belonging to the authenticated user's clothing item."""
+    item = _get_owned_item(db, item_id=item_id, user_id=current_user.id)
+    try:
+        data, media_type = storage.read_item_image(
+            item.image_url,
+            user_id=current_user.id,
+            item_id=item.id,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Clothing item image not found",
+        ) from exc
+
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
