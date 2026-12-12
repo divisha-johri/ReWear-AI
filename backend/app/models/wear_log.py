@@ -4,7 +4,17 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Index, String, Text, Uuid
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    Text,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin, utc_now
@@ -20,6 +30,18 @@ class WearLog(TimestampMixin, Base):
 
     __tablename__ = "wear_logs"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["clothing_item_id", "user_id"],
+            ["clothing_items.id", "clothing_items.user_id"],
+            ondelete="CASCADE",
+            name="fk_wear_logs_clothing_owner",
+        ),
+        ForeignKeyConstraint(
+            ["outfit_id", "user_id"],
+            ["outfits.id", "outfits.user_id"],
+            ondelete="CASCADE",
+            name="fk_wear_logs_outfit_owner",
+        ),
         CheckConstraint(
             "clothing_item_id IS NOT NULL OR outfit_id IS NOT NULL",
             name="target_present",
@@ -36,7 +58,6 @@ class WearLog(TimestampMixin, Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     clothing_item_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
@@ -61,6 +82,18 @@ class WearLog(TimestampMixin, Base):
     temperature_c: Mapped[float | None] = mapped_column(Float, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    user: Mapped[User] = relationship(back_populates="wear_logs")
-    clothing_item: Mapped[ClothingItem | None] = relationship(back_populates="wear_logs")
-    outfit: Mapped[Outfit | None] = relationship(back_populates="wear_logs")
+    user: Mapped[User] = relationship(
+        back_populates="wear_logs",
+        foreign_keys=[user_id],
+        overlaps="clothing_item,outfit,wear_logs",
+    )
+    clothing_item: Mapped[ClothingItem | None] = relationship(
+        back_populates="wear_logs",
+        foreign_keys=[clothing_item_id],
+        overlaps="wear_logs,user",
+    )
+    outfit: Mapped[Outfit | None] = relationship(
+        back_populates="wear_logs",
+        foreign_keys=[outfit_id],
+        overlaps="wear_logs,user",
+    )

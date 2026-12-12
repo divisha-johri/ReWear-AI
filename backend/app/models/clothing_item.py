@@ -50,7 +50,6 @@ class ClothingItem(TimestampMixin, Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     category: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
@@ -77,7 +76,9 @@ class ClothingItem(TimestampMixin, Base):
     )
     wear_logs: Mapped[list[WearLog]] = relationship(
         back_populates="clothing_item",
+        foreign_keys="[WearLog.clothing_item_id]",
         cascade="all, delete-orphan",
+        overlaps="user,wear_logs",
     )
     usage_predictions: Mapped[list[UsagePrediction]] = relationship(
         back_populates="clothing_item",

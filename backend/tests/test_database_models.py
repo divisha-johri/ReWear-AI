@@ -250,6 +250,55 @@ class DatabaseArchitectureTests(unittest.TestCase):
                 db.commit()
             db.rollback()
 
+    def test_wear_log_ownership_enforced_by_composite_foreign_keys(self) -> None:
+        with self.SessionLocal() as db:
+            user_a = User(email="wear-alice@example.com", password_hash="dummy-test-hash")
+            user_b = User(email="wear-bob@example.com", password_hash="dummy-test-hash")
+            db.add_all([user_a, user_b])
+            db.flush()
+
+            alice_item = ClothingItem(user_id=user_a.id, name="Alice Shirt", category="tops")
+            alice_outfit = Outfit(user_id=user_a.id, name="Alice Look")
+            bob_item = ClothingItem(user_id=user_b.id, name="Bob Coat", category="outerwear")
+            bob_outfit = Outfit(user_id=user_b.id, name="Bob Look")
+            db.add_all([alice_item, alice_outfit, bob_item, bob_outfit])
+            db.commit()
+
+            # Valid same-user wear logs (item-only, outfit-only, and combined) succeed
+            valid_item_log = WearLog(user_id=user_a.id, clothing_item_id=alice_item.id)
+            valid_outfit_log = WearLog(user_id=user_a.id, outfit_id=alice_outfit.id)
+            valid_combined_log = WearLog(
+                user_id=user_a.id,
+                clothing_item_id=alice_item.id,
+                outfit_id=alice_outfit.id,
+            )
+            db.add_all([valid_item_log, valid_outfit_log, valid_combined_log])
+            db.commit()
+
+            # Alice cannot log Bob's clothing item
+            db.add(WearLog(user_id=user_a.id, clothing_item_id=bob_item.id))
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Alice cannot log Bob's outfit
+            db.add(WearLog(user_id=user_a.id, outfit_id=bob_outfit.id))
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Alice cannot combine her item with Bob's outfit
+            db.add(
+                WearLog(
+                    user_id=user_a.id,
+                    clothing_item_id=alice_item.id,
+                    outfit_id=bob_outfit.id,
+                )
+            )
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
     def test_constraints_and_cascade_delete(self) -> None:
         with self.SessionLocal() as db:
             user = User(email="cascade@example.com", password_hash="dummy-test-hash")

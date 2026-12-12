@@ -55,13 +55,11 @@ class OutfitItem(Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     outfit_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("outfits.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     clothing_item_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

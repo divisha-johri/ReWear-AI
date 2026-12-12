@@ -56,7 +56,9 @@ class User(TimestampMixin, Base):
     )
     wear_logs: Mapped[list[WearLog]] = relationship(
         back_populates="user",
+        foreign_keys="[WearLog.user_id]",
         cascade="all, delete-orphan",
+        overlaps="wear_logs",
     )
     recommendations: Mapped[list[Recommendation]] = relationship(
         back_populates="user",

@@ -33,7 +33,6 @@ class Outfit(TimestampMixin, Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -50,7 +49,9 @@ class Outfit(TimestampMixin, Base):
     )
     wear_logs: Mapped[list[WearLog]] = relationship(
         back_populates="outfit",
+        foreign_keys="[WearLog.outfit_id]",
         cascade="all, delete-orphan",
         passive_deletes=True,
+        overlaps="user,wear_logs",
     )
     recommendations: Mapped[list[Recommendation]] = relationship(back_populates="outfit")
