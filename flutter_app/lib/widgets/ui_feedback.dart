@@ -140,13 +140,11 @@ class EditorialCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(borderRadius);
     return Container(
       margin: margin,
-      padding: padding,
       decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(borderRadius),
-        border: Border.all(color: borderColor ?? AppColors.border),
+        borderRadius: radius,
         boxShadow: [
           BoxShadow(
             color: AppColors.forest.withValues(alpha: 0.04),
@@ -155,7 +153,19 @@ class EditorialCard extends StatelessWidget {
           ),
         ],
       ),
-      child: child,
+      child: Material(
+        color: color,
+        borderRadius: radius,
+        clipBehavior: Clip.antiAlias,
+        child: Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            border: Border.all(color: borderColor ?? AppColors.border),
+          ),
+          child: child,
+        ),
+      ),
     );
   }
 }

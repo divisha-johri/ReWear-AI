@@ -538,8 +538,10 @@ class _DailyWearPageState extends State<DailyWearPage> {
       child: Row(
         children: [
           GarmentImage(
+            itemId: itemId,
             imageBase64: imageBase64,
             imageUrl: imageUrl,
+            apiClient: widget.apiClient,
             width: 58,
             height: 58,
             borderRadius: 12,

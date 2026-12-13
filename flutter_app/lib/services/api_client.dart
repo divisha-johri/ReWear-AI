@@ -519,6 +519,34 @@ class ApiClient {
     );
   }
 
+  Future<Uint8List?> fetchClothingImageBytes(String itemId) async {
+    final trimmedId = itemId.trim();
+    if (useMock || trimmedId.isEmpty) {
+      return null;
+    }
+
+    final uri = _buildUri('/wardrobe/items/$trimmedId/image');
+    final headers = <String, String>{
+      'Accept': 'image/*',
+      if (authToken != null && authToken!.isNotEmpty)
+        'Authorization': 'Bearer $authToken',
+    };
+
+    try {
+      final response = await _client
+          .get(uri, headers: headers)
+          .timeout(uploadTimeout);
+      if (response.statusCode >= 200 &&
+          response.statusCode < 300 &&
+          response.bodyBytes.isNotEmpty) {
+        return response.bodyBytes;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // --------------------------------------------------
   // 3. OUTFITS (`/outfits`)
   // --------------------------------------------------
@@ -900,12 +928,17 @@ class ApiClient {
   }
 
   // --------------------------------------------------
-  // 6. PENDING ML ENDPOINTS (NOT YET MOUNTED IN BACKEND)
+  // 6. ML & VISION ENDPOINTS (`/recommendations`, `/usage-predictions`, `/purchase-checks`)
   // --------------------------------------------------
 
-  /// Calls [recommendationsEndpoint] only when explicitly configured; otherwise
-  /// returns an empty list (pending backend route).
+  /// Calls [recommendationsEndpoint] (e.g. `POST /recommendations/outfits` or
+  /// `GET /recommendations`) when configured; otherwise returns `[]`.
   Future<List<OutfitRecommendation>> getRecommendations({
+    String? occasion,
+    String? season,
+    String? weatherCondition,
+    double? temperatureC,
+    int topK = 5,
     bool fallbackOnMissingRoute = true,
   }) async {
     final endpoint = recommendationsEndpoint?.trim();
@@ -914,12 +947,32 @@ class ApiClient {
     }
 
     try {
-      final data = await _request('GET', endpoint);
+      final normalizedPath =
+          endpoint.startsWith('/') ? endpoint : '/$endpoint';
+      final isListOnlyEndpoint = normalizedPath == '/recommendations';
+      final data = isListOnlyEndpoint
+          ? await _request('GET', normalizedPath)
+          : await _request(
+              'POST',
+              normalizedPath,
+              body: {
+                if (occasion != null && occasion.trim().isNotEmpty)
+                  'occasion': occasion.trim(),
+                if (season != null && season.trim().isNotEmpty)
+                  'season': season.trim(),
+                if (weatherCondition != null &&
+                    weatherCondition.trim().isNotEmpty)
+                  'weather_condition': weatherCondition.trim(),
+                'temperature_c': ?temperatureC,
+                'top_k': topK,
+              },
+            );
 
       final List<dynamic> items = data is List
           ? data
-          : (data is Map && data['recommendations'] is List
-              ? data['recommendations'] as List<dynamic>
+          : (data is Map
+              ? ((data['recommendations'] ?? data['items']) as List<dynamic>? ??
+                  <dynamic>[])
               : <dynamic>[]);
 
       return items
@@ -937,9 +990,11 @@ class ApiClient {
     }
   }
 
-  /// Calls [usagePredictionEndpoint] only when explicitly configured; otherwise
-  /// falls back cleanly (pending backend route).
+  /// Calls [usagePredictionEndpoint] (e.g. `POST /usage-predictions`) when
+  /// configured and aggregates per-item 30-day wear and INR CPW forecasts.
   Future<UsagePrediction> getUsagePrediction({
+    List<String>? clothingItemIds,
+    String mode = 'ml',
     bool fallbackOnMissingRoute = true,
   }) async {
     UsagePrediction mockPrediction() => UsagePrediction.fromJson({
@@ -963,7 +1018,15 @@ class ApiClient {
     }
 
     try {
-      final data = await _request('GET', endpoint);
+      final data = await _request(
+        'POST',
+        endpoint,
+        body: {
+          if (clothingItemIds != null && clothingItemIds.isNotEmpty)
+            'clothing_item_ids': clothingItemIds,
+          'mode': mode,
+        },
+      );
       return UsagePrediction.fromJson(Map<String, dynamic>.from(data as Map));
     } on ApiException catch (e) {
       if (fallbackOnMissingRoute && e.statusCode == 404) {
@@ -973,13 +1036,20 @@ class ApiClient {
     }
   }
 
-  /// Calls [purchaseCheckEndpoint] only when explicitly configured; otherwise
-  /// falls back or throws 501 (pending backend route).
+  /// Calls [purchaseCheckEndpoint] (`POST /purchase-checks`) as multipart
+  /// form-data with binary image upload in field `file`.
   Future<PurchaseCheckResult> checkPurchase({
     String? name,
     String? category,
     double? price,
+    Uint8List? imageBytes,
     String? imageBase64,
+    String? filename,
+    String? brand,
+    String? occasion,
+    String? season,
+    String? weatherCondition,
+    double? temperatureC,
     bool fallbackOnMissingRoute = true,
   }) async {
     PurchaseCheckResult mockResult() => const PurchaseCheckResult(
@@ -1004,47 +1074,126 @@ class ApiClient {
       return mockResult();
     }
 
-    try {
-      final data = await _request(
-        'POST',
-        endpoint,
-        body: {
-          'item_name': ?name,
-          'category': ?category,
-          'price': ?price,
-          'image_base64': ?imageBase64,
-        },
-      );
-
-      final parsed = PurchaseCheckResult.fromJson(
-        Map<String, dynamic>.from(data as Map),
-      );
-
-      // Backend PurchaseCheckRead stores normalized 0.0-1.0 scores, while UI
-      // renders 0-100%. Scale 0.0-1.0 scores up cleanly when needed.
-      final normalizedRedundancy =
-          parsed.redundancyScore > 0 && parsed.redundancyScore <= 1.0
-              ? parsed.redundancyScore * 100
-              : parsed.redundancyScore;
-      final normalizedCompatibility =
-          parsed.compatibilityScore > 0 && parsed.compatibilityScore <= 1.0
-              ? parsed.compatibilityScore * 100
-              : parsed.compatibilityScore;
-
-      return PurchaseCheckResult(
-        redundancyScore: normalizedRedundancy,
-        verdict: parsed.verdict,
-        compatibilityScore: normalizedCompatibility,
-        explanation: parsed.explanation,
-        similarItems: parsed.similarItems,
-        recommendation: parsed.recommendation,
-      );
-    } on ApiException catch (e) {
-      if (fallbackOnMissingRoute && e.statusCode == 404) {
-        return mockResult();
-      }
-      rethrow;
+    Uint8List? resolvedBytes =
+        (imageBytes != null && imageBytes.isNotEmpty) ? imageBytes : null;
+    if (resolvedBytes == null &&
+        imageBase64 != null &&
+        imageBase64.trim().isNotEmpty) {
+      final rawBase64 = imageBase64.contains(',')
+          ? imageBase64.split(',').last.trim()
+          : imageBase64.trim();
+      resolvedBytes = base64Decode(rawBase64);
     }
+
+    final request = http.MultipartRequest('POST', _buildUri(endpoint));
+    if (authToken != null && authToken!.isNotEmpty) {
+      request.headers['Authorization'] = 'Bearer $authToken';
+    }
+
+    request.fields['item_name'] =
+        (name != null && name.trim().isNotEmpty)
+            ? name.trim()
+            : 'Prospective Item';
+    if (category != null && category.trim().isNotEmpty) {
+      request.fields['category'] = category.trim();
+    }
+    if (brand != null && brand.trim().isNotEmpty) {
+      request.fields['brand'] = brand.trim();
+    }
+    if (price != null) {
+      request.fields['price'] = price.toStringAsFixed(2);
+    }
+    if (occasion != null && occasion.trim().isNotEmpty) {
+      request.fields['occasion'] = occasion.trim();
+    }
+    if (season != null && season.trim().isNotEmpty) {
+      request.fields['season'] = season.trim();
+    }
+    if (weatherCondition != null && weatherCondition.trim().isNotEmpty) {
+      request.fields['weather_condition'] = weatherCondition.trim();
+    }
+    if (temperatureC != null) {
+      request.fields['temperature_c'] = temperatureC.toString();
+    }
+
+    if (resolvedBytes != null && resolvedBytes.isNotEmpty) {
+      final (mediaType, ext) = detectImageMimeAndExtension(resolvedBytes);
+      final effectiveFilename =
+          (filename != null && filename.trim().isNotEmpty)
+              ? filename.trim()
+              : 'purchase_candidate.$ext';
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'file',
+          resolvedBytes,
+          filename: effectiveFilename,
+          contentType: mediaType,
+        ),
+      );
+    }
+
+    late http.Response response;
+    try {
+      final streamedResponse =
+          await _client.send(request).timeout(uploadTimeout);
+      response = await http.Response.fromStream(streamedResponse)
+          .timeout(uploadTimeout);
+    } on TimeoutException {
+      throw ApiException(
+        statusCode: 408,
+        message: 'Purchase check timed out after ${uploadTimeout.inSeconds}s.',
+        isNetworkError: true,
+        isTimeout: true,
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        message: 'Network error reaching $baseUrl: ${e.message}',
+        isNetworkError: true,
+      );
+    }
+
+    if (response.statusCode == 404 && fallbackOnMissingRoute) {
+      return mockResult();
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        statusCode: response.statusCode,
+        message: _extractErrorMessage(response.statusCode, response.body),
+        responseBody: response.body,
+      );
+    }
+
+    final dynamic data = response.body.trim().isEmpty
+        ? <String, dynamic>{}
+        : jsonDecode(response.body);
+    final parsed = PurchaseCheckResult.fromJson(
+      Map<String, dynamic>.from(data as Map),
+    );
+
+    // Backend PurchaseCheckRead stores normalized 0.0-1.0 scores, while UI
+    // renders 0-100%. Scale 0.0-1.0 scores up cleanly when needed.
+    final normalizedRedundancy =
+        parsed.redundancyScore > 0 && parsed.redundancyScore <= 1.0
+            ? parsed.redundancyScore * 100
+            : parsed.redundancyScore;
+    final normalizedCompatibility =
+        parsed.compatibilityScore > 0 && parsed.compatibilityScore <= 1.0
+            ? parsed.compatibilityScore * 100
+            : parsed.compatibilityScore;
+
+    return PurchaseCheckResult(
+      redundancyScore: normalizedRedundancy,
+      verdict: parsed.verdict,
+      compatibilityScore: normalizedCompatibility,
+      explanation: parsed.explanation,
+      similarItems: parsed.similarItems,
+      recommendation: parsed.recommendation,
+      detectedCategory: parsed.detectedCategory,
+      detectedColor: parsed.detectedColor,
+      matchingOutfitCount: parsed.matchingOutfitCount,
+    );
   }
 
   // --------------------------------------------------

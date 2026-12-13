@@ -855,6 +855,10 @@ class _SustainabilityDashboardPageState
   }
 
   Widget _buildForecastCard(UsagePrediction prediction) {
+    final currentCpw = prediction.currentCostPerWear > 0
+        ? prediction.currentCostPerWear
+        : _averageCostPerWear;
+
     return EditorialCard(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -886,14 +890,79 @@ class _SustainabilityDashboardPageState
           const SizedBox(height: 12),
           _summaryRow(
             'Predicted wears (30 days)',
-            '${prediction.predictedWears}',
+            prediction.hasEnoughData
+                ? '${prediction.predictedWears}'
+                : 'Not enough data',
           ),
           const Divider(),
           _summaryRow(
             'Current vs predicted CPW',
-            '₹${prediction.currentCostPerWear.toStringAsFixed(0)} → '
-                '₹${prediction.predictedCostPerWear30Days.toStringAsFixed(0)}',
+            prediction.hasEnoughData
+                ? '₹${currentCpw.toStringAsFixed(0)} → '
+                    '₹${prediction.predictedCostPerWear30Days.toStringAsFixed(0)}'
+                : '₹${currentCpw.toStringAsFixed(0)} → Pending',
           ),
+          if (prediction.itemForecasts.isNotEmpty) ...[
+            const Divider(),
+            const SizedBox(height: 6),
+            const Text(
+              'Per-Item 30-Day Breakdown',
+              style: TextStyle(
+                color: forest,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 8),
+            ...prediction.itemForecasts.take(6).map((item) {
+              final rightText = item.isForecasted
+                  ? '${item.predictedWears!.toStringAsFixed(1)} wears'
+                      '${item.predictedCostPerWear != null ? ' • ₹${item.predictedCostPerWear!.toStringAsFixed(0)}/wear' : ''}'
+                  : 'Not enough data';
+              final tier = item.utilizationTier;
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.itemName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.ink,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          if (tier != null && tier.isNotEmpty)
+                            Text(
+                              'Tier: $tier',
+                              style: const TextStyle(
+                                color: AppColors.mutedText,
+                                fontSize: 11,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      rightText,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 12,
+                        color: item.isForecasted ? forest : AppColors.mutedText,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
         ],
       ),
     );

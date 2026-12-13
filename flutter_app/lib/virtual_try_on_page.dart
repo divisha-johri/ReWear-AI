@@ -386,61 +386,74 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                             'Add clothes in Wardrobe or pick garment photos below.',
                       )
                     else
-                      Container(
-                        constraints: const BoxConstraints(maxHeight: 240),
-                        decoration: BoxDecoration(
-                          color: AppColors.surfaceWarm,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: AppColors.border),
-                        ),
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: wardrobeItems.length,
-                          separatorBuilder: (_, _) => const Divider(),
-                          itemBuilder: (context, index) {
-                            final item = wardrobeItems[index];
-                            final id = item['id']?.toString() ?? '';
-                            final name = item['name']?.toString() ?? 'Item';
-                            final category = item['category']?.toString() ?? '';
-                            final imageBase64 =
-                                item['imageBase64']?.toString() ?? '';
-                            final isSelected = selectedWardrobeIds.contains(id);
+                      Material(
+                        color: AppColors.surfaceWarm,
+                        borderRadius: BorderRadius.circular(14),
+                        clipBehavior: Clip.antiAlias,
+                        child: Container(
+                          constraints: const BoxConstraints(maxHeight: 240),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: AppColors.border),
+                          ),
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: wardrobeItems.length,
+                            separatorBuilder: (_, _) => const Divider(),
+                            itemBuilder: (context, index) {
+                              final item = wardrobeItems[index];
+                              final id = item['id']?.toString() ?? '';
+                              final name = item['name']?.toString() ?? 'Item';
+                              final category =
+                                  item['category']?.toString() ?? '';
+                              final imageBase64 =
+                                  item['imageBase64']?.toString() ?? '';
+                              final isSelected =
+                                  selectedWardrobeIds.contains(id);
 
-                            return CheckboxListTile(
-                              value: isSelected,
-                              activeColor: forest,
-                              secondary: GarmentImage(
-                                imageBase64: imageBase64,
-                                imageUrl: item['imageUrl']?.toString() ?? '',
-                                width: 46,
-                                height: 46,
-                                borderRadius: 10,
-                                iconSize: 20,
-                              ),
-                              title: Text(
-                                name,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: AppColors.ink,
+                              return Material(
+                                color: Colors.transparent,
+                                clipBehavior: Clip.antiAlias,
+                                child: CheckboxListTile(
+                                  value: isSelected,
+                                  activeColor: forest,
+                                  secondary: GarmentImage(
+                                    itemId: id,
+                                    imageBase64: imageBase64,
+                                    imageUrl: item['imageUrl']?.toString() ??
+                                        item['image_url']?.toString() ??
+                                        '',
+                                    width: 46,
+                                    height: 46,
+                                    borderRadius: 10,
+                                    iconSize: 20,
+                                  ),
+                                  title: Text(
+                                    name,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.ink,
+                                    ),
+                                  ),
+                                  subtitle: Text(category),
+                                  onChanged: loading || id.isEmpty
+                                      ? null
+                                      : (checked) {
+                                          setState(() {
+                                            if (checked == true) {
+                                              selectedWardrobeIds.add(id);
+                                            } else {
+                                              selectedWardrobeIds.remove(id);
+                                            }
+                                            resultImage = null;
+                                            statusMessage = null;
+                                            errorMessage = null;
+                                          });
+                                        },
                                 ),
-                              ),
-                              subtitle: Text(category),
-                              onChanged: loading || id.isEmpty
-                                  ? null
-                                  : (checked) {
-                                      setState(() {
-                                        if (checked == true) {
-                                          selectedWardrobeIds.add(id);
-                                        } else {
-                                          selectedWardrobeIds.remove(id);
-                                        }
-                                        resultImage = null;
-                                        statusMessage = null;
-                                        errorMessage = null;
-                                      });
-                                    },
-                            );
-                          },
+                              );
+                            },
+                          ),
                         ),
                       ),
                     const SizedBox(height: 12),
@@ -474,21 +487,26 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                   vertical: 8,
                 ),
                 color: AppColors.surfaceWarm,
-                child: CheckboxListTile(
-                  value: consent,
-                  activeColor: forest,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'I consent to processing my uploaded photo for virtual try-on.',
-                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
+                child: Material(
+                  color: Colors.transparent,
+                  clipBehavior: Clip.antiAlias,
+                  child: CheckboxListTile(
+                    value: consent,
+                    activeColor: forest,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'I consent to processing my uploaded photo for virtual try-on.',
+                      style:
+                          TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
+                    ),
+                    onChanged: loading
+                        ? null
+                        : (value) {
+                            setState(() {
+                              consent = value ?? false;
+                            });
+                          },
                   ),
-                  onChanged: loading
-                      ? null
-                      : (value) {
-                          setState(() {
-                            consent = value ?? false;
-                          });
-                        },
                 ),
               ),
               const SizedBox(height: 18),

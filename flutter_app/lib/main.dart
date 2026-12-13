@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'auth_page.dart';
@@ -7,6 +8,7 @@ import 'services/api_client.dart';
 import 'services/auth_session_service.dart';
 import 'services/local_wardrobe_storage.dart';
 import 'models/clothing_item.dart';
+import 'models/outfit_recommendation.dart';
 import 'models/purchase_check_result.dart';
 import 'models/user_profile.dart';
 import 'daily_wear_page.dart';
@@ -62,7 +64,11 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> {
-  final ApiClient _apiClient = ApiClient();
+  final ApiClient _apiClient = ApiClient(
+    recommendationsEndpoint: '/recommendations/outfits',
+    usagePredictionEndpoint: '/usage-predictions',
+    purchaseCheckEndpoint: '/purchase-checks',
+  );
 
   int selectedIndex = 0;
   bool isLoading = true;
@@ -376,6 +382,7 @@ Future<void> logWear(int index) async {
       ),
       WardrobePage(
         clothes: clothes,
+        apiClient: _apiClient,
         onAdd: addClothing,
         onDelete: deleteClothing,
         onUpdate: updateClothing,
@@ -612,39 +619,43 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  InkWell(
+                  Material(
+                    color: Colors.white,
                     borderRadius: BorderRadius.circular(24),
-                    onTap: widget.onOpenAuth,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: AppColors.border),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            widget.currentUser == null
-                                ? Icons.account_circle_outlined
-                                : Icons.account_circle,
-                            color: forest,
-                            size: 22,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            widget.currentUser == null ? 'Sign In' : 'Synced',
-                            style: const TextStyle(
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(24),
+                      onTap: widget.onOpenAuth,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(color: AppColors.border),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              widget.currentUser == null
+                                  ? Icons.account_circle_outlined
+                                  : Icons.account_circle,
                               color: forest,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 12,
+                              size: 22,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 6),
+                            Text(
+                              widget.currentUser == null ? 'Sign In' : 'Synced',
+                              style: const TextStyle(
+                                color: forest,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -972,10 +983,12 @@ class _HomePageState extends State<HomePage> {
                     child: Row(
                       children: [
                         GarmentImage(
+                          itemId: item['id']?.toString() ?? '',
                           imageBase64: item['imageBase64']?.toString() ?? '',
                           imageUrl: item['imageUrl']?.toString() ??
                               item['image_url']?.toString() ??
                               '',
+                          apiClient: widget.apiClient,
                           width: 52,
                           height: 52,
                           borderRadius: 12,
@@ -1161,19 +1174,21 @@ class _HomePageState extends State<HomePage> {
 
 class WardrobePage extends StatefulWidget {
   final List<Map<String, dynamic>> clothes;
- final Future<void> Function(Map<String, dynamic>) onAdd;
-final Future<void> Function(int) onDelete;
-final Future<void> Function(int, Map<String, dynamic>) onUpdate;
-final Future<void> Function(int) onLogWear;
+  final ApiClient? apiClient;
+  final Future<void> Function(Map<String, dynamic>) onAdd;
+  final Future<void> Function(int) onDelete;
+  final Future<void> Function(int, Map<String, dynamic>) onUpdate;
+  final Future<void> Function(int) onLogWear;
 
   const WardrobePage({
-  super.key,
-  required this.clothes,
-  required this.onAdd,
-  required this.onDelete,
-  required this.onUpdate, // ADD THIS LINE
-  required this.onLogWear,
-});
+    super.key,
+    required this.clothes,
+    this.apiClient,
+    required this.onAdd,
+    required this.onDelete,
+    required this.onUpdate,
+    required this.onLogWear,
+  });
 
   @override
   State<WardrobePage> createState() => _WardrobePageState();
@@ -1649,10 +1664,12 @@ class _WardrobePageState extends State<WardrobePage> {
                                         borderRadius: BorderRadius.circular(14),
                                       ),
                                       child: GarmentImage(
+                                        itemId: item['id']?.toString() ?? '',
                                         imageBase64: image,
                                         imageUrl: item['imageUrl']?.toString() ??
                                             item['image_url']?.toString() ??
                                             '',
+                                        apiClient: widget.apiClient,
                                         width: double.infinity,
                                         borderRadius: 14,
                                         iconSize: 44,
@@ -1882,12 +1899,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   final Set<String> _favourites = {};
   List<Map<String, dynamic>> _plannedOutfits = [];
+  List<OutfitRecommendation> _remoteRecommendations = [];
   bool _loadingFavourites = true;
+  bool _loadingRecommendations = false;
+  int _recommendationRequestId = 0;
 
   @override
   void initState() {
     super.initState();
     _loadOutfitsAndFavourites();
+    _fetchRecommendations();
   }
 
   @override
@@ -1895,7 +1916,105 @@ class _DiscoverPageState extends State<DiscoverPage> {
     super.didUpdateWidget(oldWidget);
     if (widget.isAuthenticated != oldWidget.isAuthenticated) {
       _loadOutfitsAndFavourites();
+      _fetchRecommendations();
+    } else if (widget.clothes.length != oldWidget.clothes.length) {
+      _fetchRecommendations();
     }
+  }
+
+  ({String? season, String? weatherCondition}) _weatherFilterParams() {
+    switch (selectedWeather) {
+      case 'Hot':
+        return (season: 'Summer', weatherCondition: 'hot');
+      case 'Cold':
+        return (season: 'Winter', weatherCondition: 'cold');
+      case 'Rainy':
+        return (season: 'Rainy', weatherCondition: 'rainy');
+      default:
+        return (season: null, weatherCondition: null);
+    }
+  }
+
+  Future<void> _fetchRecommendations() async {
+    final api = widget.apiClient;
+    if (!widget.isAuthenticated ||
+        api == null ||
+        api.useMock ||
+        widget.clothes.isEmpty ||
+        (api.recommendationsEndpoint?.trim().isEmpty ?? true)) {
+      if (_remoteRecommendations.isNotEmpty || _loadingRecommendations) {
+        setState(() {
+          _remoteRecommendations = [];
+          _loadingRecommendations = false;
+        });
+      }
+      return;
+    }
+
+    final requestId = ++_recommendationRequestId;
+    if (mounted) {
+      setState(() => _loadingRecommendations = true);
+    }
+
+    try {
+      final weather = _weatherFilterParams();
+      final recs = await api.getRecommendations(
+        occasion: selectedOccasion.toLowerCase(),
+        season: weather.season,
+        weatherCondition: weather.weatherCondition,
+        topK: 5,
+      );
+      if (!mounted || requestId != _recommendationRequestId) return;
+      setState(() {
+        _remoteRecommendations = recs;
+        _loadingRecommendations = false;
+      });
+    } catch (e) {
+      debugPrint('Remote recommendations unavailable, falling back locally: $e');
+      if (!mounted || requestId != _recommendationRequestId) return;
+      setState(() {
+        _remoteRecommendations = [];
+        _loadingRecommendations = false;
+      });
+    }
+  }
+
+  List<Map<String, dynamic>> _buildAiRecommendedOutfits() {
+    if (_remoteRecommendations.isEmpty) return const [];
+
+    final clothesById = <String, Map<String, dynamic>>{
+      for (final item in widget.clothes)
+        if ((item['id']?.toString() ?? '').isNotEmpty)
+          item['id'].toString(): item,
+    };
+
+    final resolved = <Map<String, dynamic>>[];
+    for (final rec in _remoteRecommendations) {
+      final resolvedItems = <Map<String, dynamic>>[];
+      for (final itemId in rec.clothingItemIds) {
+        final localMatch = clothesById[itemId];
+        if (localMatch != null) {
+          resolvedItems.add(localMatch);
+        }
+      }
+      if (resolvedItems.isEmpty && rec.items.isNotEmpty) {
+        resolvedItems.addAll(rec.items.map((item) => item.toLocalMap()));
+      }
+      if (resolvedItems.isEmpty) continue;
+
+      final scorePct = rec.compatibilityScore <= 1.0
+          ? (rec.compatibilityScore * 100).round()
+          : rec.compatibilityScore.round();
+
+      resolved.add({
+        'title': scorePct > 0 ? '${rec.title} • $scorePct% match' : rec.title,
+        'items': resolvedItems,
+        'reason': rec.description.isNotEmpty
+            ? rec.description
+            : 'AI Smart Rewear pick for ${rec.occasion.isNotEmpty ? rec.occasion : selectedOccasion}.',
+      });
+    }
+    return resolved;
   }
 
   // Create a stable key for each outfit.
@@ -2257,7 +2376,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   @override
   Widget build(BuildContext context) {
-    final outfits = _generateOutfits();
+    final aiOutfits = _buildAiRecommendedOutfits();
+    final ruleBasedOutfits = _generateOutfits();
+    final displayedOutfits =
+        aiOutfits.isNotEmpty ? aiOutfits : ruleBasedOutfits;
+    final usingAiRecommendations = aiOutfits.isNotEmpty;
 
     return ResponsiveBody(
       child: SingleChildScrollView(
@@ -2368,6 +2491,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                           setState(() {
                             selectedOccasion = value;
                           });
+                          _fetchRecommendations();
                         },
                       );
                     }).toList(),
@@ -2405,6 +2529,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                           setState(() {
                             selectedWeather = value;
                           });
+                          _fetchRecommendations();
                         },
                       );
                     }).toList(),
@@ -2423,8 +2548,12 @@ class _DiscoverPageState extends State<DiscoverPage> {
             const SizedBox(height: 22),
 
             AppSectionHeader(
-              title: 'Rule-Based Smart Rewear',
-              subtitle: 'Ranks valid outfits by lowest total wear count',
+              title: usingAiRecommendations
+                  ? 'AI Smart Rewear'
+                  : 'Rule-Based Smart Rewear',
+              subtitle: usingAiRecommendations
+                  ? 'Personalized outfit combinations scored by ReWear ML'
+                  : 'Ranks valid outfits by lowest total wear count',
               trailing: Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,
@@ -2435,7 +2564,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Text(
-                  '${outfits.length} looks',
+                  _loadingRecommendations
+                      ? 'Updating...'
+                      : '${displayedOutfits.length} looks',
                   style: const TextStyle(
                     color: forest,
                     fontWeight: FontWeight.w700,
@@ -2448,10 +2579,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
             if (widget.clothes.isEmpty)
               _emptyCloset()
-            else if (outfits.isEmpty)
+            else if (displayedOutfits.isEmpty)
               _noOutfits()
             else
-              ...outfits.map((outfit) {
+              ...displayedOutfits.map((outfit) {
                 final items =
                     List<Map<String, dynamic>>.from(outfit['items'] as List);
                 final key = _outfitKey(items);
@@ -2486,7 +2617,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
             ),
             const SizedBox(height: 10),
 
-            _buildFavouriteSection(outfits),
+            _buildFavouriteSection(displayedOutfits),
 
             const SizedBox(height: 22),
 
@@ -2673,8 +2804,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
         item['imageUrl']?.toString() ?? item['image_url']?.toString() ?? '';
 
     return GarmentImage(
+      itemId: item['id']?.toString() ?? '',
       imageBase64: image,
       imageUrl: imageUrl,
+      apiClient: widget.apiClient,
       width: 55,
       height: 55,
       borderRadius: 10,
@@ -3098,35 +3231,39 @@ class ProfilePage extends StatelessWidget {
               const SizedBox(height: 16),
               EditorialCard(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: SwitchListTile(
-                  title: const Text(
-                    'Mock API Mode',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: forest,
+                child: Material(
+                  color: Colors.transparent,
+                  clipBehavior: Clip.antiAlias,
+                  child: SwitchListTile(
+                    title: const Text(
+                      'Mock API Mode',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: forest,
+                      ),
                     ),
-                  ),
-                  subtitle: Text(
-                    useMockApi
-                        ? 'Using simulated API responses'
-                        : 'Live FastAPI (${apiClient?.baseUrl ?? ''})',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: AppColors.mutedText,
+                    subtitle: Text(
+                      useMockApi
+                          ? 'Using simulated API responses'
+                          : 'Live FastAPI (${apiClient?.baseUrl ?? ''})',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.mutedText,
+                      ),
                     ),
+                    value: useMockApi,
+                    activeThumbColor: forest,
+                    onChanged: (value) {
+                      onToggleMockApi!(value);
+                      AppFeedback.showInfo(
+                        context,
+                        value
+                            ? 'Switched to Mock API Mode.'
+                            : 'Switched to Live FastAPI Mode.',
+                      );
+                    },
                   ),
-                  value: useMockApi,
-                  activeThumbColor: forest,
-                  onChanged: (value) {
-                    onToggleMockApi!(value);
-                    AppFeedback.showInfo(
-                      context,
-                      value
-                          ? 'Switched to Mock API Mode.'
-                          : 'Switched to Live FastAPI Mode.',
-                    );
-                  },
                 ),
               ),
             ],
@@ -3219,6 +3356,8 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
 
   String? selectedCategory;
   String? imageBase64;
+  Uint8List? imageBytes;
+  String? imageFilename;
   bool isLoading = false;
 
   PurchaseCheckResult? result;
@@ -3241,10 +3380,12 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
   }
 
   Future<void> pickPurchaseImage() async {
-    final encoded = await pickGarmentImageBase64(context, _picker);
-    if (encoded == null || !mounted) return;
+    final picked = await pickGarmentImage(context, _picker);
+    if (picked == null || !mounted) return;
     setState(() {
-      imageBase64 = encoded;
+      imageBytes = picked.bytes;
+      imageFilename = picked.filename;
+      imageBase64 = picked.base64;
       result = null;
       errorMessage = null;
     });
@@ -3328,7 +3469,9 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
     final parsedPrice = double.tryParse(_priceController.text.trim());
 
     try {
-      if (!widget.isAuthenticated) {
+      final hasImage = (imageBytes != null && imageBytes!.isNotEmpty) ||
+          (imageBase64 != null && imageBase64!.isNotEmpty);
+      if (!widget.isAuthenticated || !hasImage) {
         final fallback = await _buildLocalFallbackResult(
           itemName: itemName,
           category: selectedCategory,
@@ -3340,7 +3483,12 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
           usedLocalFallback = true;
           isLoading = false;
         });
-        AppFeedback.showSuccess(context, 'Purchase analysis complete.');
+        AppFeedback.showSuccess(
+          context,
+          !hasImage && widget.isAuthenticated
+              ? 'Local category check complete. Upload a photo for AI vision check.'
+              : 'Purchase analysis complete.',
+        );
         return;
       }
 
@@ -3348,7 +3496,10 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
         name: itemName.isEmpty ? null : itemName,
         category: selectedCategory,
         price: parsedPrice,
-        imageBase64: imageBase64 ?? '',
+        imageBytes: imageBytes,
+        imageBase64: imageBase64,
+        filename: imageFilename,
+        occasion: 'casual',
         fallbackOnMissingRoute: false,
       );
 
@@ -3604,6 +3755,8 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                       setState(() {
                         selectedCategory = null;
                         imageBase64 = null;
+                        imageBytes = null;
+                        imageFilename = null;
                         result = null;
                         errorMessage = null;
                         usedLocalFallback = false;
@@ -3962,23 +4115,27 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                 children: widget.clothes.map((item) {
                   final id = item['id']?.toString() ?? '';
                   final checked = _selectedIds.contains(id);
-                  return CheckboxListTile(
-                    dense: true,
-                    value: checked,
-                    activeColor: forest,
-                    title: Text(item['name']?.toString() ?? 'Item'),
-                    subtitle: Text(item['category']?.toString() ?? ''),
-                    onChanged: id.isEmpty
-                        ? null
-                        : (val) {
-                            setState(() {
-                              if (val == true) {
-                                _selectedIds.add(id);
-                              } else {
-                                _selectedIds.remove(id);
-                              }
-                            });
-                          },
+                  return Material(
+                    color: Colors.transparent,
+                    clipBehavior: Clip.antiAlias,
+                    child: CheckboxListTile(
+                      dense: true,
+                      value: checked,
+                      activeColor: forest,
+                      title: Text(item['name']?.toString() ?? 'Item'),
+                      subtitle: Text(item['category']?.toString() ?? ''),
+                      onChanged: id.isEmpty
+                          ? null
+                          : (val) {
+                              setState(() {
+                                if (val == true) {
+                                  _selectedIds.add(id);
+                                } else {
+                                  _selectedIds.remove(id);
+                                }
+                              });
+                            },
+                    ),
                   );
                 }).toList(),
               ),
@@ -4361,17 +4518,21 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
                     border: OutlineInputBorder(),
                   ),
                 ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'Flag for attribute review',
-                    style: TextStyle(fontSize: 13),
+                Material(
+                  color: Colors.transparent,
+                  clipBehavior: Clip.antiAlias,
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Flag for attribute review',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                    value: _needsReview,
+                    activeThumbColor: forest,
+                    onChanged: (value) {
+                      setState(() => _needsReview = value);
+                    },
                   ),
-                  value: _needsReview,
-                  activeThumbColor: forest,
-                  onChanged: (value) {
-                    setState(() => _needsReview = value);
-                  },
                 ),
               ],
             ),

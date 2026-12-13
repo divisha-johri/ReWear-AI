@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -8,8 +9,21 @@ import '../theme/app_colors.dart';
 /// Backend enforces `MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024`.
 const int maxUploadImageBytes = 5 * 1024 * 1024;
 
-/// Prompts the user to pick an image from Camera or Gallery and returns base64.
-Future<String?> pickGarmentImageBase64(
+/// Selected garment image payload with raw bytes, filename, and base64 preview.
+class PickedGarmentImage {
+  final Uint8List bytes;
+  final String filename;
+
+  const PickedGarmentImage({
+    required this.bytes,
+    required this.filename,
+  });
+
+  String get base64 => base64Encode(bytes);
+}
+
+/// Prompts the user to pick an image from Camera or Gallery and returns raw bytes.
+Future<PickedGarmentImage?> pickGarmentImage(
   BuildContext context,
   ImagePicker picker, {
   ImageSource? source,
@@ -37,21 +51,29 @@ Future<String?> pickGarmentImageBase64(
                   ),
                 ),
               ),
-              ListTile(
-                leading: const Icon(
-                  Icons.camera_alt_outlined,
-                  color: AppColors.forest,
+              Material(
+                color: Colors.transparent,
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  leading: const Icon(
+                    Icons.camera_alt_outlined,
+                    color: AppColors.forest,
+                  ),
+                  title: const Text('Take Photo'),
+                  onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
                 ),
-                title: const Text('Take Photo'),
-                onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
               ),
-              ListTile(
-                leading: const Icon(
-                  Icons.photo_library_outlined,
-                  color: AppColors.forest,
+              Material(
+                color: Colors.transparent,
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  leading: const Icon(
+                    Icons.photo_library_outlined,
+                    color: AppColors.forest,
+                  ),
+                  title: const Text('Choose from Gallery'),
+                  onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
                 ),
-                title: const Text('Choose from Gallery'),
-                onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
               ),
             ],
           ),
@@ -83,7 +105,8 @@ Future<String?> pickGarmentImageBase64(
       return null;
     }
 
-    return base64Encode(bytes);
+    final name = image.name.trim().isNotEmpty ? image.name.trim() : 'garment.jpg';
+    return PickedGarmentImage(bytes: bytes, filename: name);
   } catch (e) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -92,4 +115,14 @@ Future<String?> pickGarmentImageBase64(
     }
     return null;
   }
+}
+
+/// Prompts the user to pick an image from Camera or Gallery and returns base64.
+Future<String?> pickGarmentImageBase64(
+  BuildContext context,
+  ImagePicker picker, {
+  ImageSource? source,
+}) async {
+  final picked = await pickGarmentImage(context, picker, source: source);
+  return picked?.base64;
 }

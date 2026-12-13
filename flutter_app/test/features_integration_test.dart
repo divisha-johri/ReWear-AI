@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,7 @@ import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
 import 'package:flutter_app/sustainability_dashboard_page.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
+import 'package:flutter_app/widgets/garment_image.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -483,6 +485,129 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Your Fashion Footprint'), findsOneWidget);
+    });
+
+    testWidgets('DiscoverPage calls POST /recommendations/outfits and renders AI Smart Rewear cards', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 915));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final calls = <String>[];
+      final mockHttp = MockClient((request) async {
+        calls.add('${request.method} ${request.url.path}');
+        if (request.method == 'GET' && request.url.path == '/outfits') {
+          return http.Response('[]', 200);
+        }
+        if (request.method == 'POST' && request.url.path == '/recommendations/outfits') {
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'generated_count': 1,
+              'recommendations': [
+                {
+                  'id': 'rec-ai-1',
+                  'title': 'Casual Outfit #1',
+                  'rationale': 'ML matched cotton tee and chinos for casual wear.',
+                  'confidence_score': 0.91,
+                  'suggested_item_ids': ['uuid-top-1', 'uuid-bottom-1'],
+                  'context': {'occasion': 'casual'},
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(
+        useMock: false,
+        authToken: 'tok',
+        recommendationsEndpoint: '/recommendations/outfits',
+        client: mockHttp,
+      );
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiscoverPage(
+              clothes: const [
+                {
+                  'id': 'uuid-top-1',
+                  'name': 'Cotton Tee',
+                  'category': 'Tops',
+                  'wearCount': 1,
+                },
+                {
+                  'id': 'uuid-bottom-1',
+                  'name': 'Chinos',
+                  'category': 'Bottoms',
+                  'wearCount': 2,
+                },
+              ],
+              apiClient: api,
+              isAuthenticated: true,
+              onReused: (_, {occasion, weatherCondition}) async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(calls, contains('POST /recommendations/outfits'));
+      expect(find.text('AI Smart Rewear'), findsOneWidget);
+      expect(find.textContaining('Casual Outfit #1 • 91% match'), findsOneWidget);
+      expect(
+        find.text('ML matched cotton tee and chinos for casual wear.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('GarmentImage loads private local:// wardrobe image with Bearer auth', (tester) async {
+      GarmentImage.clearCache();
+      String? authHeader;
+      // 1x1 transparent PNG
+      final validPng = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/wardrobe/items/item-42/image') {
+          authHeader = request.headers['Authorization'];
+          return http.Response.bytes(validPng, 200);
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(
+        useMock: false,
+        authToken: 'secret-jwt',
+        client: mockHttp,
+      );
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GarmentImage(
+              itemId: 'item-42',
+              imageUrl: 'local://users/u1/items/item-42/abc.png',
+              apiClient: api,
+              width: 60,
+              height: 60,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(authHeader, 'Bearer secret-jwt');
+      expect(find.byType(Image), findsOneWidget);
     });
   });
 }

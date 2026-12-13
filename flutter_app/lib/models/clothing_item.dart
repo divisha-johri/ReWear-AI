@@ -129,7 +129,7 @@ class ClothingItem {
   /// Payload for `POST /wardrobe/items` (`ClothingItemCreateRequest`).
   Map<String, dynamic> toCreateJson() {
     final mergedAttributes = <String, dynamic>{
-      if (attributes != null) ...attributes!,
+      ...?attributes,
       if (dominantHexCodes.isNotEmpty) 'dominant_hex_codes': dominantHexCodes,
       if (isUncertain) 'is_uncertain': true,
     };
