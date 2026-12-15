@@ -44,7 +44,7 @@ class AppFeedback {
           backgroundColor: bg,
           content: Row(
             children: [
-              Icon(icon, color: Colors.white, size: 19),
+              Icon(icon, color: AppColors.white, size: 19),
               const SizedBox(width: 10),
               Expanded(child: Text(message)),
             ],
@@ -71,43 +71,54 @@ class AppConfirmDialog {
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
-          icon: Icon(
-            icon ??
-                (isDestructive
-                    ? Icons.delete_outline
-                    : Icons.help_outline_rounded),
-            color: isDestructive ? AppColors.danger : AppColors.forest,
-            size: 32,
+          icon: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: isDestructive ? AppColors.dangerBg : AppColors.sageSoft,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              icon ??
+                  (isDestructive
+                      ? Icons.delete_outline
+                      : Icons.help_outline_rounded),
+              color: isDestructive ? AppColors.danger : AppColors.forest,
+              size: 28,
+            ),
           ),
           title: Text(
             title,
             style: const TextStyle(
-              color: AppColors.forest,
-              fontWeight: FontWeight.bold,
+              color: AppColors.forestDeep,
+              fontWeight: FontWeight.w700,
               fontSize: 18,
             ),
           ),
           content: Text(
             message,
             textAlign: TextAlign.center,
-            style: const TextStyle(color: AppColors.ink, fontSize: 14),
+            style: const TextStyle(
+              color: AppColors.charcoal,
+              fontSize: 14,
+              height: 1.45,
+            ),
           ),
           actionsAlignment: MainAxisAlignment.spaceEvenly,
           actions: [
             OutlinedButton(
               onPressed: () => Navigator.pop(dialogContext, false),
               style: OutlinedButton.styleFrom(
-                minimumSize: const Size(105, 42),
+                minimumSize: const Size(110, 44),
               ),
               child: Text(cancelLabel),
             ),
             ElevatedButton(
               onPressed: () => Navigator.pop(dialogContext, true),
               style: ElevatedButton.styleFrom(
-                minimumSize: const Size(105, 42),
+                minimumSize: const Size(110, 44),
                 backgroundColor:
                     isDestructive ? AppColors.danger : AppColors.forest,
-                foregroundColor: Colors.white,
+                foregroundColor: AppColors.white,
               ),
               child: Text(confirmLabel),
             ),
@@ -119,7 +130,7 @@ class AppConfirmDialog {
   }
 }
 
-/// Rounded editorial surface card with subtle warm hairline border.
+/// Flat editorial surface card using Material for crisp ink splashes and 1px hairline borders.
 class EditorialCard extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -133,43 +144,45 @@ class EditorialCard extends StatelessWidget {
     required this.child,
     this.padding = const EdgeInsets.all(16),
     this.margin,
-    this.color = Colors.white,
+    this.color = AppColors.white,
     this.borderColor,
-    this.borderRadius = 18,
+    this.borderRadius = 20,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: margin,
-      padding: padding,
-      decoration: BoxDecoration(
-        color: color,
+    final card = Material(
+      color: color,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(borderRadius),
-        border: Border.all(color: borderColor ?? AppColors.border),
-        boxShadow: [
-          BoxShadow(
-            color: AppColors.forest.withValues(alpha: 0.04),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        side: BorderSide(color: borderColor ?? AppColors.border, width: 1),
       ),
-      child: child,
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: padding,
+        child: child,
+      ),
     );
+
+    if (margin != null) {
+      return Padding(padding: margin!, child: card);
+    }
+    return card;
   }
 }
 
-/// Consistent section header with optional subtitle and trailing action.
+/// Consistent editorial section header with optional micro-kicker, subtitle, and trailing action.
 class AppSectionHeader extends StatelessWidget {
   final String title;
   final String? subtitle;
+  final String? kicker;
   final Widget? trailing;
 
   const AppSectionHeader({
     super.key,
     required this.title,
     this.subtitle,
+    this.kicker,
     this.trailing,
   });
 
@@ -182,13 +195,25 @@ class AppSectionHeader extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (kicker != null && kicker!.isNotEmpty) ...[
+                Text(
+                  kicker!.toUpperCase(),
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.forest,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+                const SizedBox(height: 2),
+              ],
               Text(
                 title,
                 style: const TextStyle(
-                  fontSize: 19,
+                  fontSize: 18.5,
                   fontWeight: FontWeight.w700,
-                  color: AppColors.forest,
-                  letterSpacing: -0.2,
+                  color: AppColors.forestDeep,
+                  letterSpacing: -0.3,
                 ),
               ),
               if (subtitle != null && subtitle!.isNotEmpty) ...[
@@ -197,7 +222,8 @@ class AppSectionHeader extends StatelessWidget {
                   subtitle!,
                   style: const TextStyle(
                     color: AppColors.mutedText,
-                    fontSize: 12,
+                    fontSize: 12.5,
+                    height: 1.35,
                   ),
                 ),
               ],
@@ -232,31 +258,31 @@ class AppStatusBanner extends StatelessWidget {
           Icons.check_circle_outline,
           AppColors.success,
           AppColors.successBg,
-          AppColors.success.withValues(alpha: 0.28),
+          AppColors.sageBorder,
         ),
       FeedbackKind.warning => (
           Icons.auto_fix_high,
           AppColors.warning,
           AppColors.warningBg,
-          AppColors.warning.withValues(alpha: 0.35),
+          AppColors.warning.withValues(alpha: 0.3),
         ),
       FeedbackKind.error => (
           Icons.error_outline,
           AppColors.danger,
           AppColors.dangerBg,
-          AppColors.danger.withValues(alpha: 0.3),
+          AppColors.danger.withValues(alpha: 0.28),
         ),
       FeedbackKind.info => (
           Icons.info_outline,
           AppColors.forest,
-          AppColors.lightGreen,
-          AppColors.sage.withValues(alpha: 0.35),
+          AppColors.sageSoft,
+          AppColors.sageBorder,
         ),
     };
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(13),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(14),
@@ -265,7 +291,7 @@ class AppStatusBanner extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, color: fg, size: 20),
+          Icon(icon, color: fg, size: 19),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -285,9 +311,9 @@ class AppStatusBanner extends StatelessWidget {
                 Text(
                   message,
                   style: TextStyle(
-                    color: kind == FeedbackKind.error ? fg : AppColors.ink,
+                    color: kind == FeedbackKind.error ? fg : AppColors.charcoal,
                     fontSize: 12.5,
-                    height: 1.35,
+                    height: 1.38,
                   ),
                 ),
               ],
@@ -323,15 +349,15 @@ class AppLoadingState extends StatelessWidget {
             Container(
               padding: const EdgeInsets.all(18),
               decoration: BoxDecoration(
-                color: AppColors.lightGreen,
+                color: AppColors.sageSoft,
                 shape: BoxShape.circle,
-                border: Border.all(color: AppColors.border),
+                border: Border.all(color: AppColors.sageBorder),
               ),
               child: const SizedBox(
-                width: 28,
-                height: 28,
+                width: 26,
+                height: 26,
                 child: CircularProgressIndicator(
-                  strokeWidth: 2.8,
+                  strokeWidth: 2.6,
                   color: AppColors.forest,
                 ),
               ),
@@ -341,7 +367,7 @@ class AppLoadingState extends StatelessWidget {
               message,
               textAlign: TextAlign.center,
               style: const TextStyle(
-                color: AppColors.forest,
+                color: AppColors.forestDeep,
                 fontWeight: FontWeight.w600,
                 fontSize: 14,
               ),
@@ -374,10 +400,10 @@ class AppEmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 26),
+      padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 28),
       decoration: BoxDecoration(
-        color: AppColors.sand,
-        borderRadius: BorderRadius.circular(18),
+        color: AppColors.warmBeige.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(20),
         border: Border.all(color: AppColors.border),
       ),
       child: Column(
@@ -385,18 +411,19 @@ class AppEmptyState extends StatelessWidget {
         children: [
           Container(
             padding: const EdgeInsets.all(14),
-            decoration: const BoxDecoration(
-              color: Colors.white,
+            decoration: BoxDecoration(
+              color: AppColors.white,
               shape: BoxShape.circle,
+              border: Border.all(color: AppColors.border),
             ),
-            child: Icon(icon, color: AppColors.forest, size: 32),
+            child: Icon(icon, color: AppColors.forest, size: 30),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           Text(
             title,
             textAlign: TextAlign.center,
             style: const TextStyle(
-              color: AppColors.forest,
+              color: AppColors.forestDeep,
               fontWeight: FontWeight.w700,
               fontSize: 16,
             ),
@@ -408,14 +435,14 @@ class AppEmptyState extends StatelessWidget {
             style: const TextStyle(
               color: AppColors.mutedText,
               fontSize: 13,
-              height: 1.4,
+              height: 1.42,
             ),
           ),
           if (actionLabel != null && onAction != null) ...[
-            const SizedBox(height: 14),
-            OutlinedButton.icon(
+            const SizedBox(height: 16),
+            ElevatedButton.icon(
               onPressed: onAction,
-              icon: const Icon(Icons.add_circle_outline, size: 18),
+              icon: const Icon(Icons.add, size: 18),
               label: Text(actionLabel!),
             ),
           ],
@@ -457,7 +484,7 @@ class AppErrorState extends StatelessWidget {
                 child: const Icon(
                   Icons.error_outline,
                   color: AppColors.danger,
-                  size: 32,
+                  size: 30,
                 ),
               ),
               const SizedBox(height: 14),
@@ -465,7 +492,7 @@ class AppErrorState extends StatelessWidget {
                 title,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  color: AppColors.forest,
+                  color: AppColors.forestDeep,
                   fontWeight: FontWeight.w700,
                   fontSize: 17,
                 ),

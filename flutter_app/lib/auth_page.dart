@@ -5,6 +5,7 @@ import 'services/api_client.dart';
 import 'services/auth_session_service.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
+import 'widgets/rewear_components.dart';
 import 'widgets/ui_feedback.dart';
 
 /// Login and Signup screen wired to FastAPI `/auth/login`, `/auth/register`,
@@ -119,7 +120,8 @@ class _AuthPageState extends State<AuthPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return SafeSplashScope(
+      child: Scaffold(
       backgroundColor: AppColors.cream,
       appBar: AppBar(
         title: Text(_isSignUp ? 'Create Account' : 'Sign In'),
@@ -134,36 +136,22 @@ class _AuthPageState extends State<AuthPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Container(
+                  EditorialHeroBanner(
+                    backgroundColor: AppColors.forestDeep,
                     padding: const EdgeInsets.all(22),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [AppColors.forest, AppColors.forestDeep],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(22),
-                      boxShadow: [
-                        BoxShadow(
-                          color: AppColors.forest.withValues(alpha: 0.2),
-                          blurRadius: 16,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
-                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Container(
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.14),
+                            color: AppColors.white.withValues(alpha: 0.12),
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: const Icon(
                             Icons.eco_outlined,
-                            color: AppColors.cream,
-                            size: 26,
+                            color: AppColors.sage,
+                            size: 24,
                           ),
                         ),
                         const SizedBox(height: 14),
@@ -172,7 +160,7 @@ class _AuthPageState extends State<AuthPage> {
                               ? 'Join ReWear AI'
                               : 'Welcome back to ReWear AI',
                           style: const TextStyle(
-                            color: Colors.white,
+                            color: AppColors.cream,
                             fontSize: 23,
                             fontWeight: FontWeight.w700,
                             letterSpacing: -0.3,
@@ -183,10 +171,10 @@ class _AuthPageState extends State<AuthPage> {
                           _isSignUp
                               ? 'Create an account to sync your digital wardrobe, outfits, and sustainability insights.'
                               : 'Sign in to sync your digital wardrobe and wear logs with the ReWear cloud.',
-                          style: const TextStyle(
-                            color: Colors.white70,
+                          style: TextStyle(
+                            color: AppColors.cream.withValues(alpha: 0.78),
                             fontSize: 13,
-                            height: 1.4,
+                            height: 1.42,
                           ),
                         ),
                       ],
@@ -205,17 +193,18 @@ class _AuthPageState extends State<AuthPage> {
                               child: ChoiceChip(
                                 label: const Center(child: Text('Sign In')),
                                 selected: !_isSignUp,
-                                selectedColor: AppColors.beige,
+                                selectedColor: AppColors.warmBeige,
                                 onSelected: (_) => _switchMode(false),
                               ),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: ChoiceChip(
-                                label:
-                                    const Center(child: Text('Create Account')),
+                                label: const Center(
+                                  child: Text('Create Account'),
+                                ),
                                 selected: _isSignUp,
-                                selectedColor: AppColors.beige,
+                                selectedColor: AppColors.warmBeige,
                                 onSelected: (_) => _switchMode(true),
                               ),
                             ),
@@ -315,7 +304,7 @@ class _AuthPageState extends State<AuthPage> {
                                   height: 20,
                                   child: CircularProgressIndicator(
                                     strokeWidth: 2,
-                                    color: Colors.white,
+                                    color: AppColors.white,
                                   ),
                                 )
                               : Text(_isSignUp ? 'Create Account' : 'Sign In'),
@@ -340,6 +329,7 @@ class _AuthPageState extends State<AuthPage> {
           ),
         ),
       ),
+    ),
     );
   }
 }

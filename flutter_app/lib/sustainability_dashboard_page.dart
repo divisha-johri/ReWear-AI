@@ -6,11 +6,9 @@ import 'services/api_client.dart';
 import 'services/local_wardrobe_storage.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
+import 'widgets/garment_image.dart';
+import 'widgets/rewear_components.dart';
 import 'widgets/ui_feedback.dart';
-
-const Color forest = AppColors.forest;
-const Color cream = AppColors.cream;
-const Color lightGreen = AppColors.lightGreen;
 
 enum DashboardPeriod {
   daily,
@@ -273,34 +271,38 @@ class _SustainabilityDashboardPageState
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: cream,
-      appBar: AppBar(
-        title: const Text('Sustainability Analytics'),
-        actions: [
-          IconButton(
-            onPressed: () => _loadDashboard(showFeedback: true),
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Refresh dashboard',
-          ),
-        ],
+    return SafeSplashScope(
+      child: Scaffold(
+        backgroundColor: AppColors.cream,
+        appBar: AppBar(
+          title: const Text('Sustainability Analytics'),
+          actions: [
+            IconButton(
+              onPressed: () => _loadDashboard(showFeedback: true),
+              icon: const Icon(Icons.refresh),
+              tooltip: 'Refresh dashboard',
+            ),
+          ],
+        ),
+        body: _isLoading
+            ? const AppLoadingState(
+                message: 'Calculating sustainability metrics...',
+              )
+            : _error != null
+                ? AppErrorState(
+                    title: 'Could not load dashboard data',
+                    message: _error!,
+                    onRetry: _loadDashboard,
+                  )
+                : ResponsiveBody(child: _buildDashboard()),
       ),
-      body: _isLoading
-          ? const AppLoadingState(message: 'Calculating sustainability metrics...')
-          : _error != null
-              ? AppErrorState(
-                  title: 'Could not load dashboard data',
-                  message: _error!,
-                  onRetry: _loadDashboard,
-                )
-              : ResponsiveBody(child: _buildDashboard()),
     );
   }
 
   Widget _buildDashboard() {
     return RefreshIndicator(
       onRefresh: () => _loadDashboard(showFeedback: true),
-      color: forest,
+      color: AppColors.forest,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isWide = constraints.maxWidth >= 680;
@@ -312,6 +314,7 @@ class _SustainabilityDashboardPageState
               _buildPeriodSelector(),
               const SizedBox(height: 18),
               AppSectionHeader(
+                kicker: 'Performance',
                 title: '$_selectedPeriodLabel Overview',
                 subtitle: _remoteOverview != null
                     ? 'Synced with ReWear Cloud analytics'
@@ -324,32 +327,35 @@ class _SustainabilityDashboardPageState
                 physics: const NeverScrollableScrollPhysics(),
                 crossAxisSpacing: 12,
                 mainAxisSpacing: 12,
-                childAspectRatio: isWide ? 1.25 : 1.35,
+                childAspectRatio: isWide ? 1.25 : 1.38,
                 children: [
-                  _metricCard(
-                    Icons.checkroom_outlined,
-                    '$_periodWearLogs',
-                    'Wear Logs',
+                  StatMetricTile(
+                    icon: Icons.checkroom_outlined,
+                    value: '$_periodWearLogs',
+                    label: 'Wear Logs',
                   ),
-                  _metricCard(
-                    Icons.recycling_outlined,
-                    '${_periodUniqueItems.length}',
-                    'Unique Items Reused',
+                  StatMetricTile(
+                    icon: Icons.recycling_outlined,
+                    value: '${_periodUniqueItems.length}',
+                    label: 'Unique Items Reused',
+                    accentSage: true,
                   ),
-                  _metricCard(
-                    Icons.pie_chart_outline,
-                    '${_reusePercentage.toStringAsFixed(1)}%',
-                    'Wardrobe Reuse',
+                  StatMetricTile(
+                    icon: Icons.pie_chart_outline,
+                    value: '${_reusePercentage.toStringAsFixed(1)}%',
+                    label: 'Wardrobe Reuse',
                   ),
-                  _metricCard(
-                    Icons.currency_rupee,
-                    '₹${_averageCostPerWear.toStringAsFixed(2)}',
-                    'Average Cost Per Wear',
+                  StatMetricTile(
+                    icon: Icons.currency_rupee,
+                    value: '₹${_averageCostPerWear.toStringAsFixed(2)}',
+                    label: 'Average Cost Per Wear',
+                    accentSage: true,
                   ),
                 ],
               ),
               const SizedBox(height: 24),
               AppSectionHeader(
+                kicker: 'Cadence',
                 title: 'Wear Activity',
                 subtitle:
                     'Clothing items logged each day during $_selectedPeriodLabel.',
@@ -358,6 +364,7 @@ class _SustainabilityDashboardPageState
               _buildActivityChart(),
               const SizedBox(height: 24),
               const AppSectionHeader(
+                kicker: 'Rotation',
                 title: 'Wardrobe Insights',
                 subtitle: 'Your highest and lowest rotation pieces',
               ),
@@ -377,22 +384,29 @@ class _SustainabilityDashboardPageState
               ),
               const SizedBox(height: 24),
               const AppSectionHeader(
+                kicker: 'Recommendations',
                 title: 'Smart Sustainability Insights',
                 subtitle: 'Actionable wardrobe nudges & unused alerts',
               ),
               const SizedBox(height: 12),
               _buildSmartInsights(),
               if (_usagePrediction != null) ...[
-                const SizedBox(height: 24),
-                const AppSectionHeader(
-                  title: '30-Day Usage Forecast',
-                  subtitle: 'Projected wear and cost-per-wear trajectory',
+                const SizedBox(height: 18),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const AppSectionHeader(
+                      title: '30-Day Usage Forecast',
+                      subtitle: 'Projected wear and cost-per-wear trajectory',
+                    ),
+                    const SizedBox(height: 8),
+                    _buildForecastCard(_usagePrediction!),
+                  ],
                 ),
-                const SizedBox(height: 12),
-                _buildForecastCard(_usagePrediction!),
               ],
               const SizedBox(height: 24),
               const AppSectionHeader(
+                kicker: 'Closet Mix',
                 title: 'Category Breakdown',
                 subtitle: 'Distribution and wears per garment category',
               ),
@@ -436,33 +450,23 @@ class _SustainabilityDashboardPageState
   }
 
   Widget _buildHeader() {
-    return Container(
+    return EditorialHeroBanner(
+      backgroundColor: AppColors.forestDeep,
       padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [forest, AppColors.forestDeep],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(22),
-        boxShadow: [
-          BoxShadow(
-            color: forest.withValues(alpha: 0.2),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.14),
+              color: AppColors.white.withValues(alpha: 0.12),
               borderRadius: BorderRadius.circular(14),
             ),
-            child: const Icon(Icons.eco_outlined, color: cream, size: 28),
+            child: const Icon(
+              Icons.eco_outlined,
+              color: AppColors.sage,
+              size: 26,
+            ),
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -472,41 +476,29 @@ class _SustainabilityDashboardPageState
                 const Text(
                   'Your Fashion Footprint',
                   style: TextStyle(
-                    color: Colors.white,
+                    color: AppColors.cream,
                     fontSize: 22,
                     fontWeight: FontWeight.w700,
                     letterSpacing: -0.3,
                   ),
                 ),
                 const SizedBox(height: 6),
-                const Text(
+                Text(
                   'Track wear frequency, cost per wear, and wardrobe utilization in one view.',
                   style: TextStyle(
-                    color: Colors.white70,
+                    color: AppColors.cream.withValues(alpha: 0.78),
                     fontSize: 13,
                     height: 1.4,
                   ),
                 ),
-                const SizedBox(height: 10),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    _remoteOverview != null
-                        ? 'Cloud Analytics Active'
-                        : 'Local Analytics Snapshot',
-                    style: const TextStyle(
-                      color: cream,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                const SizedBox(height: 12),
+                EditorialPillBadge(
+                  label: _remoteOverview != null
+                      ? 'Cloud Analytics Active'
+                      : 'Local Analytics Snapshot',
+                  backgroundColor: AppColors.forest,
+                  foregroundColor: AppColors.sage,
+                  borderColor: AppColors.sage.withValues(alpha: 0.3),
                 ),
               ],
             ),
@@ -533,64 +525,20 @@ class _SustainabilityDashboardPageState
     return ChoiceChip(
       label: Text(label),
       selected: selected,
-      selectedColor: AppColors.beige,
-      backgroundColor: Colors.white,
+      selectedColor: AppColors.forest,
+      backgroundColor: AppColors.white,
+      side: BorderSide(
+        color: selected ? AppColors.forest : AppColors.border,
+      ),
       labelStyle: TextStyle(
-        color: selected ? forest : AppColors.ink,
-        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+        color: selected ? AppColors.cream : AppColors.charcoal,
+        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
       ),
       onSelected: (_) {
         setState(() {
           _selectedPeriod = period;
         });
       },
-    );
-  }
-
-  Widget _metricCard(IconData icon, String value, String label) {
-    return EditorialCard(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: lightGreen,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, color: forest, size: 20),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  value,
-                  style: const TextStyle(
-                    color: forest,
-                    fontSize: 21,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: AppColors.mutedText,
-                  fontSize: 11.5,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
     );
   }
 
@@ -632,8 +580,10 @@ class _SustainabilityDashboardPageState
                       style: TextStyle(
                         fontSize: 10,
                         fontWeight:
-                            isLatest ? FontWeight.bold : FontWeight.w500,
-                        color: value > 0 ? forest : AppColors.mutedText,
+                            isLatest ? FontWeight.w700 : FontWeight.w500,
+                        color: value > 0
+                            ? AppColors.forestDeep
+                            : AppColors.mutedText,
                       ),
                     ),
                     const SizedBox(height: 5),
@@ -641,8 +591,8 @@ class _SustainabilityDashboardPageState
                       height: barHeight,
                       decoration: BoxDecoration(
                         color: value == 0
-                            ? AppColors.sand
-                            : (isLatest ? forest : AppColors.sage),
+                            ? AppColors.warmBeige
+                            : (isLatest ? AppColors.forest : AppColors.sage),
                         borderRadius: BorderRadius.circular(6),
                       ),
                     ),
@@ -674,17 +624,30 @@ class _SustainabilityDashboardPageState
     final wearCount = (item?['wearCount'] as num?)?.toInt() ?? 0;
 
     return EditorialCard(
-      padding: const EdgeInsets.all(15),
+      padding: const EdgeInsets.all(14),
+      borderRadius: 18,
       child: Row(
         children: [
-          Container(
-            padding: const EdgeInsets.all(11),
-            decoration: BoxDecoration(
-              color: lightGreen,
-              borderRadius: BorderRadius.circular(12),
+          if (item != null)
+            GarmentImage(
+              imageBase64: item['imageBase64']?.toString() ?? '',
+              imageUrl: item['imageUrl']?.toString() ??
+                  item['image_url']?.toString() ??
+                  '',
+              width: 48,
+              height: 48,
+              borderRadius: 12,
+              iconSize: 20,
+            )
+          else
+            Container(
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: AppColors.sageSoft,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(icon, color: AppColors.forest, size: 22),
             ),
-            child: Icon(icon, color: forest, size: 22),
-          ),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
@@ -694,7 +657,7 @@ class _SustainabilityDashboardPageState
                   title,
                   style: const TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: forest,
+                    color: AppColors.forestDeep,
                     fontSize: 14.5,
                   ),
                 ),
@@ -709,6 +672,7 @@ class _SustainabilityDashboardPageState
               ],
             ),
           ),
+          Icon(icon, color: AppColors.forest, size: 19),
         ],
       ),
     );
@@ -743,7 +707,7 @@ class _SustainabilityDashboardPageState
                       entry.key,
                       style: const TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: AppColors.ink,
+                        color: AppColors.charcoal,
                       ),
                     ),
                     Text(
@@ -757,12 +721,14 @@ class _SustainabilityDashboardPageState
                   ],
                 ),
                 const SizedBox(height: 8),
-                LinearProgressIndicator(
-                  value: percentage,
-                  minHeight: 9,
+                ClipRRect(
                   borderRadius: BorderRadius.circular(10),
-                  backgroundColor: AppColors.sand,
-                  color: forest,
+                  child: LinearProgressIndicator(
+                    value: percentage,
+                    minHeight: 8,
+                    backgroundColor: AppColors.warmBeige,
+                    color: AppColors.forest,
+                  ),
                 ),
               ],
             ),
@@ -773,26 +739,23 @@ class _SustainabilityDashboardPageState
   }
 
   Widget _buildImpactCard() {
-    return Container(
+    return EditorialCard(
+      color: AppColors.sageSoft,
+      borderColor: AppColors.sageBorder,
       padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: lightGreen,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: AppColors.sage.withValues(alpha: 0.35)),
-      ),
       child: const Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(Icons.eco_outlined, color: forest, size: 28),
+              Icon(Icons.eco_outlined, color: AppColors.forestDeep, size: 26),
               SizedBox(width: 10),
               Expanded(
                 child: Text(
                   'Reuse is a sustainable choice',
                   style: TextStyle(
-                    color: forest,
-                    fontWeight: FontWeight.bold,
+                    color: AppColors.forestDeep,
+                    fontWeight: FontWeight.w700,
                     fontSize: 17,
                   ),
                 ),
@@ -802,7 +765,11 @@ class _SustainabilityDashboardPageState
           SizedBox(height: 10),
           Text(
             'Keep using the clothes you already own. Your reuse activity builds a clearer picture of cost-per-wear and wardrobe balance.',
-            style: TextStyle(color: AppColors.ink, fontSize: 13.5, height: 1.4),
+            style: TextStyle(
+              color: AppColors.charcoal,
+              fontSize: 13.5,
+              height: 1.42,
+            ),
           ),
           SizedBox(height: 10),
           Text(
@@ -865,17 +832,21 @@ class _SustainabilityDashboardPageState
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: lightGreen,
+                  color: AppColors.sageSoft,
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: const Icon(Icons.auto_graph, color: forest, size: 20),
+                child: const Icon(
+                  Icons.auto_graph,
+                  color: AppColors.forest,
+                  size: 20,
+                ),
               ),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   prediction.displayMessage,
                   style: const TextStyle(
-                    color: forest,
+                    color: AppColors.forestDeep,
                     fontWeight: FontWeight.w600,
                     fontSize: 13.5,
                   ),
@@ -913,8 +884,8 @@ class _SustainabilityDashboardPageState
           Text(
             value,
             style: const TextStyle(
-              color: forest,
-              fontWeight: FontWeight.bold,
+              color: AppColors.forestDeep,
+              fontWeight: FontWeight.w700,
               fontSize: 14,
             ),
           ),
@@ -993,9 +964,12 @@ class _SustainabilityDashboardPageState
           final insight = entry.value;
           final isLast = entry.key == insights.length - 1;
           final (IconData icon, Color tint) = switch (insight['icon']) {
-            'unused' => (Icons.notifications_active_outlined, AppColors.warning),
-            'reuse' => (Icons.recycling, forest),
-            _ => (Icons.eco_outlined, forest),
+            'unused' => (
+                Icons.notifications_active_outlined,
+                AppColors.warning,
+              ),
+            'reuse' => (Icons.recycling, AppColors.forest),
+            _ => (Icons.eco_outlined, AppColors.forest),
           };
 
           return Padding(
@@ -1008,7 +982,7 @@ class _SustainabilityDashboardPageState
                   decoration: BoxDecoration(
                     color: insight['icon'] == 'unused'
                         ? AppColors.warningBg
-                        : lightGreen,
+                        : AppColors.sageSoft,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Icon(icon, color: tint, size: 20),
@@ -1021,15 +995,15 @@ class _SustainabilityDashboardPageState
                       Text(
                         insight['title']!,
                         style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: forest,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.forestDeep,
                         ),
                       ),
                       const SizedBox(height: 4),
                       Text(
                         insight['message']!,
                         style: const TextStyle(
-                          color: AppColors.ink,
+                          color: AppColors.charcoal,
                           fontSize: 13,
                         ),
                       ),

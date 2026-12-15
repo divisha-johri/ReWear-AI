@@ -5,11 +5,8 @@ import 'services/local_wardrobe_storage.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
 import 'widgets/garment_image.dart';
+import 'widgets/rewear_components.dart';
 import 'widgets/ui_feedback.dart';
-
-const Color _forest = AppColors.forest;
-const Color _cream = AppColors.cream;
-const Color _lightGreen = AppColors.lightGreen;
 
 class DailyWearPage extends StatefulWidget {
   final ApiClient? apiClient;
@@ -50,7 +47,6 @@ class _DailyWearPageState extends State<DailyWearPage> {
     super.dispose();
   }
 
-  // Load the same wardrobe saved by main.dart plus daily history.
   Future<void> _loadWardrobeAndTodayLog() async {
     try {
       final items = await LocalWardrobeStorage.loadWardrobe();
@@ -62,17 +58,14 @@ class _DailyWearPageState extends State<DailyWearPage> {
       setState(() {
         _clothes = items;
         _allDailyLogs = allLogs;
-
         _wornToday
           ..clear()
           ..addAll(savedToday);
-
         _isLoading = false;
         _error = null;
       });
     } catch (error) {
       if (!mounted) return;
-
       setState(() {
         _error = 'Could not load your saved wardrobe: $error';
         _isLoading = false;
@@ -80,7 +73,6 @@ class _DailyWearPageState extends State<DailyWearPage> {
     }
   }
 
-  // Mark a clothing item as worn.
   Future<void> _markAsWorn(Map<String, dynamic> item) async {
     final itemId = item['id']?.toString() ?? '';
 
@@ -202,19 +194,21 @@ class _DailyWearPageState extends State<DailyWearPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _cream,
-      appBar: AppBar(
-        title: const Text('Daily Wear Log'),
-        actions: [
-          IconButton(
-            onPressed: _retry,
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Refresh log',
-          ),
-        ],
+    return SafeSplashScope(
+      child: Scaffold(
+        backgroundColor: AppColors.cream,
+        appBar: AppBar(
+          title: const Text('Daily Wear Log'),
+          actions: [
+            IconButton(
+              onPressed: _retry,
+              icon: const Icon(Icons.refresh),
+              tooltip: 'Refresh log',
+            ),
+          ],
+        ),
+        body: ResponsiveBody(child: _buildBody()),
       ),
-      body: ResponsiveBody(child: _buildBody()),
     );
   }
 
@@ -261,27 +255,13 @@ class _DailyWearPageState extends State<DailyWearPage> {
 
     return RefreshIndicator(
       onRefresh: _loadWardrobeAndTodayLog,
-      color: _forest,
+      color: AppColors.forest,
       child: ListView(
         padding: const EdgeInsets.all(18),
         children: [
-          Container(
+          EditorialHeroBanner(
+            backgroundColor: AppColors.forestDeep,
             padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [_forest, AppColors.forestDeep],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(22),
-              boxShadow: [
-                BoxShadow(
-                  color: _forest.withValues(alpha: 0.18),
-                  blurRadius: 16,
-                  offset: const Offset(0, 6),
-                ),
-              ],
-            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -290,33 +270,34 @@ class _DailyWearPageState extends State<DailyWearPage> {
                     Container(
                       padding: const EdgeInsets.all(9),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.14),
+                        color: AppColors.white.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Icon(
                         Icons.eco_outlined,
-                        color: _cream,
-                        size: 24,
+                        color: AppColors.sage,
+                        size: 22,
                       ),
                     ),
                     const SizedBox(width: 12),
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
+                          const Text(
                             'What did you wear today?',
                             style: TextStyle(
-                              color: Colors.white,
+                              color: AppColors.cream,
                               fontSize: 20,
                               fontWeight: FontWeight.w700,
+                              letterSpacing: -0.3,
                             ),
                           ),
-                          SizedBox(height: 2),
+                          const SizedBox(height: 2),
                           Text(
                             'Tap garments below to build your reuse streak.',
                             style: TextStyle(
-                              color: Colors.white70,
+                              color: AppColors.cream.withValues(alpha: 0.78),
                               fontSize: 12.5,
                             ),
                           ),
@@ -329,23 +310,23 @@ class _DailyWearPageState extends State<DailyWearPage> {
                 Row(
                   children: [
                     Expanded(
-                      child: _summaryPill(
-                        '${_wornToday.length}',
-                        'Logged Today',
+                      child: HeroMetricPill(
+                        value: '${_wornToday.length}',
+                        label: 'Logged Today',
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: _summaryPill(
-                        '$_weeklyTotalLogs',
-                        'Logs (7 Days)',
+                      child: HeroMetricPill(
+                        value: '$_weeklyTotalLogs',
+                        label: 'Logs (7 Days)',
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: _summaryPill(
-                        '$_weeklyUniqueItems',
-                        'Unique (7 Days)',
+                      child: HeroMetricPill(
+                        value: '$_weeklyUniqueItems',
+                        label: 'Unique (7 Days)',
                       ),
                     ),
                   ],
@@ -353,14 +334,14 @@ class _DailyWearPageState extends State<DailyWearPage> {
               ],
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 18),
 
           TextField(
             controller: _searchController,
             onChanged: (v) => setState(() => _searchQuery = v),
             decoration: InputDecoration(
               hintText: 'Filter garments by name or category...',
-              prefixIcon: const Icon(Icons.search, color: _forest),
+              prefixIcon: const Icon(Icons.search, color: AppColors.forest),
               suffixIcon: _searchQuery.isNotEmpty
                   ? IconButton(
                       onPressed: () {
@@ -375,6 +356,7 @@ class _DailyWearPageState extends State<DailyWearPage> {
           const SizedBox(height: 18),
 
           AppSectionHeader(
+            kicker: 'Today\'s Selection',
             title: 'Your Wardrobe',
             subtitle: '${filteredClothes.length} item(s)',
           ),
@@ -392,6 +374,7 @@ class _DailyWearPageState extends State<DailyWearPage> {
           const SizedBox(height: 22),
 
           const AppSectionHeader(
+            kicker: 'Timeline',
             title: 'Daily Wear History',
             subtitle: 'Recent logged days',
           ),
@@ -414,18 +397,19 @@ class _DailyWearPageState extends State<DailyWearPage> {
                   horizontal: 14,
                   vertical: 12,
                 ),
+                borderRadius: 16,
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Container(
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: _lightGreen,
+                        color: AppColors.sageSoft,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Icon(
                         Icons.calendar_today_outlined,
-                        color: _forest,
+                        color: AppColors.forest,
                         size: 18,
                       ),
                     ),
@@ -438,7 +422,7 @@ class _DailyWearPageState extends State<DailyWearPage> {
                             _formatHistoryDate(dateKey),
                             style: const TextStyle(
                               fontWeight: FontWeight.w700,
-                              color: _forest,
+                              color: AppColors.forestDeep,
                               fontSize: 14,
                             ),
                           ),
@@ -454,23 +438,10 @@ class _DailyWearPageState extends State<DailyWearPage> {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppColors.sand,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        '${ids.length} item${ids.length == 1 ? '' : 's'}',
-                        style: const TextStyle(
-                          color: _forest,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 11.5,
-                        ),
-                      ),
+                    EditorialPillBadge(
+                      label: '${ids.length} item${ids.length == 1 ? '' : 's'}',
+                      backgroundColor: AppColors.warmBeige,
+                      foregroundColor: AppColors.forestDeep,
                     ),
                   ],
                 ),
@@ -489,38 +460,6 @@ class _DailyWearPageState extends State<DailyWearPage> {
     );
   }
 
-  Widget _summaryPill(String value, String label) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
-      ),
-      child: Column(
-        children: [
-          Text(
-            value,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 19,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 11,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildClothingTile(Map<String, dynamic> item) {
     final itemId = item['id']?.toString() ?? '';
     final isWorn = _wornToday.contains(itemId);
@@ -533,15 +472,16 @@ class _DailyWearPageState extends State<DailyWearPage> {
     return EditorialCard(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(12),
-      borderColor: isWorn ? AppColors.sage.withValues(alpha: 0.6) : null,
-      color: isWorn ? AppColors.successBg.withValues(alpha: 0.45) : Colors.white,
+      borderRadius: 18,
+      borderColor: isWorn ? AppColors.sageBorder : AppColors.border,
+      color: isWorn ? AppColors.sageSoft : AppColors.white,
       child: Row(
         children: [
           GarmentImage(
             imageBase64: imageBase64,
             imageUrl: imageUrl,
             width: 58,
-            height: 58,
+            height: 62,
             borderRadius: 12,
             iconSize: 24,
           ),
@@ -556,7 +496,7 @@ class _DailyWearPageState extends State<DailyWearPage> {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: _forest,
+                    color: AppColors.charcoal,
                     fontSize: 15,
                   ),
                 ),
@@ -580,22 +520,22 @@ class _DailyWearPageState extends State<DailyWearPage> {
                     height: 22,
                     child: CircularProgressIndicator(
                       strokeWidth: 2.2,
-                      color: _forest,
+                      color: AppColors.forest,
                     ),
                   ),
                 )
               : ElevatedButton(
                   onPressed: isWorn ? null : () => _markAsWorn(item),
                   style: ElevatedButton.styleFrom(
-                    minimumSize: const Size(102, 42),
+                    minimumSize: const Size(104, 42),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 10,
                     ),
-                    backgroundColor: _forest,
-                    foregroundColor: Colors.white,
-                    disabledBackgroundColor: AppColors.lightGreen,
-                    disabledForegroundColor: _forest,
+                    backgroundColor: AppColors.forest,
+                    foregroundColor: AppColors.white,
+                    disabledBackgroundColor: AppColors.warmBeige,
+                    disabledForegroundColor: AppColors.forestDeep,
                   ),
                   child: Text(isWorn ? 'Logged ✓' : 'Mark Worn'),
                 ),

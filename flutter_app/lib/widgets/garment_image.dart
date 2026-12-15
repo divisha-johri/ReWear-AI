@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_colors.dart';
 
-/// Displays a clothing item's base64 or network image with a consistent fallback.
+/// Displays a clothing item's base64 or network image with an editorial placeholder fallback.
 class GarmentImage extends StatelessWidget {
   final String imageBase64;
   final String imageUrl;
@@ -14,6 +14,7 @@ class GarmentImage extends StatelessWidget {
   final BoxFit fit;
   final double iconSize;
   final Widget? emptyFallback;
+  final Color? placeholderColor;
 
   const GarmentImage({
     super.key,
@@ -21,27 +22,30 @@ class GarmentImage extends StatelessWidget {
     this.imageUrl = '',
     this.width,
     this.height,
-    this.borderRadius = 10,
+    this.borderRadius = 12,
     this.fit = BoxFit.cover,
     this.iconSize = 28,
     this.emptyFallback,
+    this.placeholderColor,
   });
 
   @override
   Widget build(BuildContext context) {
+    final bg = placeholderColor ?? AppColors.warmBeige.withValues(alpha: 0.55);
+
     final Widget fallback =
         emptyFallback ??
         Container(
           width: width,
           height: height,
           decoration: BoxDecoration(
-            color: AppColors.lightGreen,
+            color: bg,
             borderRadius: BorderRadius.circular(borderRadius),
           ),
           child: Center(
             child: Icon(
-              Icons.checkroom,
-              color: AppColors.forest,
+              Icons.checkroom_outlined,
+              color: AppColors.forest.withValues(alpha: 0.72),
               size: iconSize,
             ),
           ),
@@ -51,13 +55,13 @@ class GarmentImage extends StatelessWidget {
       width: width,
       height: height,
       decoration: BoxDecoration(
-        color: AppColors.lightGreen,
+        color: bg,
         borderRadius: BorderRadius.circular(borderRadius),
       ),
       child: Center(
         child: Icon(
-          Icons.broken_image,
-          color: AppColors.forest,
+          Icons.broken_image_outlined,
+          color: AppColors.forest.withValues(alpha: 0.72),
           size: iconSize,
         ),
       ),
