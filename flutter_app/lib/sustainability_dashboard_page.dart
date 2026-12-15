@@ -16,23 +16,23 @@ enum DashboardPeriod {
   monthly,
 }
 
-class SustainabilityDashboardPage extends StatefulWidget {
+typedef SustainabilityDashboardPage = WardrobeAnalyticsPage;
+
+class WardrobeAnalyticsPage extends StatefulWidget {
   final ApiClient? apiClient;
   final bool isAuthenticated;
 
-  const SustainabilityDashboardPage({
+  const WardrobeAnalyticsPage({
     super.key,
     this.apiClient,
     this.isAuthenticated = false,
   });
 
   @override
-  State<SustainabilityDashboardPage> createState() =>
-      _SustainabilityDashboardPageState();
+  State<WardrobeAnalyticsPage> createState() => _WardrobeAnalyticsPageState();
 }
 
-class _SustainabilityDashboardPageState
-    extends State<SustainabilityDashboardPage> {
+class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
   bool _isLoading = true;
   String? _error;
 
@@ -94,22 +94,8 @@ class _SustainabilityDashboardPageState
           (total, item) =>
               total + ((item['wearCount'] as num?)?.toInt() ?? 0),
         );
-        final totalCost = wardrobe.fold<double>(
-          0,
-          (total, item) =>
-              total +
-              ((item['price'] as num?)?.toDouble() ??
-                  (item['purchase_price'] as num?)?.toDouble() ??
-                  0),
-        );
-        final currentCpw =
-            lifetimeWears == 0 ? 0.0 : totalCost / lifetimeWears;
         prediction = UsagePrediction(
           status: lifetimeWears >= 5 ? 'ready' : 'not_enough_data',
-          currentCostPerWear: currentCpw,
-          predictedCostPerWear30Days: lifetimeWears == 0
-              ? 0.0
-              : totalCost / (lifetimeWears + wardrobe.length),
           totalWears: lifetimeWears,
           predictedWears: lifetimeWears + wardrobe.length,
           message: lifetimeWears >= 5
@@ -198,12 +184,7 @@ class _SustainabilityDashboardPageState
     );
   }
 
-  double get _averageCostPerWear {
-    if (_totalLifetimeWears == 0) return 0;
-    return _totalPurchaseValue / _totalLifetimeWears;
-  }
-
-  double get _reusePercentage {
+  double get _utilizationPercentage {
     if (_wardrobe.isEmpty) return 0;
     return (_periodUniqueItems.length / _wardrobe.length * 100)
         .clamp(0, 100)
@@ -275,22 +256,22 @@ class _SustainabilityDashboardPageState
       child: Scaffold(
         backgroundColor: AppColors.cream,
         appBar: AppBar(
-          title: const Text('Sustainability Analytics'),
+          title: const Text('Wardrobe Analytics'),
           actions: [
             IconButton(
               onPressed: () => _loadDashboard(showFeedback: true),
               icon: const Icon(Icons.refresh),
-              tooltip: 'Refresh dashboard',
+              tooltip: 'Refresh analytics',
             ),
           ],
         ),
         body: _isLoading
             ? const AppLoadingState(
-                message: 'Calculating sustainability metrics...',
+                message: 'Calculating wardrobe analytics...',
               )
             : _error != null
                 ? AppErrorState(
-                    title: 'Could not load dashboard data',
+                    title: 'Could not load analytics data',
                     message: _error!,
                     onRetry: _loadDashboard,
                   )
@@ -335,25 +316,25 @@ class _SustainabilityDashboardPageState
                     label: 'Wear Logs',
                   ),
                   StatMetricTile(
-                    icon: Icons.recycling_outlined,
+                    icon: Icons.repeat_rounded,
                     value: '${_periodUniqueItems.length}',
-                    label: 'Unique Items Reused',
+                    label: 'Unique Items Worn',
                     accentSage: true,
                   ),
                   StatMetricTile(
                     icon: Icons.pie_chart_outline,
-                    value: '${_reusePercentage.toStringAsFixed(1)}%',
-                    label: 'Wardrobe Reuse',
+                    value: '${_utilizationPercentage.toStringAsFixed(1)}%',
+                    label: 'Wardrobe Utilization',
                   ),
                   StatMetricTile(
-                    icon: Icons.currency_rupee,
-                    value: '₹${_averageCostPerWear.toStringAsFixed(2)}',
-                    label: 'Average Cost Per Wear',
+                    icon: Icons.inventory_2_outlined,
+                    value: '${_wardrobe.length}',
+                    label: 'Total Closet Items',
                     accentSage: true,
                   ),
                 ],
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               AppSectionHeader(
                 kicker: 'Cadence',
                 title: 'Wear Activity',
@@ -362,7 +343,7 @@ class _SustainabilityDashboardPageState
               ),
               const SizedBox(height: 12),
               _buildActivityChart(),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               const AppSectionHeader(
                 kicker: 'Rotation',
                 title: 'Wardrobe Insights',
@@ -382,14 +363,14 @@ class _SustainabilityDashboardPageState
                 item: _leastWorn,
                 emptyMessage: 'Add clothing to see this insight.',
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               const AppSectionHeader(
                 kicker: 'Recommendations',
-                title: 'Smart Sustainability Insights',
-                subtitle: 'Actionable wardrobe nudges & unused alerts',
+                title: 'Closet Rotation Insights',
+                subtitle: 'Actionable styling nudges & unworn alerts',
               ),
               const SizedBox(height: 12),
-              _buildSmartInsights(),
+              _buildRotationInsights(),
               if (_usagePrediction != null) ...[
                 const SizedBox(height: 18),
                 Column(
@@ -397,14 +378,14 @@ class _SustainabilityDashboardPageState
                   children: [
                     const AppSectionHeader(
                       title: '30-Day Usage Forecast',
-                      subtitle: 'Projected wear and cost-per-wear trajectory',
+                      subtitle: 'Projected wear activity based on your history',
                     ),
                     const SizedBox(height: 8),
                     _buildForecastCard(_usagePrediction!),
                   ],
                 ),
               ],
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               const AppSectionHeader(
                 kicker: 'Closet Mix',
                 title: 'Category Breakdown',
@@ -412,17 +393,13 @@ class _SustainabilityDashboardPageState
               ),
               const SizedBox(height: 12),
               _buildCategoryBreakdown(),
-              const SizedBox(height: 24),
-              const AppSectionHeader(title: 'Sustainability Impact'),
-              const SizedBox(height: 12),
-              _buildImpactCard(),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               const AppSectionHeader(title: 'Complete Wardrobe Summary'),
               const SizedBox(height: 12),
               _buildWardrobeSummary(),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
               const Text(
-                'ReWear AI • Wear more. Waste less.',
+                'ReWear AI • Smart Wardrobe Studio',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: AppColors.mutedText,
@@ -463,7 +440,7 @@ class _SustainabilityDashboardPageState
               borderRadius: BorderRadius.circular(14),
             ),
             child: const Icon(
-              Icons.eco_outlined,
+              Icons.analytics_outlined,
               color: AppColors.sage,
               size: 26,
             ),
@@ -474,7 +451,7 @@ class _SustainabilityDashboardPageState
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'Your Fashion Footprint',
+                  'Your Wardrobe Insights',
                   style: TextStyle(
                     color: AppColors.cream,
                     fontSize: 22,
@@ -484,7 +461,7 @@ class _SustainabilityDashboardPageState
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Track wear frequency, cost per wear, and wardrobe utilization in one view.',
+                  'Track wear frequency, rotation balance, and wardrobe utilization in one view.',
                   style: TextStyle(
                     color: AppColors.cream.withValues(alpha: 0.78),
                     fontSize: 13,
@@ -738,49 +715,6 @@ class _SustainabilityDashboardPageState
     );
   }
 
-  Widget _buildImpactCard() {
-    return EditorialCard(
-      color: AppColors.sageSoft,
-      borderColor: AppColors.sageBorder,
-      padding: const EdgeInsets.all(18),
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.eco_outlined, color: AppColors.forestDeep, size: 26),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Reuse is a sustainable choice',
-                  style: TextStyle(
-                    color: AppColors.forestDeep,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 17,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          SizedBox(height: 10),
-          Text(
-            'Keep using the clothes you already own. Your reuse activity builds a clearer picture of cost-per-wear and wardrobe balance.',
-            style: TextStyle(
-              color: AppColors.charcoal,
-              fontSize: 13.5,
-              height: 1.42,
-            ),
-          ),
-          SizedBox(height: 10),
-          Text(
-            'CO₂ savings will be displayed once verified environmental impact factors are integrated.',
-            style: TextStyle(color: AppColors.mutedText, fontSize: 12),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildWardrobeSummary() {
     final totalItems = _remoteOverview?.totalWardrobeItems ?? _wardrobe.length;
     final lifetimeWears =
@@ -813,7 +747,7 @@ class _SustainabilityDashboardPageState
           ),
           const Divider(),
           _summaryRow(
-            'Total purchase value',
+            'Total wardrobe value',
             '₹${_totalPurchaseValue.toStringAsFixed(2)}',
           ),
         ],
@@ -856,14 +790,13 @@ class _SustainabilityDashboardPageState
           ),
           const SizedBox(height: 12),
           _summaryRow(
-            'Predicted wears (30 days)',
-            '${prediction.predictedWears}',
+            'Current recorded wears',
+            '${prediction.totalWears}',
           ),
           const Divider(),
           _summaryRow(
-            'Current vs predicted CPW',
-            '₹${prediction.currentCostPerWear.toStringAsFixed(0)} → '
-                '₹${prediction.predictedCostPerWear30Days.toStringAsFixed(0)}',
+            'Predicted wears (30 days)',
+            '${prediction.predictedWears}',
           ),
         ],
       ),
@@ -896,15 +829,15 @@ class _SustainabilityDashboardPageState
 
   Widget _emptyCard(String message) {
     return AppEmptyState(
-      icon: Icons.eco_outlined,
+      icon: Icons.analytics_outlined,
       title: 'No data yet',
       message: message,
     );
   }
 
-  Widget _buildSmartInsights() {
+  Widget _buildRotationInsights() {
     if (_wardrobe.isEmpty) {
-      return _emptyCard('Add clothes to receive sustainability insights.');
+      return _emptyCard('Add clothes to receive wardrobe insights.');
     }
 
     final neverWorn = _wardrobe.where((item) {
@@ -928,7 +861,7 @@ class _SustainabilityDashboardPageState
       insights.add({
         'title': 'Unused clothing alert',
         'message':
-            '${neverWorn.length} item(s) have never been worn ($previewNames$extra). Try styling them before buying anything new.',
+            '${neverWorn.length} item(s) have never been worn ($previewNames$extra). Try styling them in your next outfit.',
         'icon': 'unused',
       });
     }
@@ -939,10 +872,10 @@ class _SustainabilityDashboardPageState
           .map((e) => e['name']?.toString() ?? 'Item')
           .join(', ');
       insights.add({
-        'title': 'Smart rewear suggestion',
+        'title': 'Low-rotation suggestion',
         'message':
             '${lowWorn.length} item(s) have only 1–2 wears ($lowNames). Include them in your next Discover outfit.',
-        'icon': 'reuse',
+        'icon': 'rotation',
       });
     }
 
@@ -951,9 +884,9 @@ class _SustainabilityDashboardPageState
     final utilisation = (usedItems / totalItems) * 100;
 
     insights.add({
-      'title': 'Wardrobe utilisation',
+      'title': 'Wardrobe utilization',
       'message':
-          'You have used $usedItems out of $totalItems items (${utilisation.toStringAsFixed(1)}%).',
+          'You have worn $usedItems out of $totalItems items (${utilisation.toStringAsFixed(1)}%).',
       'icon': 'score',
     });
 
@@ -968,8 +901,8 @@ class _SustainabilityDashboardPageState
                 Icons.notifications_active_outlined,
                 AppColors.warning,
               ),
-            'reuse' => (Icons.recycling, AppColors.forest),
-            _ => (Icons.eco_outlined, AppColors.forest),
+            'rotation' => (Icons.auto_awesome, AppColors.forest),
+            _ => (Icons.pie_chart_outline, AppColors.forest),
           };
 
           return Padding(

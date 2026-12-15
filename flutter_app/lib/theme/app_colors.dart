@@ -1,36 +1,58 @@
 import 'package:flutter/material.dart';
 
-/// Shared earthy & sustainable brand color palette used across ReWear AI.
+/// Luxury editorial color palette for ReWear AI.
+///
+/// Primary:
+/// - Deep Forest: #183B2D
+/// - Forest Green: #244C3A
+/// - Olive: #64765A
+///
+/// Secondary:
+/// - Sage: #A5B39A
+/// - Warm Ivory: #F6F1E8
+/// - Soft Beige: #E7DED0
+/// - Muted Taupe: #B5A894
+/// - Charcoal: #282824
+/// - White: #FFFFFF
 class AppColors {
   AppColors._();
 
-  // Primary brand palette
-  static const Color forest = Color(0xFF244C3A); // Forest Green
-  static const Color forestDeep = Color(0xFF183B2D); // Deep Green
-  static const Color sage = Color(0xFFA8BFA5); // Sage Green
-  static const Color cream = Color(0xFFFFF7EA); // Cream
-  static const Color warmBeige = Color(0xFFEDE4D5); // Warm Beige
-  static const Color beige = warmBeige;
-  static const Color white = Color(0xFFFFFFFF); // White
-  static const Color charcoal = Color(0xFF292D2A); // Charcoal
+  // Exact Primary Palette
+  static const Color deepForest = Color(0xFF183B2D);
+  static const Color forestDeep = deepForest;
+  static const Color forest = Color(0xFF244C3A);
+  static const Color olive = Color(0xFF64765A);
 
-  // Supporting warm & sage surfaces (derived from the core palette)
-  static const Color surfaceWarm = Color(0xFFFAF2E4);
-  static const Color sand = Color(0xFFF4ECDE);
-  static const Color border = Color(0xFFE2D8C7);
-  static const Color sageSoft = Color(0xFFEDF2EC);
-  static const Color sageBorder = Color(0xFFCAD8C8);
+  // Exact Secondary Palette
+  static const Color sage = Color(0xFFA5B39A);
+  static const Color warmIvory = Color(0xFFF6F1E8);
+  static const Color cream = warmIvory;
+  static const Color softBeige = Color(0xFFE7DED0);
+  static const Color warmBeige = softBeige;
+  static const Color beige = softBeige;
+  static const Color mutedTaupe = Color(0xFFB5A894);
+  static const Color charcoal = Color(0xFF282824);
+  static const Color white = Color(0xFFFFFFFF);
+
+  // Refined Tonal Surfaces & Hairlines
+  static const Color ivorySurface = Color(0xFFFAF7F1);
+  static const Color surfaceWarm = ivorySurface;
+  static const Color sand = Color(0xFFEFE8DC);
+  static const Color border = Color(0xFFE3DACB);
+  static const Color sageSoft = Color(0xFFEEF2EB);
+  static const Color sageBorder = Color(0xFFCFD8C8);
   static const Color lightGreen = sageSoft;
+  static const Color shadowSoft = Color(0x0D183B2D);
 
-  // Typography hierarchy
+  // Typography Hierarchy
   static const Color ink = charcoal;
-  static const Color mutedText = Color(0xFF606762);
+  static const Color mutedText = Color(0xFF67645C);
 
-  // Restrained semantic feedback colors (no neon / oversaturated tones)
-  static const Color success = Color(0xFF244C3A);
-  static const Color successBg = Color(0xFFEDF2EC);
-  static const Color warning = Color(0xFF9E621C);
-  static const Color warningBg = Color(0xFFFCF3E3);
-  static const Color danger = Color(0xFFA63D3D);
-  static const Color dangerBg = Color(0xFFFAEEEE);
+  // Restrained Semantic Feedback Colors
+  static const Color success = deepForest;
+  static const Color successBg = sageSoft;
+  static const Color warning = Color(0xFF9A611E);
+  static const Color warningBg = Color(0xFFFCF4E6);
+  static const Color danger = Color(0xFF9F3E3E);
+  static const Color dangerBg = Color(0xFFFAF0F0);
 }

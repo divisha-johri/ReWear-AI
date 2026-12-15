@@ -1,20 +1,23 @@
 import 'package:flutter/material.dart';
 
 import '../daily_wear_page.dart';
+import '../models/style_preference.dart';
 import '../models/user_profile.dart';
 import '../services/api_client.dart';
 import '../sustainability_dashboard_page.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_typography.dart';
 import '../virtual_try_on_page.dart';
 import '../widgets/rewear_components.dart';
 import '../widgets/ui_feedback.dart';
+import 'gender_selection_page.dart';
 import 'purchase_check_page.dart';
 
+/// Luxury editorial Profile & Settings page (accessible from top bar or route).
 class ProfilePage extends StatelessWidget {
   final int totalClothes;
   final int reusedItems;
-  final double averageCostPerWear;
   final UserProfile? currentUser;
   final ApiClient? apiClient;
   final bool useMockApi;
@@ -22,12 +25,14 @@ class ProfilePage extends StatelessWidget {
   final VoidCallback? onSignIn;
   final VoidCallback? onCreateAccount;
   final Future<void> Function()? onLogout;
+  final StyleGenderPreference? genderPreference;
+  final Future<void> Function(StyleGenderPreference preference)?
+      onChangeGenderPreference;
 
   const ProfilePage({
     super.key,
     required this.totalClothes,
     required this.reusedItems,
-    required this.averageCostPerWear,
     this.currentUser,
     this.apiClient,
     this.useMockApi = false,
@@ -35,6 +40,8 @@ class ProfilePage extends StatelessWidget {
     this.onSignIn,
     this.onCreateAccount,
     this.onLogout,
+    this.genderPreference,
+    this.onChangeGenderPreference,
   });
 
   Future<void> _confirmSignOut(BuildContext context) async {
@@ -53,29 +60,107 @@ class ProfilePage extends StatelessWidget {
     }
   }
 
+  Future<void> _editStylePreference(BuildContext context) async {
+    final updated = await Navigator.push<StyleGenderPreference>(
+      context,
+      AppPageRoute<StyleGenderPreference>(
+        builder: (_) => GenderSelectionPage(
+          initialSelection: genderPreference,
+          isEditing: true,
+        ),
+      ),
+    );
+    if (updated != null && onChangeGenderPreference != null) {
+      await onChangeGenderPreference!(updated);
+      if (context.mounted) {
+        AppFeedback.showSuccess(
+          context,
+          'Style preference updated to ${updated.label}.',
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeSplashScope(
+      child: Scaffold(
+        backgroundColor: AppColors.warmIvory,
+        appBar: AppBar(
+          title: const Text('Profile & Settings'),
+        ),
+        body: ProfileContent(
+          totalClothes: totalClothes,
+          reusedItems: reusedItems,
+          currentUser: currentUser,
+          apiClient: apiClient,
+          useMockApi: useMockApi,
+          onToggleMockApi: onToggleMockApi,
+          onSignIn: onSignIn,
+          onCreateAccount: onCreateAccount,
+          onLogout: onLogout != null ? () => _confirmSignOut(context) : null,
+          genderPreference: genderPreference,
+          onEditStylePreference: onChangeGenderPreference != null
+              ? () => _editStylePreference(context)
+              : null,
+        ),
+      ),
+    );
+  }
+}
+
+class ProfileContent extends StatelessWidget {
+  final int totalClothes;
+  final int reusedItems;
+  final UserProfile? currentUser;
+  final ApiClient? apiClient;
+  final bool useMockApi;
+  final ValueChanged<bool>? onToggleMockApi;
+  final VoidCallback? onSignIn;
+  final VoidCallback? onCreateAccount;
+  final Future<void> Function()? onLogout;
+  final StyleGenderPreference? genderPreference;
+  final Future<void> Function()? onEditStylePreference;
+
+  const ProfileContent({
+    super.key,
+    required this.totalClothes,
+    required this.reusedItems,
+    this.currentUser,
+    this.apiClient,
+    this.useMockApi = false,
+    this.onToggleMockApi,
+    this.onSignIn,
+    this.onCreateAccount,
+    this.onLogout,
+    this.genderPreference,
+    this.onEditStylePreference,
+  });
+
   @override
   Widget build(BuildContext context) {
     final user = currentUser;
 
     return ResponsiveBody(
+      maxWidth: 780,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
         child: Column(
           children: [
-            // EDITORIAL MEMBER CARD
-            EditorialHeroBanner(
-              backgroundColor: AppColors.forestDeep,
+            // LUXURY EDITORIAL MEMBER CARD
+            EditorialCard(
               padding: const EdgeInsets.all(22),
+              borderRadius: 22,
               child: Column(
                 children: [
                   Container(
-                    width: 80,
-                    height: 80,
+                    width: 78,
+                    height: 78,
                     decoration: BoxDecoration(
-                      color: AppColors.warmBeige,
+                      color: AppColors.warmIvory,
                       shape: BoxShape.circle,
                       border: Border.all(
-                        color: AppColors.sage.withValues(alpha: 0.45),
+                        color: AppColors.softBeige,
                         width: 2,
                       ),
                     ),
@@ -84,10 +169,9 @@ class ProfilePage extends StatelessWidget {
                         (user?.displayName.isNotEmpty ?? false)
                             ? user!.displayName[0].toUpperCase()
                             : 'R',
-                        style: const TextStyle(
-                          color: AppColors.forestDeep,
+                        style: AppTypography.mainHeading(
+                          color: AppColors.deepForest,
                           fontSize: 30,
-                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
@@ -95,19 +179,17 @@ class ProfilePage extends StatelessWidget {
                   const SizedBox(height: 14),
                   Text(
                     user?.displayName ?? 'Fashion Lover',
-                    style: const TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.cream,
-                      letterSpacing: -0.3,
+                    style: AppTypography.sectionHeading(
+                      color: AppColors.charcoal,
+                      fontSize: 25,
                     ),
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    user?.email ?? 'ReWear AI Member • Offline Mode',
-                    style: TextStyle(
-                      color: AppColors.cream.withValues(alpha: 0.76),
-                      fontSize: 13,
+                    user?.email ?? 'ReWear AI Member • Local Atelier',
+                    style: AppTypography.body(
+                      color: AppColors.mutedText,
+                      fontSize: 13.5,
                     ),
                   ),
                   const SizedBox(height: 18),
@@ -115,51 +197,36 @@ class ProfilePage extends StatelessWidget {
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
-                      color: AppColors.white.withValues(alpha: 0.1),
+                      color: AppColors.warmIvory,
                       borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: AppColors.sage.withValues(alpha: 0.25),
-                      ),
+                      border: Border.all(color: AppColors.border),
                     ),
                     child: user == null
                         ? Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               Text(
-                                'Sign in to sync your wardrobe and wear logs with the ReWear backend.',
+                                'Sign in to sync your wardrobe and wear logs with the ReWear cloud.',
                                 textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: AppColors.cream.withValues(alpha: 0.9),
-                                  fontSize: 12.5,
-                                  height: 1.35,
+                                style: AppTypography.body(
+                                  color: AppColors.mutedText,
+                                  fontSize: 13,
                                 ),
                               ),
                               const SizedBox(height: 12),
                               Row(
                                 children: [
                                   Expanded(
-                                    child: ElevatedButton(
+                                    child: LuxuryPrimaryButton(
+                                      label: 'Sign In',
                                       onPressed: onSignIn,
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: AppColors.warmBeige,
-                                        foregroundColor: AppColors.forestDeep,
-                                      ),
-                                      child: const Text('Sign In'),
                                     ),
                                   ),
                                   const SizedBox(width: 10),
                                   Expanded(
-                                    child: OutlinedButton(
+                                    child: LuxurySecondaryButton(
+                                      label: 'Sign Up',
                                       onPressed: onCreateAccount,
-                                      style: OutlinedButton.styleFrom(
-                                        backgroundColor: Colors.transparent,
-                                        foregroundColor: AppColors.cream,
-                                        side: BorderSide(
-                                          color: AppColors.sage
-                                              .withValues(alpha: 0.6),
-                                        ),
-                                      ),
-                                      child: const Text('Sign Up'),
                                     ),
                                   ),
                                 ],
@@ -170,28 +237,21 @@ class ProfilePage extends StatelessWidget {
                             children: [
                               const Icon(
                                 Icons.cloud_done_outlined,
-                                color: AppColors.sage,
+                                color: AppColors.deepForest,
                               ),
                               const SizedBox(width: 10),
-                              const Expanded(
+                              Expanded(
                                 child: Text(
                                   'Account connected to ReWear Cloud',
-                                  style: TextStyle(
-                                    color: AppColors.cream,
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 13,
+                                  style: AppTypography.cardTitle(
+                                    color: AppColors.charcoal,
+                                    fontSize: 13.5,
                                   ),
                                 ),
                               ),
                               TextButton(
-                                onPressed: () => _confirmSignOut(context),
-                                child: const Text(
-                                  'Sign Out',
-                                  style: TextStyle(
-                                    color: AppColors.warmBeige,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
+                                onPressed: onLogout,
+                                child: const Text('Sign Out'),
                               ),
                             ],
                           ),
@@ -204,36 +264,48 @@ class ProfilePage extends StatelessWidget {
             const AppSectionHeader(
               kicker: 'Overview',
               title: 'Your Wardrobe Summary',
-              subtitle: 'Live stats from your closet activity',
+              subtitle: 'Live metrics from your closet activity',
             ),
             const SizedBox(height: 12),
-            _profileTile(
-              Icons.checkroom_outlined,
-              'Total Clothing Items',
-              totalClothes.toString(),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 124,
+                    child: StatMetricTile(
+                      icon: Icons.checkroom_outlined,
+                      value: totalClothes.toString(),
+                      label: 'Clothing Items',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: SizedBox(
+                    height: 124,
+                    child: StatMetricTile(
+                      icon: Icons.calendar_today_outlined,
+                      value: reusedItems.toString(),
+                      label: 'Wear Logs',
+                      accentSage: true,
+                    ),
+                  ),
+                ),
+              ],
             ),
+            const SizedBox(height: 10),
             _profileTile(
-              Icons.recycling_outlined,
-              'Items Reused / Wear Logs',
-              reusedItems.toString(),
+              Icons.cloud_outlined,
+              'Sync Status',
+              user != null ? 'Cloud Synced' : 'Local Mode',
             ),
-            _profileTile(
-              Icons.currency_rupee,
-              'Average Cost Per Wear',
-              '₹${averageCostPerWear.toStringAsFixed(2)}',
-            ),
-            _profileTile(
-              Icons.eco_outlined,
-              'Sustainable Fashion',
-              'Style responsibly',
-            ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 22),
 
             const AppSectionHeader(
-              kicker: 'Mindful Tools',
-              title: 'Should I Buy This?',
+              kicker: 'Personalization',
+              title: 'Style & Recommendation Settings',
               subtitle:
-                  'Check whether a new purchase fits or duplicates your existing wardrobe',
+                  'Customize default outfit recommendations without restricting other styles',
             ),
             const SizedBox(height: 12),
             EditorialCard(
@@ -241,7 +313,82 @@ class ProfilePage extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  ElevatedButton.icon(
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: AppColors.sageSoft,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          genderPreference?.icon ?? Icons.style_outlined,
+                          color: AppColors.deepForest,
+                          size: 21,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Style Preference',
+                              style: AppTypography.cardTitle(
+                                color: AppColors.charcoal,
+                                fontSize: 15,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              genderPreference?.cardDescription ??
+                                  'Choose your style preference in Discover or here.',
+                              style: AppTypography.body(
+                                color: AppColors.mutedText,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      EditorialPillBadge(
+                        label: genderPreference?.label ?? 'Not Set',
+                        backgroundColor: AppColors.softBeige,
+                        foregroundColor: AppColors.charcoal,
+                      ),
+                    ],
+                  ),
+                  if (onEditStylePreference != null) ...[
+                    const SizedBox(height: 14),
+                    LuxurySecondaryButton(
+                      icon: Icons.tune_rounded,
+                      label: genderPreference == null
+                          ? 'Set Style Preference'
+                          : 'Change Style Preference',
+                      onPressed: onEditStylePreference,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 22),
+
+            const AppSectionHeader(
+              kicker: 'Atelier Tools',
+              title: 'Wardrobe Studio',
+              subtitle:
+                  'Inspect analytics, preview virtual fits, or evaluate purchases',
+            ),
+            const SizedBox(height: 12),
+            EditorialCard(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  LuxuryPrimaryButton(
+                    icon: Icons.shopping_bag_outlined,
+                    label: 'Check Before You Buy',
                     onPressed: () {
                       Navigator.push(
                         context,
@@ -253,30 +400,30 @@ class ProfilePage extends StatelessWidget {
                         ),
                       );
                     },
-                    icon: const Icon(Icons.shopping_bag_outlined, size: 18),
-                    label: const Text('Check Before You Buy'),
                   ),
                   const SizedBox(height: 10),
-                  OutlinedButton.icon(
+                  LuxurySecondaryButton(
+                    icon: Icons.analytics_outlined,
+                    label: 'View Wardrobe Analytics',
                     onPressed: () {
                       Navigator.push(
                         context,
                         AppPageRoute<void>(
-                          builder: (context) => SustainabilityDashboardPage(
+                          builder: (context) => WardrobeAnalyticsPage(
                             apiClient: apiClient,
                             isAuthenticated: user != null,
                           ),
                         ),
                       );
                     },
-                    icon: const Icon(Icons.analytics_outlined, size: 18),
-                    label: const Text('View Sustainability Dashboard'),
                   ),
                   const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(
-                        child: OutlinedButton.icon(
+                        child: LuxurySecondaryButton(
+                          icon: Icons.calendar_today_outlined,
+                          label: 'Daily Wear',
                           onPressed: () {
                             Navigator.push(
                               context,
@@ -288,16 +435,13 @@ class ProfilePage extends StatelessWidget {
                               ),
                             );
                           },
-                          icon: const Icon(
-                            Icons.calendar_today_outlined,
-                            size: 17,
-                          ),
-                          label: const Text('Daily Wear'),
                         ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                        child: OutlinedButton.icon(
+                        child: LuxurySecondaryButton(
+                          icon: Icons.accessibility_new_rounded,
+                          label: 'Try-On',
                           onPressed: () {
                             Navigator.push(
                               context,
@@ -306,11 +450,6 @@ class ProfilePage extends StatelessWidget {
                               ),
                             );
                           },
-                          icon: const Icon(
-                            Icons.accessibility_new_rounded,
-                            size: 18,
-                          ),
-                          label: const Text('Try-On'),
                         ),
                       ),
                     ],
@@ -325,25 +464,24 @@ class ProfilePage extends StatelessWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                 child: SwitchListTile(
-                  title: const Text(
+                  title: Text(
                     'Mock API Mode',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.forestDeep,
+                    style: AppTypography.cardTitle(
+                      color: AppColors.charcoal,
+                      fontSize: 14.5,
                     ),
                   ),
                   subtitle: Text(
                     useMockApi
                         ? 'Using simulated API responses'
                         : 'Live FastAPI (${apiClient?.baseUrl ?? ''})',
-                    style: const TextStyle(
-                      fontSize: 12,
+                    style: AppTypography.body(
                       color: AppColors.mutedText,
+                      fontSize: 12.5,
                     ),
                   ),
                   value: useMockApi,
-                  activeThumbColor: AppColors.forest,
+                  activeThumbColor: AppColors.deepForest,
                   onChanged: (value) {
                     onToggleMockApi!(value);
                     AppFeedback.showInfo(
@@ -358,19 +496,20 @@ class ProfilePage extends StatelessWidget {
             ],
 
             const SizedBox(height: 28),
-            const Text(
+            Text(
               'REWEAR AI',
-              style: TextStyle(
-                fontSize: 15,
-                color: AppColors.forestDeep,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 2.0,
-              ),
+              style: AppTypography.sectionHeading(
+                color: AppColors.deepForest,
+                fontSize: 18,
+              ).copyWith(letterSpacing: 2.4),
             ),
             const SizedBox(height: 4),
-            const Text(
-              'Wear more. Waste less. Stay stylish.',
-              style: TextStyle(color: AppColors.mutedText, fontSize: 12.5),
+            Text(
+              'Smart Wardrobe & Luxury Editorial Studio',
+              style: AppTypography.editorialAccent(
+                color: AppColors.olive,
+                fontSize: 15,
+              ),
             ),
             const SizedBox(height: 12),
           ],
@@ -389,25 +528,25 @@ class ProfilePage extends StatelessWidget {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: AppColors.sageSoft,
+              color: AppColors.warmIvory,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Icon(icon, color: AppColors.forest, size: 19),
+            child: Icon(icon, color: AppColors.deepForest, size: 19),
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
               title,
-              style: const TextStyle(
-                fontWeight: FontWeight.w500,
+              style: AppTypography.body(
                 color: AppColors.charcoal,
+                fontWeight: FontWeight.w500,
               ),
             ),
           ),
           EditorialPillBadge(
             label: value,
-            backgroundColor: AppColors.warmBeige.withValues(alpha: 0.7),
-            foregroundColor: AppColors.forestDeep,
+            backgroundColor: AppColors.softBeige,
+            foregroundColor: AppColors.charcoal,
           ),
         ],
       ),

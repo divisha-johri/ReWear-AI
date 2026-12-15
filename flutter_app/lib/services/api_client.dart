@@ -906,6 +906,9 @@ class ApiClient {
   /// Calls [recommendationsEndpoint] only when explicitly configured; otherwise
   /// returns an empty list (pending backend route).
   Future<List<OutfitRecommendation>> getRecommendations({
+    String? genderPreference,
+    String? occasion,
+    String? weather,
     bool fallbackOnMissingRoute = true,
   }) async {
     final endpoint = recommendationsEndpoint?.trim();
@@ -914,7 +917,23 @@ class ApiClient {
     }
 
     try {
-      final data = await _request('GET', endpoint);
+      final queryParams = <String, String>{
+        if (genderPreference != null && genderPreference.trim().isNotEmpty)
+          'gender_preference': genderPreference.trim(),
+        if (occasion != null &&
+            occasion.trim().isNotEmpty &&
+            occasion != 'All')
+          'occasion': occasion.trim(),
+        if (weather != null &&
+            weather.trim().isNotEmpty &&
+            weather != 'Any weather')
+          'weather': weather.trim(),
+      };
+      final data = await _request(
+        'GET',
+        endpoint,
+        queryParameters: queryParams.isEmpty ? null : queryParams,
+      );
 
       final List<dynamic> items = data is List
           ? data

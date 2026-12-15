@@ -1,13 +1,18 @@
 import 'package:flutter/material.dart';
 
+import '../models/style_preference.dart';
 import '../services/api_client.dart';
 import '../services/local_wardrobe_storage.dart';
+import '../services/outfit_recommendation_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_typography.dart';
 import '../virtual_try_on_page.dart';
 import '../widgets/garment_image.dart';
+import '../widgets/outfit_visual_preview.dart';
 import '../widgets/rewear_components.dart';
 import '../widgets/ui_feedback.dart';
+import 'gender_selection_page.dart';
 
 class DiscoverPage extends StatefulWidget {
   final List<Map<String, dynamic>> clothes;
@@ -18,6 +23,11 @@ class DiscoverPage extends StatefulWidget {
   }) onReused;
   final ApiClient? apiClient;
   final bool isAuthenticated;
+  final StyleGenderPreference? genderPreference;
+  final Future<void> Function(StyleGenderPreference preference)?
+      onGenderSelected;
+  final String? userName;
+  final VoidCallback? onLookbookWearLogged;
 
   const DiscoverPage({
     super.key,
@@ -25,6 +35,10 @@ class DiscoverPage extends StatefulWidget {
     required this.onReused,
     this.apiClient,
     this.isAuthenticated = false,
+    this.genderPreference,
+    this.onGenderSelected,
+    this.userName,
+    this.onLookbookWearLogged,
   });
 
   @override
@@ -34,15 +48,29 @@ class DiscoverPage extends StatefulWidget {
 class _DiscoverPageState extends State<DiscoverPage> {
   String selectedOccasion = 'Casual';
   String selectedWeather = 'Any weather';
+  bool _exploreAllStyles = false;
+  StyleGenderPreference? _styleBrowseOverride;
+
+  StyleGenderPreference? _localGenderPreference;
+  bool _loadingGender = true;
+
+  List<CuratedOutfitLook> _topRecommendations = [];
+  bool _loadingRecommendations = false;
+  bool _usedBackendApi = false;
 
   final Set<String> _favourites = {};
+  final Set<String> _wornLookbooksToday = {};
+  final Set<String> _wornItemsToday = {};
   List<Map<String, dynamic>> _plannedOutfits = [];
   bool _loadingFavourites = true;
+
+  StyleGenderPreference? get _effectiveGender =>
+      widget.genderPreference ?? _localGenderPreference;
 
   @override
   void initState() {
     super.initState();
-    _loadOutfitsAndFavourites();
+    _initializeDiscover();
   }
 
   @override
@@ -51,6 +79,127 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (widget.isAuthenticated != oldWidget.isAuthenticated) {
       _loadOutfitsAndFavourites();
     }
+    if (widget.genderPreference != oldWidget.genderPreference) {
+      if (widget.genderPreference != null) {
+        _localGenderPreference = widget.genderPreference;
+        _loadingGender = false;
+      }
+      _refreshTopRecommendations();
+    } else if (widget.clothes != oldWidget.clothes) {
+      _refreshTopRecommendations();
+    }
+  }
+
+  Future<void> _initializeDiscover() async {
+    if (widget.genderPreference != null) {
+      _localGenderPreference = widget.genderPreference;
+      _loadingGender = false;
+    } else {
+      try {
+        final savedPref = await LocalWardrobeStorage.loadGenderPreference();
+        if (mounted) {
+          setState(() {
+            _localGenderPreference = savedPref;
+            _loadingGender = false;
+          });
+        }
+      } catch (_) {
+        if (mounted) {
+          setState(() => _loadingGender = false);
+        }
+      }
+    }
+
+    await Future.wait([
+      _loadOutfitsAndFavourites(),
+      _loadTodayWearState(),
+    ]);
+
+    if (_effectiveGender != null) {
+      await _refreshTopRecommendations();
+    }
+  }
+
+  Future<void> _loadTodayWearState() async {
+    try {
+      final wornLookbooks =
+          await LocalWardrobeStorage.loadWornLookbooksForDate();
+      final wornItems = await LocalWardrobeStorage.loadWornIdsForDate();
+      if (!mounted) return;
+      setState(() {
+        _wornLookbooksToday
+          ..clear()
+          ..addAll(wornLookbooks);
+        _wornItemsToday
+          ..clear()
+          ..addAll(wornItems);
+      });
+    } catch (_) {
+      // Ignore storage read errors in constrained contexts.
+    }
+  }
+
+  Future<void> _handleOnboardingContinue(
+    StyleGenderPreference preference,
+  ) async {
+    await LocalWardrobeStorage.saveGenderPreference(preference);
+    await widget.onGenderSelected?.call(preference);
+    if (!mounted) return;
+    setState(() {
+      _localGenderPreference = preference;
+      _loadingGender = false;
+      _exploreAllStyles = false;
+      _styleBrowseOverride = null;
+    });
+    await _refreshTopRecommendations();
+  }
+
+  Future<void> _openEditPreference() async {
+    final updated = await Navigator.push<StyleGenderPreference>(
+      context,
+      AppPageRoute<StyleGenderPreference>(
+        builder: (_) => GenderSelectionPage(
+          initialSelection: _effectiveGender,
+          isEditing: true,
+        ),
+      ),
+    );
+    if (updated != null && mounted) {
+      await _handleOnboardingContinue(updated);
+      if (mounted) {
+        AppFeedback.showSuccess(
+          context,
+          'Style preference updated to ${updated.label}.',
+        );
+      }
+    }
+  }
+
+  Future<void> _refreshTopRecommendations() async {
+    final pref = _effectiveGender;
+    if (pref == null) return;
+
+    if (mounted) {
+      setState(() => _loadingRecommendations = true);
+    }
+
+    final result = await OutfitRecommendationService.fetchTopRecommendations(
+      userPreference: pref,
+      styleOverride: _styleBrowseOverride,
+      exploreAllStyles: _exploreAllStyles,
+      occasion: selectedOccasion,
+      weather: selectedWeather,
+      wardrobe: widget.clothes,
+      apiClient: widget.apiClient,
+      isAuthenticated: widget.isAuthenticated,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _topRecommendations = result.topLooks;
+      _usedBackendApi = result.usedBackendApi;
+      _loadingRecommendations = false;
+    });
   }
 
   String _outfitKey(List<Map<String, dynamic>> items) {
@@ -227,14 +376,18 @@ class _DiscoverPageState extends State<DiscoverPage> {
         ? ' and suited for $selectedWeather weather'
         : '';
 
+    final effectiveTitle = selectedOccasion == 'All'
+        ? 'Curated'
+        : selectedOccasion;
+
     for (final dress in dresses) {
       final w = wearCount(dress);
       outfits.add({
-        'title': '$selectedOccasion Dress Look',
+        'title': '$effectiveTitle Dress Look',
         'items': [dress],
         'totalWear': w,
         'reason':
-            'Rule-based match: standalone dress with $w recorded wear(s) for $selectedOccasion$weatherNote.',
+            'Rule-based match: standalone dress with $w recorded wear(s) for $effectiveTitle$weatherNote.',
       });
     }
 
@@ -255,11 +408,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
         final totalWear =
             items.fold<int>(0, (sum, item) => sum + wearCount(item));
         outfits.add({
-          'title': '$selectedOccasion Combination',
+          'title': '$effectiveTitle Combination',
           'items': items,
           'totalWear': totalWear,
           'reason':
-              'Rule-based match: prioritizes least-worn pieces ($totalWear combined wears) for $selectedOccasion$weatherNote.',
+              'Rule-based match: prioritizes least-worn pieces ($totalWear combined wears) for $effectiveTitle$weatherNote.',
         });
       }
     }
@@ -291,7 +444,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
       builder: (_) => SafeSplashScope(
         child: _OutfitPlannerSheet(
         clothes: widget.clothes,
-        initialOccasion: selectedOccasion,
+        initialOccasion: selectedOccasion == 'All' ? 'Casual' : selectedOccasion,
         onSave: (title, occasion, season, selectedIds) async {
           var savedEntry = <String, dynamic>{
             'id': 'local_${DateTime.now().microsecondsSinceEpoch}',
@@ -397,18 +550,135 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
     await widget.onReused(
       itemIds,
-      occasion: selectedOccasion,
+      occasion: selectedOccasion == 'All' ? 'Casual' : selectedOccasion,
       weatherCondition: selectedWeather,
     );
 
     if (!mounted) return;
+    setState(() {
+      _wornItemsToday.addAll(itemIds);
+    });
 
     AppFeedback.showSuccess(context, 'Outfit marked as reused!');
   }
 
+  bool _isLookWornToday(CuratedOutfitLook look) {
+    if (_wornLookbooksToday.contains(look.id)) return true;
+    final matchedIds = look.matchedWardrobeItems
+        .map((e) => e['id']?.toString() ?? '')
+        .where((id) => id.isNotEmpty)
+        .toList();
+    return matchedIds.isNotEmpty &&
+        matchedIds.every((id) => _wornItemsToday.contains(id));
+  }
+
+  Future<void> _markCuratedLookWornToday(CuratedOutfitLook look) async {
+    final matchedIds = look.matchedWardrobeItems
+        .map((e) => e['id']?.toString() ?? '')
+        .where((id) => id.isNotEmpty)
+        .toList();
+
+    if (matchedIds.isNotEmpty) {
+      final wornToday = await LocalWardrobeStorage.loadWornIdsForDate();
+      final hasNew = matchedIds.any((id) => !wornToday.contains(id));
+      if (!hasNew) {
+        if (!mounted) return;
+        setState(() => _wornItemsToday.addAll(matchedIds));
+        AppFeedback.showWarning(
+          context,
+          'All matching wardrobe items in "${look.title}" are already logged today!',
+        );
+        return;
+      }
+
+      await widget.onReused(
+        matchedIds,
+        occasion: look.occasion,
+        weatherCondition: selectedWeather,
+      );
+      await LocalWardrobeStorage.logLookbookOutfitWornToday(look.id);
+      if (!mounted) return;
+      setState(() {
+        _wornItemsToday.addAll(matchedIds);
+        _wornLookbooksToday.add(look.id);
+      });
+      AppFeedback.showSuccess(
+        context,
+        'Logged "${look.title}" as worn today!',
+      );
+      return;
+    }
+
+    final newlyLogged = await LocalWardrobeStorage.logLookbookOutfitWornToday(
+      look.id,
+    );
+    if (!mounted) return;
+    if (!newlyLogged) {
+      setState(() => _wornLookbooksToday.add(look.id));
+      AppFeedback.showWarning(
+        context,
+        '"${look.title}" is already logged for today!',
+      );
+      return;
+    }
+    setState(() => _wornLookbooksToday.add(look.id));
+    widget.onLookbookWearLogged?.call();
+    AppFeedback.showSuccess(
+      context,
+      'Logged "${look.title}" as worn today!',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final pref = _effectiveGender;
+
+    final Widget activeView;
+    if (_loadingGender && pref == null) {
+      activeView = const KeyedSubtree(
+        key: ValueKey('discover_loading'),
+        child: AppLoadingState(message: 'Loading your style preferences...'),
+      );
+    } else if (pref == null) {
+      activeView = KeyedSubtree(
+        key: const ValueKey('discover_gender_onboarding'),
+        child: GenderSelectionView(
+          onContinue: _handleOnboardingContinue,
+        ),
+      );
+    } else {
+      activeView = KeyedSubtree(
+        key: const ValueKey('discover_personalized_feed'),
+        child: _buildPersonalizedDiscover(pref),
+      );
+    }
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 320),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, animation) {
+        return FadeTransition(
+          opacity: animation,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.025),
+              end: Offset.zero,
+            ).animate(animation),
+            child: child,
+          ),
+        );
+      },
+      child: activeView,
+    );
+  }
+
+  Widget _buildPersonalizedDiscover(StyleGenderPreference pref) {
     final outfits = _generateOutfits();
+    final occasionOptions = OutfitRecommendationService.occasionFiltersFor(pref);
+    final greetingName = (widget.userName?.trim().isNotEmpty ?? false)
+        ? widget.userName!.trim()
+        : 'Fashion Lover';
 
     return SafeSplashScope(
       child: ResponsiveBody(
@@ -417,74 +687,136 @@ class _DiscoverPageState extends State<DiscoverPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // EDITORIAL STYLIST HERO
-            EditorialHeroBanner(
-              backgroundColor: AppColors.forestDeep,
+            // LUXURY EDITORIAL STYLIST HERO WITH PERSONALIZED GREETING
+            EditorialCard(
               padding: const EdgeInsets.all(20),
-              child: Row(
+              borderRadius: 22,
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(11),
-                    decoration: BoxDecoration(
-                      color: AppColors.white.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Icon(
-                      Icons.auto_awesome,
-                      size: 24,
-                      color: AppColors.sage,
-                    ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(11),
+                        decoration: BoxDecoration(
+                          color: AppColors.sageSoft,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: AppColors.sageBorder),
+                        ),
+                        child: const Icon(
+                          Icons.auto_awesome,
+                          size: 22,
+                          color: AppColors.deepForest,
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Hello, $greetingName',
+                              style: AppTypography.label(
+                                color: AppColors.olive,
+                                fontSize: 12,
+                                letterSpacing: 0.4,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              'Discover Your Style',
+                              style: AppTypography.mainHeading(
+                                color: AppColors.charcoal,
+                                fontSize: 28,
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              'Tailored around your ${pref.editLabel.toLowerCase()} — explore any style freely.',
+                              style: AppTypography.body(
+                                color: AppColors.mutedText,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const EditorialPillBadge(
-                          label: 'LOOKBOOK CURATOR',
-                          backgroundColor: AppColors.forest,
-                          foregroundColor: AppColors.sage,
-                        ),
-                        const SizedBox(height: 8),
-                        const Text(
-                          'Discover Your Style',
-                          style: TextStyle(
-                            fontSize: 23,
-                            fontWeight: FontWeight.w700,
-                            color: AppColors.cream,
-                            letterSpacing: -0.4,
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      EditorialPillBadge(
+                        icon: pref.icon,
+                        label: pref.editLabel,
+                        backgroundColor: AppColors.deepForest,
+                        foregroundColor: AppColors.white,
+                      ),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: _openEditPreference,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.warmIvory,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: AppColors.border),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.tune_rounded,
+                                size: 13.5,
+                                color: AppColors.deepForest,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                'Change Preference',
+                                style: AppTypography.label(
+                                  color: AppColors.charcoal,
+                                  fontSize: 11,
+                                  letterSpacing: 0.2,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Find fresh ways to wear what you already own.',
-                          style: TextStyle(
-                            color: AppColors.cream.withValues(alpha: 0.78),
-                            fontSize: 12.5,
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
             const SizedBox(height: 18),
 
-            // OCCASION & WEATHER STYLING PREFERENCES
+            // STYLE FEED, OCCASION & WEATHER FILTERS
             EditorialCard(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(18),
               borderRadius: 20,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Choose an occasion',
-                    style: TextStyle(
-                      color: AppColors.forestDeep,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 14.5,
+                  Text(
+                    'Style feed',
+                    style: AppTypography.cardTitle(
+                      color: AppColors.charcoal,
+                      fontSize: 15.5,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    'Defaulted to your preference — switch anytime to explore all styles',
+                    style: AppTypography.body(
+                      color: AppColors.mutedText,
+                      fontSize: 12.5,
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -492,30 +824,107 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      'Casual',
-                      'College',
-                      'Party',
-                      'Work',
-                    ].map((value) {
+                      _styleFeedChip(
+                        label: 'For You',
+                        selected:
+                            !_exploreAllStyles && _styleBrowseOverride == null,
+                        onTap: () {
+                          setState(() {
+                            _exploreAllStyles = false;
+                            _styleBrowseOverride = null;
+                          });
+                          _refreshTopRecommendations();
+                        },
+                      ),
+                      _styleFeedChip(
+                        label: 'All Styles',
+                        selected: _exploreAllStyles,
+                        onTap: () {
+                          setState(() {
+                            _exploreAllStyles = true;
+                            _styleBrowseOverride = null;
+                          });
+                          _refreshTopRecommendations();
+                        },
+                      ),
+                      _styleFeedChip(
+                        label: 'Male',
+                        selected: !_exploreAllStyles &&
+                            _styleBrowseOverride == StyleGenderPreference.male,
+                        onTap: () {
+                          setState(() {
+                            _exploreAllStyles = false;
+                            _styleBrowseOverride = StyleGenderPreference.male;
+                          });
+                          _refreshTopRecommendations();
+                        },
+                      ),
+                      _styleFeedChip(
+                        label: 'Female',
+                        selected: !_exploreAllStyles &&
+                            _styleBrowseOverride ==
+                                StyleGenderPreference.female,
+                        onTap: () {
+                          setState(() {
+                            _exploreAllStyles = false;
+                            _styleBrowseOverride = StyleGenderPreference.female;
+                          });
+                          _refreshTopRecommendations();
+                        },
+                      ),
+                      _styleFeedChip(
+                        label: 'Unisex',
+                        selected: !_exploreAllStyles &&
+                            _styleBrowseOverride ==
+                                StyleGenderPreference.preferNotToSay,
+                        onTap: () {
+                          setState(() {
+                            _exploreAllStyles = false;
+                            _styleBrowseOverride =
+                                StyleGenderPreference.preferNotToSay;
+                          });
+                          _refreshTopRecommendations();
+                        },
+                      ),
+                    ],
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Divider(),
+                  ),
+                  Text(
+                    'Choose an occasion',
+                    style: AppTypography.cardTitle(
+                      color: AppColors.charcoal,
+                      fontSize: 15.5,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: occasionOptions.map((value) {
                       final isSelected = selectedOccasion == value;
                       return ChoiceChip(
                         label: Text(value),
                         selected: isSelected,
-                        selectedColor: AppColors.forest,
+                        selectedColor: AppColors.deepForest,
                         backgroundColor: AppColors.white,
                         side: BorderSide(
-                          color:
-                              isSelected ? AppColors.forest : AppColors.border,
-                        ),
-                        labelStyle: TextStyle(
                           color: isSelected
-                              ? AppColors.cream
-                              : AppColors.charcoal,
+                              ? AppColors.deepForest
+                              : AppColors.border,
+                        ),
+                        labelStyle: AppTypography.body(
+                          color:
+                              isSelected ? AppColors.white : AppColors.charcoal,
                           fontWeight:
                               isSelected ? FontWeight.w600 : FontWeight.w500,
+                          fontSize: 13,
                         ),
                         onSelected: (_) {
                           setState(() => selectedOccasion = value);
+                          _refreshTopRecommendations();
                         },
                       );
                     }).toList(),
@@ -524,44 +933,41 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     padding: EdgeInsets.symmetric(vertical: 14),
                     child: Divider(),
                   ),
-                  const Text(
+                  Text(
                     'Weather preference',
-                    style: TextStyle(
-                      color: AppColors.forestDeep,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 14.5,
+                    style: AppTypography.cardTitle(
+                      color: AppColors.charcoal,
+                      fontSize: 15.5,
                     ),
                   ),
                   const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
-                    children: [
-                      'Any weather',
-                      'Hot',
-                      'Cold',
-                      'Rainy',
-                    ].map((value) {
+                    children: OutfitRecommendationService.allWeatherFilters
+                        .map((value) {
                       final isSelected = selectedWeather == value;
                       return ChoiceChip(
                         label: Text(value),
                         selected: isSelected,
-                        selectedColor: AppColors.warmBeige,
+                        selectedColor: AppColors.softBeige,
                         backgroundColor: AppColors.white,
                         side: BorderSide(
                           color: isSelected
-                              ? AppColors.forest
+                              ? AppColors.deepForest
                               : AppColors.border,
                         ),
-                        labelStyle: TextStyle(
+                        labelStyle: AppTypography.body(
                           color: isSelected
-                              ? AppColors.forestDeep
+                              ? AppColors.deepForest
                               : AppColors.charcoal,
                           fontWeight:
-                              isSelected ? FontWeight.w700 : FontWeight.w500,
+                              isSelected ? FontWeight.w600 : FontWeight.w500,
+                          fontSize: 13,
                         ),
                         onSelected: (_) {
                           setState(() => selectedWeather = value);
+                          _refreshTopRecommendations();
                         },
                       );
                     }).toList(),
@@ -573,10 +979,45 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
             AppStatusBanner(
               kind: FeedbackKind.info,
-              message: selectedWeather == 'Any weather'
-                  ? 'Showing outfit ideas for any weather.'
-                  : 'Selected weather: $selectedWeather. Choose clothing appropriate for these conditions.',
+              message: _usedBackendApi
+                  ? 'Showing personalized backend recommendations for ${pref.label} (${selectedOccasion == 'All' ? 'all occasions' : selectedOccasion}, $selectedWeather).'
+                  : 'Curated mock lookbook fallback active (backend AI recommendation route not connected). Showing sample outfits tailored for ${_exploreAllStyles ? 'all styles' : (_styleBrowseOverride ?? pref).editLabel}.',
             ),
+            const SizedBox(height: 22),
+
+            // TOP 3 PERSONALIZED OUTFIT RECOMMENDATIONS
+            AppSectionHeader(
+              kicker: _exploreAllStyles
+                  ? 'All Styles Lookbook'
+                  : (_styleBrowseOverride ?? pref).editLabel,
+              title: 'Top 3 Outfit Recommendations',
+              subtitle:
+                  'Ranked for $selectedOccasion • $selectedWeather${widget.clothes.isNotEmpty ? ' • matched with your closet where available' : ''}',
+              trailing: EditorialPillBadge(
+                label: _usedBackendApi ? 'Backend API' : 'Mock Lookbook',
+                backgroundColor: _usedBackendApi
+                    ? AppColors.sageSoft
+                    : AppColors.warmBeige,
+                foregroundColor: AppColors.forestDeep,
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            if (_loadingRecommendations)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: CircularProgressIndicator(color: AppColors.forest),
+                ),
+              )
+            else
+              ..._topRecommendations.asMap().entries.map((entry) {
+                return _buildTopRecommendationCard(
+                  rank: entry.key + 1,
+                  look: entry.value,
+                );
+              }),
+
             const SizedBox(height: 22),
 
             AppSectionHeader(
@@ -691,6 +1132,154 @@ class _DiscoverPageState extends State<DiscoverPage> {
         ),
       ),
     ),
+    );
+  }
+
+  Widget _styleFeedChip({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      selectedColor: AppColors.sageSoft,
+      backgroundColor: AppColors.white,
+      side: BorderSide(
+        color: selected ? AppColors.forest : AppColors.border,
+        width: selected ? 1.4 : 1,
+      ),
+      labelStyle: TextStyle(
+        color: selected ? AppColors.forestDeep : AppColors.charcoal,
+        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+      ),
+      onSelected: (_) => onTap(),
+    );
+  }
+
+  Widget _buildTopRecommendationCard({
+    required int rank,
+    required CuratedOutfitLook look,
+  }) {
+    final wornToday = _isLookWornToday(look);
+
+    return EditorialCard(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(16),
+      borderRadius: 20,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              EditorialPillBadge(
+                label: '#$rank ${rank == 1 ? 'Top Pick' : 'Pick'}',
+                backgroundColor: AppColors.deepForest,
+                foregroundColor: AppColors.white,
+              ),
+              EditorialPillBadge(
+                label: look.styleBadgeLabel,
+                backgroundColor: AppColors.sageSoft,
+                foregroundColor: AppColors.deepForest,
+                borderColor: AppColors.sageBorder,
+              ),
+              EditorialPillBadge(
+                label: look.occasion,
+                backgroundColor: AppColors.warmIvory,
+                foregroundColor: AppColors.charcoal,
+                borderColor: AppColors.border,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          OutfitVisualPreview(look: look),
+          const SizedBox(height: 14),
+          Text(
+            look.title,
+            style: AppTypography.sectionHeading(
+              color: AppColors.charcoal,
+              fontSize: 20,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            look.description,
+            style: AppTypography.body(
+              color: AppColors.mutedText,
+              fontSize: 13.5,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: look.pieces.map((piece) {
+              return Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: AppColors.warmIvory,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Text(
+                  piece.name,
+                  style: AppTypography.label(
+                    color: AppColors.charcoal,
+                    fontSize: 11.5,
+                    letterSpacing: 0.1,
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          if (look.matchedWardrobeItems.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            AppStatusBanner(
+              kind: FeedbackKind.success,
+              message:
+                  'Matched ${look.matchedWardrobeItems.length} item(s) from your wardrobe: ${look.matchedWardrobeItems.map((e) => e['name'] ?? 'Item').join(', ')}.',
+            ),
+          ] else ...[
+            const SizedBox(height: 10),
+            Text(
+              look.sourceLabel,
+              style: AppTypography.editorialAccent(
+                color: AppColors.olive,
+                fontSize: 13.5,
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          LuxuryPressScale(
+            onTap: () => _markCuratedLookWornToday(look),
+            child: SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: () => _markCuratedLookWornToday(look),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor:
+                      wornToday ? AppColors.sageSoft : AppColors.deepForest,
+                  foregroundColor:
+                      wornToday ? AppColors.deepForest : AppColors.white,
+                ),
+                icon: Icon(
+                  wornToday
+                      ? Icons.check_circle_outline
+                      : Icons.checkroom_outlined,
+                  size: 18,
+                ),
+                label: Text(wornToday ? 'Worn Today ✓' : 'Wore This Today'),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1053,7 +1642,8 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                     decoration: const InputDecoration(
                       labelText: 'Occasion',
                     ),
-                    items: ['Casual', 'College', 'Party', 'Work']
+                    items: OutfitRecommendationService.allOccasionFilters
+                        .where((o) => o != 'All')
                         .map((o) => DropdownMenuItem(value: o, child: Text(o)))
                         .toList(),
                     onChanged: (v) {

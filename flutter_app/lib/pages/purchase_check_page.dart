@@ -9,6 +9,7 @@ import '../services/api_client.dart';
 import '../services/local_wardrobe_storage.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_typography.dart';
 import '../widgets/image_source_sheet.dart';
 import '../widgets/rewear_components.dart';
 import '../widgets/ui_feedback.dart';
@@ -121,7 +122,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
           : 'Found $sameCategoryCount item(s) in the same category across your ${wardrobe.length} saved wardrobe item(s).',
       similarItems: similarNames,
       recommendation: price != null && price > 0
-          ? 'At ₹${price.toStringAsFixed(0)}, wearing this 10 times gives ₹${(price / 10).toStringAsFixed(0)} per wear. Review similar items before buying.'
+          ? 'Priced at ₹${price.toStringAsFixed(0)}. Review similar items in your closet before buying.'
           : 'Compare this item against your existing wardrobe before purchasing.',
     );
   }
@@ -205,7 +206,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
     double? progress,
     Color? accentColor,
   }) {
-    final tint = accentColor ?? AppColors.forest;
+    final tint = accentColor ?? AppColors.deepForest;
     return EditorialCard(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(16),
@@ -232,10 +233,9 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                     Flexible(
                       child: Text(
                         title,
-                        style: const TextStyle(
-                          color: AppColors.forestDeep,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 15,
+                        style: AppTypography.cardTitle(
+                          color: AppColors.charcoal,
+                          fontSize: 15.5,
                         ),
                       ),
                     ),
@@ -244,10 +244,9 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                       child: Text(
                         value,
                         textAlign: TextAlign.end,
-                        style: TextStyle(
+                        style: AppTypography.sectionHeading(
                           color: tint,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
+                          fontSize: 18,
                         ),
                       ),
                     ),
@@ -260,7 +259,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                     child: LinearProgressIndicator(
                       value: progress.clamp(0.0, 1.0),
                       minHeight: 7,
-                      backgroundColor: AppColors.warmBeige,
+                      backgroundColor: AppColors.softBeige,
                       color: tint,
                     ),
                   ),
@@ -268,9 +267,9 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                 const SizedBox(height: 6),
                 Text(
                   description,
-                  style: const TextStyle(
+                  style: AppTypography.body(
                     color: AppColors.mutedText,
-                    fontSize: 12,
+                    fontSize: 12.5,
                   ),
                 ),
               ],
@@ -314,7 +313,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
           progress: data.redundancyScore / 100.0,
           accentColor: data.redundancyScore >= 70
               ? AppColors.warning
-              : AppColors.forest,
+              : AppColors.deepForest,
         ),
 
         scoreCard(
@@ -339,18 +338,17 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   'Explanation',
-                  style: TextStyle(
+                  style: AppTypography.cardTitle(
                     fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.forestDeep,
+                    color: AppColors.charcoal,
                   ),
                 ),
                 const SizedBox(height: 6),
                 Text(
                   data.explanation,
-                  style: const TextStyle(
+                  style: AppTypography.body(
                     color: AppColors.charcoal,
                     fontSize: 13.5,
                   ),
@@ -376,14 +374,14 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                 children: [
                   const Icon(
                     Icons.checkroom_outlined,
-                    color: AppColors.forest,
+                    color: AppColors.deepForest,
                     size: 19,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       item,
-                      style: const TextStyle(
+                      style: AppTypography.body(
                         fontWeight: FontWeight.w500,
                         color: AppColors.charcoal,
                       ),
@@ -421,247 +419,249 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
   Widget build(BuildContext context) {
     return SafeSplashScope(
       child: Scaffold(
-      backgroundColor: AppColors.cream,
-      appBar: AppBar(
-        title: const Text('Should I Buy This?'),
-        actions: [
-          if (imageBase64 != null || result != null)
-            IconButton(
-              onPressed: isLoading
-                  ? null
-                  : () {
-                      _nameController.clear();
-                      _priceController.clear();
-                      setState(() {
-                        selectedCategory = null;
-                        imageBase64 = null;
-                        result = null;
-                        errorMessage = null;
-                        usedLocalFallback = false;
-                      });
-                    },
-              icon: const Icon(Icons.restart_alt),
-              tooltip: 'Clear form',
-            ),
-        ],
-      ),
-      body: ResponsiveBody(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              EditorialHeroBanner(
-                backgroundColor: AppColors.forestDeep,
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const EditorialPillBadge(
-                      label: 'CONSCIOUS SHOPPING',
-                      backgroundColor: AppColors.forest,
-                      foregroundColor: AppColors.sage,
-                    ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'Before you buy, check your wardrobe.',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.cream,
-                        letterSpacing: -0.3,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Upload a photo of the item you are considering to avoid duplicates and calculate value per wear.',
-                      style: TextStyle(
-                        color: AppColors.cream.withValues(alpha: 0.78),
-                        fontSize: 13,
-                        height: 1.4,
-                      ),
-                    ),
-                  ],
-                ),
+        backgroundColor: AppColors.warmIvory,
+        appBar: AppBar(
+          title: const Text('Should I Buy This?'),
+          actions: [
+            if (imageBase64 != null || result != null)
+              IconButton(
+                onPressed: isLoading
+                    ? null
+                    : () {
+                        _nameController.clear();
+                        _priceController.clear();
+                        setState(() {
+                          selectedCategory = null;
+                          imageBase64 = null;
+                          result = null;
+                          errorMessage = null;
+                          usedLocalFallback = false;
+                        });
+                      },
+                icon: const Icon(Icons.restart_alt),
+                tooltip: 'Clear form',
               ),
-              const SizedBox(height: 18),
-
-              GestureDetector(
-                onTap: isLoading ? null : pickPurchaseImage,
-                child: Container(
-                  height: 210,
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: AppColors.warmBeige.withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: AppColors.sageBorder,
-                      width: 1.2,
-                    ),
+          ],
+        ),
+        body: ResponsiveBody(
+          maxWidth: 780,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                EditorialCard(
+                  padding: const EdgeInsets.all(20),
+                  borderRadius: 22,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const EditorialPillBadge(
+                        label: 'CONSIDERED SHOPPING',
+                        backgroundColor: AppColors.sageSoft,
+                        foregroundColor: AppColors.deepForest,
+                        borderColor: AppColors.sageBorder,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Before you buy, check your wardrobe.',
+                        style: AppTypography.sectionHeading(
+                          color: AppColors.charcoal,
+                          fontSize: 24,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Upload a photo of the item you are considering to avoid duplicates and check wardrobe compatibility.',
+                        style: AppTypography.body(
+                          color: AppColors.mutedText,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                    ],
                   ),
-                  child: imageBase64 == null
-                      ? Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: AppColors.white,
-                                shape: BoxShape.circle,
-                                border: Border.all(color: AppColors.border),
-                              ),
-                              child: const Icon(
-                                Icons.add_photo_alternate_outlined,
-                                size: 34,
-                                color: AppColors.forest,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            const Text(
-                              'Upload purchase photo',
-                              style: TextStyle(
-                                color: AppColors.forestDeep,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14.5,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            const Text(
-                              'Camera or gallery (up to 5 MB)',
-                              style: TextStyle(
-                                color: AppColors.mutedText,
-                                fontSize: 11.5,
-                              ),
-                            ),
-                          ],
-                        )
-                      : Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(19),
-                              child: Image.memory(
-                                base64Decode(imageBase64!),
-                                fit: BoxFit.contain,
-                              ),
-                            ),
-                            Positioned(
-                              bottom: 10,
-                              right: 10,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: AppColors.charcoal
-                                      .withValues(alpha: 0.78),
-                                  borderRadius: BorderRadius.circular(20),
-                                ),
-                                child: const Text(
-                                  'Tap to change',
-                                  style: TextStyle(
-                                    color: AppColors.white,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
                 ),
-              ),
-              const SizedBox(height: 16),
+                const SizedBox(height: 18),
 
-              EditorialCard(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  children: [
-                    TextField(
-                      controller: _nameController,
-                      decoration: const InputDecoration(
-                        labelText: 'Item name (optional)',
-                        hintText: 'e.g. Striped Linen Shirt',
-                        prefixIcon: Icon(Icons.label_outline),
+                GestureDetector(
+                  onTap: isLoading ? null : pickPurchaseImage,
+                  child: Container(
+                    height: 210,
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      color: AppColors.white,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: AppColors.border,
+                        width: 1,
                       ),
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: DropdownButtonFormField<String>(
-                            initialValue: selectedCategory,
-                            isExpanded: true,
-                            decoration: const InputDecoration(
-                              labelText: 'Category (optional)',
-                            ),
-                            items: clothingCategories.map((c) {
-                              return DropdownMenuItem(
-                                value: c,
-                                child: Text(c, overflow: TextOverflow.ellipsis),
-                              );
-                            }).toList(),
-                            onChanged: isLoading
-                                ? null
-                                : (value) =>
-                                    setState(() => selectedCategory = value),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: TextField(
-                            controller: _priceController,
-                            keyboardType:
-                                const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            decoration: const InputDecoration(
-                              labelText: 'Price (₹)',
-                            ),
-                          ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: AppColors.shadowSoft,
+                          blurRadius: 16,
+                          offset: Offset(0, 6),
                         ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 18),
-
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: isLoading ? null : checkPurchase,
-                  icon: const Icon(Icons.auto_awesome, size: 18),
-                  label: Text(
-                    isLoading ? 'Analysing...' : 'Analyse Purchase',
+                    child: imageBase64 == null
+                        ? Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(15),
+                                decoration: BoxDecoration(
+                                  color: AppColors.warmIvory,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: AppColors.border),
+                                ),
+                                child: const Icon(
+                                  Icons.add_photo_alternate_outlined,
+                                  size: 32,
+                                  color: AppColors.deepForest,
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                'Upload purchase photo',
+                                style: AppTypography.cardTitle(
+                                  color: AppColors.charcoal,
+                                  fontSize: 15.5,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Camera or gallery (up to 5 MB)',
+                                style: AppTypography.body(
+                                  color: AppColors.mutedText,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          )
+                        : Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(19),
+                                child: Image.memory(
+                                  base64Decode(imageBase64!),
+                                  fit: BoxFit.contain,
+                                ),
+                              ),
+                              Positioned(
+                                bottom: 10,
+                                right: 10,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.charcoal
+                                        .withValues(alpha: 0.8),
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  child: Text(
+                                    'Tap to change',
+                                    style: AppTypography.label(
+                                      color: AppColors.white,
+                                      fontSize: 11,
+                                      letterSpacing: 0.2,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                   ),
                 ),
-              ),
+                const SizedBox(height: 16),
 
-              if (isLoading) ...[
-                const SizedBox(height: 20),
-                const AppLoadingState(
-                  message: 'Analysing against your wardrobe...',
+                EditorialCard(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    children: [
+                      TextField(
+                        controller: _nameController,
+                        decoration: const InputDecoration(
+                          labelText: 'Item name (optional)',
+                          hintText: 'e.g. Striped Linen Shirt',
+                          prefixIcon: Icon(Icons.label_outline),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DropdownButtonFormField<String>(
+                              initialValue: selectedCategory,
+                              isExpanded: true,
+                              decoration: const InputDecoration(
+                                labelText: 'Category (optional)',
+                              ),
+                              items: clothingCategories.map((c) {
+                                return DropdownMenuItem(
+                                  value: c,
+                                  child:
+                                      Text(c, overflow: TextOverflow.ellipsis),
+                                );
+                              }).toList(),
+                              onChanged: isLoading
+                                  ? null
+                                  : (value) =>
+                                      setState(() => selectedCategory = value),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: TextField(
+                              controller: _priceController,
+                              keyboardType:
+                                  const TextInputType.numberWithOptions(
+                                decimal: true,
+                              ),
+                              decoration: const InputDecoration(
+                                labelText: 'Price (₹)',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
-              ],
-
-              if (errorMessage != null) ...[
                 const SizedBox(height: 18),
-                AppStatusBanner(
-                  kind: FeedbackKind.error,
-                  message: errorMessage!,
+
+                LuxuryPrimaryButton(
+                  icon: Icons.auto_awesome,
+                  label: isLoading ? 'Analysing...' : 'Analyse Purchase',
+                  loading: isLoading,
+                  onPressed: isLoading ? null : checkPurchase,
                 ),
+
+                if (isLoading) ...[
+                  const SizedBox(height: 20),
+                  const AppLoadingState(
+                    message: 'Analysing against your wardrobe...',
+                  ),
+                ],
+
+                if (errorMessage != null) ...[
+                  const SizedBox(height: 18),
+                  AppStatusBanner(
+                    kind: FeedbackKind.error,
+                    message: errorMessage!,
+                  ),
+                ],
+
+                const SizedBox(height: 24),
+
+                buildResults(),
               ],
-
-              const SizedBox(height: 22),
-
-              buildResults(),
-            ],
+            ),
           ),
         ),
       ),
-    ),
     );
   }
 }

@@ -3,11 +3,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import 'auth_page.dart';
+import 'daily_wear_page.dart';
 import 'models/clothing_item.dart';
+import 'models/style_preference.dart';
 import 'models/user_profile.dart';
 import 'pages/discover_page.dart';
 import 'pages/home_page.dart';
 import 'pages/profile_page.dart';
+import 'pages/purchase_check_page.dart';
 import 'pages/wardrobe_page.dart';
 import 'services/api_client.dart';
 import 'services/auth_session_service.dart';
@@ -58,9 +61,11 @@ class _MainScreenState extends State<MainScreen> {
   final ApiClient _apiClient = ApiClient();
 
   int selectedIndex = 0;
+  int _syncVersion = 0;
   bool isLoading = true;
 
   UserProfile? currentUser;
+  StyleGenderPreference? genderPreference;
   List<Map<String, dynamic>> clothes = [];
   List<String> todayWearIds = [];
   int reusedItems = 0;
@@ -104,6 +109,18 @@ class _MainScreenState extends State<MainScreen> {
 
       reusedItems = await LocalWardrobeStorage.loadReusedItemsCount();
       todayWearIds = await LocalWardrobeStorage.loadWornIdsForDate();
+      genderPreference = await LocalWardrobeStorage.loadGenderPreference();
+      if (genderPreference == null &&
+          currentUser?.stylePreferences?['gender'] != null) {
+        final remotePref = StyleGenderPreference.fromStorage(
+          currentUser!.stylePreferences!['gender'].toString(),
+        );
+        if (remotePref != null) {
+          genderPreference = remotePref;
+          await LocalWardrobeStorage.saveGenderPreference(remotePref);
+        }
+      }
+      _syncVersion++;
     } catch (e) {
       debugPrint('Error loading wardrobe: $e');
     }
@@ -132,6 +149,50 @@ class _MainScreenState extends State<MainScreen> {
       if (!mounted) return;
       AppFeedback.showSuccess(context, 'Signed in as ${user.displayName}');
     }
+  }
+
+  Future<void> openProfilePage() async {
+    await Navigator.push<void>(
+      context,
+      AppPageRoute<void>(
+        builder: (_) => StatefulBuilder(
+          builder: (context, setRouteState) {
+            return ProfilePage(
+              totalClothes: clothes.length,
+              reusedItems: reusedItems,
+              currentUser: currentUser,
+              apiClient: _apiClient,
+              useMockApi: _apiClient.useMock,
+              onToggleMockApi: (val) {
+                toggleMockMode(val);
+                setRouteState(() {});
+              },
+              onSignIn: () async {
+                Navigator.pop(context);
+                await openAuthPage();
+              },
+              onCreateAccount: () async {
+                Navigator.pop(context);
+                await openAuthPage(initialIsSignUp: true);
+              },
+              onLogout: () async {
+                await logout();
+                if (context.mounted) {
+                  setRouteState(() {});
+                }
+              },
+              genderPreference: genderPreference,
+              onChangeGenderPreference: (pref) async {
+                await updateGenderPreference(pref);
+                if (context.mounted) {
+                  setRouteState(() {});
+                }
+              },
+            );
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> logout() async {
@@ -178,7 +239,10 @@ class _MainScreenState extends State<MainScreen> {
     newItem['id'] = (newItem['id']?.toString().isNotEmpty ?? false)
         ? newItem['id']
         : 'wardrobe_${DateTime.now().microsecondsSinceEpoch}_${clothes.length}';
-    setState(() => clothes.add(newItem));
+    setState(() {
+      clothes.add(newItem);
+      _syncVersion++;
+    });
     await saveWardrobe();
     if (mounted) {
       AppFeedback.showSuccess(
@@ -193,7 +257,10 @@ class _MainScreenState extends State<MainScreen> {
     final removedName = clothes[index]['name']?.toString() ?? 'Item';
     final id = clothes[index]['id']?.toString() ?? '';
 
-    setState(() => clothes.removeAt(index));
+    setState(() {
+      clothes.removeAt(index);
+      _syncVersion++;
+    });
     await saveWardrobe();
 
     if (currentUser != null &&
@@ -253,6 +320,7 @@ class _MainScreenState extends State<MainScreen> {
 
     setState(() {
       clothes[index] = merged;
+      _syncVersion++;
     });
 
     await saveWardrobe();
@@ -278,6 +346,7 @@ class _MainScreenState extends State<MainScreen> {
       clothes = result.wardrobe;
       todayWearIds = result.wornTodayIds;
       reusedItems = result.reusedItemsCount;
+      _syncVersion++;
     });
 
     AppFeedback.showSuccess(context, '$loggedName marked as worn today.');
@@ -291,22 +360,6 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
-  double get totalCostPerWear {
-    double totalCost = 0;
-    int totalWears = 0;
-
-    for (final item in clothes) {
-      totalCost +=
-          (item['price'] as num?)?.toDouble() ??
-          (item['purchase_price'] as num?)?.toDouble() ??
-          0;
-      totalWears += (item['wearCount'] as num?)?.toInt() ?? 0;
-    }
-
-    if (totalWears == 0) return 0;
-    return totalCost / totalWears;
-  }
-
   void changePage(int index) {
     setState(() => selectedIndex = index);
   }
@@ -314,6 +367,26 @@ class _MainScreenState extends State<MainScreen> {
   void toggleMockMode(bool value) {
     setState(() {
       _apiClient.setUseMock(value);
+    });
+  }
+
+  Future<void> updateGenderPreference(StyleGenderPreference preference) async {
+    await LocalWardrobeStorage.saveGenderPreference(preference);
+    if (!mounted) return;
+    setState(() {
+      genderPreference = preference;
+    });
+  }
+
+  Future<void> refreshReusedCount() async {
+    final localClothes = await LocalWardrobeStorage.loadWardrobe();
+    final count = await LocalWardrobeStorage.loadReusedItemsCount();
+    final wornIds = await LocalWardrobeStorage.loadWornIdsForDate();
+    if (!mounted) return;
+    setState(() {
+      clothes = localClothes;
+      reusedItems = count;
+      todayWearIds = wornIds;
     });
   }
 
@@ -330,6 +403,7 @@ class _MainScreenState extends State<MainScreen> {
         clothes = result.wardrobe;
         todayWearIds = result.wornTodayIds;
         reusedItems = result.reusedItemsCount;
+        _syncVersion++;
       });
     }
 
@@ -357,13 +431,15 @@ class _MainScreenState extends State<MainScreen> {
       HomePage(
         clothes: clothes,
         reusedItems: reusedItems,
-        averageCostPerWear: totalCostPerWear,
         todayWearIds: todayWearIds,
         currentUser: currentUser,
         apiClient: _apiClient,
         onOpenAuth: () => openAuthPage(),
+        onOpenProfile: openProfilePage,
         onManageWardrobe: () => changePage(1),
         onDiscover: () => changePage(2),
+        onOpenDailyWear: () => changePage(3),
+        onOpenPurchaseCheck: () => changePage(4),
         onRefreshWardrobe: loadWardrobe,
       ),
       WardrobePage(
@@ -378,22 +454,25 @@ class _MainScreenState extends State<MainScreen> {
         onReused: markOutfitReused,
         apiClient: _apiClient,
         isAuthenticated: currentUser != null,
+        genderPreference: genderPreference,
+        onGenderSelected: updateGenderPreference,
+        userName: currentUser?.displayName,
+        onLookbookWearLogged: refreshReusedCount,
       ),
-      ProfilePage(
-        totalClothes: clothes.length,
-        reusedItems: reusedItems,
-        averageCostPerWear: totalCostPerWear,
-        currentUser: currentUser,
+      DailyWearPage(
         apiClient: _apiClient,
-        useMockApi: _apiClient.useMock,
-        onToggleMockApi: toggleMockMode,
-        onSignIn: () => openAuthPage(),
-        onCreateAccount: () => openAuthPage(initialIsSignUp: true),
-        onLogout: logout,
+        isAuthenticated: currentUser != null,
+        syncVersion: _syncVersion,
+        onWearLogged: refreshReusedCount,
+      ),
+      PurchaseCheckPage(
+        apiClient: _apiClient,
+        isAuthenticated: currentUser != null,
       ),
     ];
 
     return Scaffold(
+      backgroundColor: AppColors.warmIvory,
       body: SafeArea(
         child: isLoading
             ? const AppLoadingState(
@@ -407,32 +486,51 @@ class _MainScreenState extends State<MainScreen> {
           border: Border(
             top: BorderSide(color: AppColors.border, width: 1),
           ),
-        ),
-        child: NavigationBar(
-          selectedIndex: selectedIndex,
-          onDestinationSelected: changePage,
-          destinations: const [
-            NavigationDestination(
-              icon: Icon(Icons.home_outlined),
-              selectedIcon: Icon(Icons.home),
-              label: 'Home',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.checkroom_outlined),
-              selectedIcon: Icon(Icons.checkroom),
-              label: 'Wardrobe',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.auto_awesome_outlined),
-              selectedIcon: Icon(Icons.auto_awesome),
-              label: 'Discover',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.person_outline),
-              selectedIcon: Icon(Icons.person),
-              label: 'Profile',
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.shadowSoft,
+              blurRadius: 16,
+              offset: Offset(0, -4),
             ),
           ],
+        ),
+        child: Align(
+          heightFactor: 1.0,
+          alignment: Alignment.center,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 940),
+            child: NavigationBar(
+              selectedIndex: selectedIndex,
+              onDestinationSelected: changePage,
+              destinations: const [
+                NavigationDestination(
+                  icon: Icon(Icons.home_outlined),
+                  selectedIcon: Icon(Icons.home_rounded),
+                  label: 'Home',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.checkroom_outlined),
+                  selectedIcon: Icon(Icons.checkroom_rounded),
+                  label: 'Wardrobe',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.auto_awesome_outlined),
+                  selectedIcon: Icon(Icons.auto_awesome_rounded),
+                  label: 'Discover',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.calendar_today_outlined),
+                  selectedIcon: Icon(Icons.calendar_month_rounded),
+                  label: 'Daily Wear',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.shopping_bag_outlined),
+                  selectedIcon: Icon(Icons.shopping_bag_rounded),
+                  label: 'Purchase Check',
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

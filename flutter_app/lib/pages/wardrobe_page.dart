@@ -4,6 +4,7 @@ import 'package:image_picker/image_picker.dart';
 import '../core/wardrobe_constants.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_typography.dart';
 import '../widgets/garment_image.dart';
 import '../widgets/image_source_sheet.dart';
 import '../widgets/rewear_components.dart';
@@ -175,12 +176,12 @@ class _WardrobePageState extends State<WardrobePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // EDITORIAL WARDROBE HERO HEADER
+                // LUXURY EDITORIAL WARDROBE HEADER
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                  child: EditorialHeroBanner(
-                    backgroundColor: AppColors.forestDeep,
-                    padding: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+                  child: EditorialCard(
+                    padding: const EdgeInsets.all(18),
+                    borderRadius: 22,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -193,30 +194,28 @@ class _WardrobePageState extends State<WardrobePage> {
                                 children: [
                                   const EditorialPillBadge(
                                     label: 'DIGITAL CLOSET',
-                                    backgroundColor: AppColors.forest,
-                                    foregroundColor: AppColors.sage,
+                                    backgroundColor: AppColors.sageSoft,
+                                    foregroundColor: AppColors.deepForest,
+                                    borderColor: AppColors.sageBorder,
                                   ),
-                                  const SizedBox(height: 8),
+                                  const SizedBox(height: 10),
                                   Text(
                                     '${widget.clothes.length} Clothing Items',
-                                    style: const TextStyle(
-                                      color: AppColors.cream,
-                                      fontSize: 22,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: -0.4,
+                                    style: AppTypography.sectionHeading(
+                                      color: AppColors.charcoal,
+                                      fontSize: 24,
                                     ),
                                   ),
-                                  const SizedBox(height: 3),
+                                  const SizedBox(height: 4),
                                   Text(
                                     reviewCount > 0
                                         ? '$reviewCount item(s) flagged for attribute review'
-                                        : 'Curate garments, track wears, and monitor cost per wear.',
-                                    style: TextStyle(
+                                        : 'Organize garments, track wears, and curate your closet.',
+                                    style: AppTypography.body(
                                       color: reviewCount > 0
-                                          ? AppColors.warmBeige
-                                          : AppColors.cream
-                                              .withValues(alpha: 0.78),
-                                      fontSize: 12,
+                                          ? AppColors.warning
+                                          : AppColors.mutedText,
+                                      fontSize: 13,
                                     ),
                                   ),
                                 ],
@@ -224,36 +223,25 @@ class _WardrobePageState extends State<WardrobePage> {
                             ),
                             const SizedBox(width: 12),
                             Container(
-                              padding: const EdgeInsets.all(10),
+                              padding: const EdgeInsets.all(11),
                               decoration: BoxDecoration(
-                                color: AppColors.white.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(13),
+                                color: AppColors.warmIvory,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: AppColors.border),
                               ),
                               child: const Icon(
                                 Icons.checkroom_outlined,
-                                color: AppColors.cream,
+                                color: AppColors.deepForest,
                                 size: 22,
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 12),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed: showAddSheet,
-                            icon: const Icon(Icons.add, size: 18),
-                            label: const Text('Add Clothes'),
-                            style: ElevatedButton.styleFrom(
-                              minimumSize: const Size(0, 42),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 10,
-                              ),
-                              backgroundColor: AppColors.warmBeige,
-                              foregroundColor: AppColors.forestDeep,
-                            ),
-                          ),
+                        const SizedBox(height: 14),
+                        LuxuryPrimaryButton(
+                          icon: Icons.add,
+                          label: 'Add Clothes',
+                          onPressed: showAddSheet,
                         ),
                       ],
                     ),
@@ -262,44 +250,29 @@ class _WardrobePageState extends State<WardrobePage> {
 
                 // SEARCH BAR
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
-                  child: TextField(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                  child: LuxurySearchBar(
                     controller: _searchController,
+                    hintText: 'Search by name, brand, color, material...',
                     onChanged: (value) => setState(() => searchQuery = value),
-                    decoration: InputDecoration(
-                      hintText: 'Search by name, brand, color, material...',
-                      prefixIcon:
-                          const Icon(Icons.search, color: AppColors.forest),
-                      suffixIcon: searchQuery.isNotEmpty
-                          ? IconButton(
-                              onPressed: () {
-                                _searchController.clear();
-                                setState(() => searchQuery = '');
-                              },
-                              icon: const Icon(Icons.close),
-                              tooltip: 'Clear search',
-                            )
-                          : null,
-                    ),
                   ),
                 ),
 
                 // CATEGORY CHIPS
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 18),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 18),
                   child: Text(
                     'CATEGORIES',
-                    style: TextStyle(
+                    style: AppTypography.label(
+                      color: AppColors.olive,
                       fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.mutedText,
-                      letterSpacing: 1.1,
+                      letterSpacing: 1.2,
                     ),
                   ),
                 ),
                 const SizedBox(height: 8),
                 SizedBox(
-                  height: 42,
+                  height: 44,
                   child: ListView(
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -310,16 +283,16 @@ class _WardrobePageState extends State<WardrobePage> {
                         child: ChoiceChip(
                           label: Text(category),
                           selected: isSelected,
-                          selectedColor: AppColors.forest,
+                          selectedColor: AppColors.deepForest,
                           backgroundColor: AppColors.white,
                           side: BorderSide(
                             color: isSelected
-                                ? AppColors.forest
+                                ? AppColors.deepForest
                                 : AppColors.border,
                           ),
-                          labelStyle: TextStyle(
+                          labelStyle: AppTypography.body(
                             color:
-                                isSelected ? AppColors.cream : AppColors.charcoal,
+                                isSelected ? AppColors.white : AppColors.charcoal,
                             fontWeight:
                                 isSelected ? FontWeight.w600 : FontWeight.w500,
                             fontSize: 13,
@@ -437,7 +410,7 @@ class _WardrobePageState extends State<WardrobePage> {
                         ? 'Your wardrobe is empty'
                         : 'No matching clothes found',
                     message: widget.clothes.isEmpty
-                        ? 'Start adding garments you already own to track wears and build sustainable outfits.'
+                        ? 'Start adding garments to organize outfits and track daily wears.'
                         : 'Try clearing a filter or searching with another keyword.',
                     actionLabel: widget.clothes.isEmpty
                         ? 'Add your first clothing item'
@@ -482,7 +455,7 @@ class _WardrobePageState extends State<WardrobePage> {
   }) {
     final wearCount = (item['wearCount'] as num?)?.toInt() ?? 0;
     final price = (item['price'] as num?)?.toDouble() ?? 0;
-    final cpw = wearCount == 0 ? price : price / wearCount;
+    final season = item['season']?.toString() ?? 'All-Season';
     final image = item['imageBase64']?.toString() ?? '';
     final imageUrl =
         item['imageUrl']?.toString() ?? item['image_url']?.toString() ?? '';
@@ -493,221 +466,236 @@ class _WardrobePageState extends State<WardrobePage> {
     final needsReview = item['isUncertain'] == true ||
         category.toLowerCase() == 'uncertain';
 
-    return Material(
-      color: AppColors.white,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(
-          color: needsReview
-              ? AppColors.warning.withValues(alpha: 0.55)
-              : AppColors.border,
-          width: 1,
+    return LuxuryPressScale(
+      onTap: () => _editClothing(originalIndex),
+      child: Container(
+        decoration: BoxDecoration(
+          color: AppColors.white,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: needsReview
+                ? AppColors.warning.withValues(alpha: 0.55)
+                : AppColors.border,
+            width: 1,
+          ),
+          boxShadow: const [
+            BoxShadow(
+              color: AppColors.shadowSoft,
+              blurRadius: 16,
+              offset: Offset(0, 6),
+            ),
+          ],
         ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => _editClothing(originalIndex),
-        child: Padding(
-          padding: const EdgeInsets.all(10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // IMAGE-FOCUSED HERO PHOTO AREA
-              Expanded(
-                child: Stack(
-                  children: [
-                    GarmentImage(
-                      imageBase64: image,
-                      imageUrl: imageUrl,
-                      width: double.infinity,
-                      height: double.infinity,
-                      borderRadius: 14,
-                      iconSize: 42,
-                      placeholderColor:
-                          AppColors.warmBeige.withValues(alpha: 0.6),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(18),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => _editClothing(originalIndex),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // IMAGE-FOCUSED STUDIO GARMENT PHOTO AREA
+                  Expanded(
+                    child: Stack(
+                      children: [
+                        GarmentImage(
+                          imageBase64: image,
+                          imageUrl: imageUrl,
+                          width: double.infinity,
+                          height: double.infinity,
+                          borderRadius: 14,
+                          iconSize: 40,
+                          placeholderColor: AppColors.warmIvory,
+                        ),
+                        if (needsReview)
+                          Positioned(
+                            top: 8,
+                            left: 8,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.warning,
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Text(
+                                'Review',
+                                style: AppTypography.label(
+                                  color: AppColors.white,
+                                  fontSize: 10,
+                                  letterSpacing: 0.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: Container(
+                            width: 20,
+                            height: 20,
+                            decoration: BoxDecoration(
+                              color: colorFromHexSafe(hex),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: AppColors.white,
+                                width: 1.8,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          bottom: 8,
+                          right: 8,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.charcoal.withValues(alpha: 0.8),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Text(
+                              '$wearCount wears',
+                              style: AppTypography.label(
+                                color: AppColors.white,
+                                fontSize: 10,
+                                letterSpacing: 0.1,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    if (needsReview)
-                      Positioned(
-                        top: 8,
-                        left: 8,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
+                  ),
+                  const SizedBox(height: 10),
+
+                  // GARMENT TITLE
+                  Text(
+                    item['name']?.toString() ?? '',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.cardTitle(
+                      color: AppColors.charcoal,
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    [
+                      if (category.isNotEmpty) category,
+                      if (brand.isNotEmpty)
+                        brand
+                      else if (colorName.isNotEmpty)
+                        colorName,
+                    ].join(' • '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.body(
+                      color: AppColors.mutedText,
+                      fontSize: 12,
+                    ),
+                  ),
+                  const SizedBox(height: 7),
+
+                  // PRICE & SEASON TAG
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.warmIvory,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Text(
+                      price > 0
+                          ? '₹${price.toStringAsFixed(0)} • $season'
+                          : season,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTypography.label(
+                        color: AppColors.deepForest,
+                        fontSize: 11,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+
+                  // ACTIONS ROW
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            backgroundColor: AppColors.sageSoft,
+                            foregroundColor: AppColors.deepForest,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            minimumSize: const Size(0, 32),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
                           ),
-                          decoration: BoxDecoration(
-                            color: AppColors.warning,
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: const Text(
-                            'Review',
-                            style: TextStyle(
-                              color: AppColors.white,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
+                          onPressed: () async {
+                            await widget.onLogWear(originalIndex);
+                          },
+                          child: Text(
+                            'Log Wear',
+                            style: AppTypography.label(
+                              color: AppColors.deepForest,
+                              fontSize: 11.5,
+                              letterSpacing: 0.1,
                             ),
                           ),
                         ),
                       ),
-                    // Subtle color swatch indicator
-                    Positioned(
-                      top: 8,
-                      right: 8,
-                      child: Container(
-                        width: 20,
-                        height: 20,
-                        decoration: BoxDecoration(
-                          color: colorFromHexSafe(hex),
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: AppColors.white,
-                            width: 1.8,
-                          ),
+                      const SizedBox(width: 2),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
+                        ),
+                        padding: EdgeInsets.zero,
+                        tooltip: 'Edit clothing',
+                        onPressed: () => _editClothing(originalIndex),
+                        icon: const Icon(
+                          Icons.edit_outlined,
+                          color: AppColors.deepForest,
+                          size: 18,
                         ),
                       ),
-                    ),
-                    // Wear count pill
-                    Positioned(
-                      bottom: 8,
-                      right: 8,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
                         ),
-                        decoration: BoxDecoration(
-                          color: AppColors.charcoal.withValues(alpha: 0.78),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Text(
-                          '$wearCount wears',
-                          style: const TextStyle(
-                            color: AppColors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w600,
-                          ),
+                        padding: EdgeInsets.zero,
+                        tooltip: 'Delete clothing',
+                        onPressed: () => _confirmDelete(originalIndex),
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          color: AppColors.danger,
+                          size: 18,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-
-              // GARMENT TITLE
-              Text(
-                item['name']?.toString() ?? '',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.charcoal,
-                  fontSize: 14,
-                  letterSpacing: -0.1,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                [
-                  if (category.isNotEmpty) category,
-                  if (brand.isNotEmpty) brand else if (colorName.isNotEmpty) colorName,
-                ].join(' • '),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: AppColors.mutedText,
-                  fontSize: 11.5,
-                ),
-              ),
-              const SizedBox(height: 7),
-
-              // PRICE & COST PER WEAR PILL
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.warmBeige.withValues(alpha: 0.65),
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Text(
-                  '₹${price.toStringAsFixed(0)} • CPW ₹${cpw.toStringAsFixed(0)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: AppColors.forestDeep,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 6),
-
-              // ACTIONS ROW
-              Row(
-                children: [
-                  Expanded(
-                    child: TextButton(
-                      style: TextButton.styleFrom(
-                        backgroundColor: AppColors.sageSoft,
-                        foregroundColor: AppColors.forestDeep,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 4,
-                        ),
-                        minimumSize: const Size(0, 32),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      onPressed: () async {
-                        await widget.onLogWear(originalIndex);
-                      },
-                      child: const Text(
-                        'Log Wear',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 2),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 32,
-                    ),
-                    padding: EdgeInsets.zero,
-                    tooltip: 'Edit clothing',
-                    onPressed: () => _editClothing(originalIndex),
-                    icon: const Icon(
-                      Icons.edit_outlined,
-                      color: AppColors.forest,
-                      size: 18,
-                    ),
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 32,
-                    ),
-                    padding: EdgeInsets.zero,
-                    tooltip: 'Delete clothing',
-                    onPressed: () => _confirmDelete(originalIndex),
-                    icon: const Icon(
-                      Icons.delete_outline,
-                      color: AppColors.danger,
-                      size: 18,
-                    ),
+                    ],
                   ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
       ),

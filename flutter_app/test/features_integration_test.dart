@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_app/daily_wear_page.dart';
 import 'package:flutter_app/main.dart';
+import 'package:flutter_app/models/style_preference.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
 import 'package:flutter_app/sustainability_dashboard_page.dart';
@@ -23,6 +24,10 @@ void main() {
   group('DailyWearPage integration', () {
     testWidgets('logs wear locally and calls POST /wear-logs when authenticated', (tester) async {
       final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
       await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
@@ -131,6 +136,7 @@ void main() {
               clothes: clothes,
               apiClient: api,
               isAuthenticated: true,
+              genderPreference: StyleGenderPreference.preferNotToSay,
               onReused: (ids, {occasion, weatherCondition}) async {
                 loggedOccasion = occasion;
               },
@@ -304,6 +310,10 @@ void main() {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
+      await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
           {
@@ -339,7 +349,9 @@ void main() {
       expect(find.text('Outfit marked as reused!'), findsOneWidget);
       expect(await LocalWardrobeStorage.loadReusedItemsCount(), 2);
 
-      // Tapping again same day should not double-increment and should warn user.
+      // Let the floating SnackBar dismiss before tapping the button again.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.ensureVisible(markOutfitBtn);
       await tester.tap(markOutfitBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -357,6 +369,10 @@ void main() {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
+      await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
           {
@@ -370,11 +386,11 @@ void main() {
       );
 
       await tester.pumpWidget(
-        const MaterialApp(home: SustainabilityDashboardPage()),
+        const MaterialApp(home: WardrobeAnalyticsPage()),
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Your Fashion Footprint'), findsOneWidget);
+      expect(find.text('Your Wardrobe Insights'), findsOneWidget);
       final scrollable = find.byType(Scrollable).first;
       await tester.scrollUntilVisible(
         find.text('30-Day Usage Forecast'),
@@ -399,6 +415,7 @@ void main() {
         MaterialApp(
           home: Scaffold(
             body: DiscoverPage(
+              genderPreference: StyleGenderPreference.preferNotToSay,
               clothes: const [
                 {
                   'id': 't1',
@@ -433,6 +450,10 @@ void main() {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
+      await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
           {
@@ -458,6 +479,10 @@ void main() {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
+      await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
           {
@@ -477,12 +502,13 @@ void main() {
       expect(find.text('100%'), findsOneWidget);
       expect(find.textContaining('Least-worn pick: Linen Shirt'), findsOneWidget);
 
-      final dashBtn = find.text('Sustainability Dashboard');
+      final dashBtn = find.text('Wardrobe Analytics');
       await tester.ensureVisible(dashBtn);
       await tester.tap(dashBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Your Fashion Footprint'), findsOneWidget);
+      expect(find.text('Your Wardrobe Insights'), findsOneWidget);
+      expect(find.textContaining('CPW'), findsNothing);
     });
   });
 }
