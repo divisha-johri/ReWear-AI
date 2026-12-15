@@ -76,3 +76,18 @@ class WardrobeImageAnalysisResponse(BaseModel):
     embedding_persisted: bool = False
     embedding_record: ClothingItemEmbeddingRead | None = None
     item: ClothingItemRead
+
+
+class WardrobePreviewAnalysisResponse(BaseModel):
+    """Preview classification and multi-color extraction returned before item creation."""
+
+    category: str = Field(..., min_length=1, max_length=60)
+    predicted_category: str = Field(..., min_length=1, max_length=60)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    is_uncertain: bool
+    backbone: str = Field(..., min_length=1, max_length=60)
+    has_trained_head: bool = False
+    top_predictions: list[VisionTopPrediction] = Field(default_factory=list)
+    color: str | None = Field(default=None, max_length=50)
+    color_palette_names: list[str] = Field(default_factory=list)
+    dominant_hex_codes: list[str] = Field(default_factory=list)

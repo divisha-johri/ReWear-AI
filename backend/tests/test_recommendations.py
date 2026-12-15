@@ -521,3 +521,47 @@ class RecommendationsApiTests(unittest.TestCase):
             ).status_code,
             403,
         )
+
+    def test_recommendations_forward_gender_preference_and_occasion(self) -> None:
+        alice_headers = self._register_and_login("alice-gender@example.com", "Alice")
+        shirt = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Oxford Shirt", "category": "shirt", "color": "white"},
+        ).json()
+        trousers = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Chinos", "category": "trousers", "color": "beige"},
+        ).json()
+
+        captured_kwargs: dict[str, object] = {}
+
+        async def _fake_recommend(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return [
+                {
+                    "title": "College Casual",
+                    "rationale": "Great for college.",
+                    "item_ids": [shirt["id"], trousers["id"]],
+                    "roles": {"top": {"id": shirt["id"]}, "bottom": {"id": trousers["id"]}},
+                    "score": 0.84,
+                    "breakdown": {"C": 0.84},
+                    "weights": {"C": 1.0},
+                    "rank": 1,
+                }
+            ]
+
+        with patch(
+            "app.api.routes.recommendations.recommend_outfits",
+            side_effect=_fake_recommend,
+        ):
+            res = self.client.post(
+                "/recommendations/outfits",
+                headers=alice_headers,
+                json={"occasion": "college", "gender_preference": "male"},
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(captured_kwargs.get("gender_preference"), "male")
+        self.assertEqual(captured_kwargs.get("occasion"), "college")
+        self.assertEqual(res.json()["recommendations"][0]["context"]["occasion"], "college")

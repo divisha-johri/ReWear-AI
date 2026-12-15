@@ -559,11 +559,6 @@ def predict_with_model(
             pred_wears = round(max(0.0, float(raw_pred)), 2)
             tier, is_underused = _classify_utilization(pred_wears, tier_cfg)
 
-            purchase_price = item.get("purchase_price")
-            cpw_inr: float | None = None
-            if purchase_price is not None and (observed_logs + pred_wears) > 0:
-                cpw_inr = round(float(purchase_price) / (observed_logs + pred_wears), 2)
-
             confidence = min(
                 0.95,
                 0.40
@@ -580,8 +575,6 @@ def predict_with_model(
                     "status": "ok",
                     "message": "ML forecast computed from verified historical wear logs.",
                     "predicted_30d_wears": pred_wears,
-                    "cpw_inr": cpw_inr,
-                    "currency": "INR",
                     "utilization_tier": tier,
                     "is_underused": is_underused,
                     "confidence_score": round(confidence, 4),
@@ -729,11 +722,9 @@ def run_time_split_evaluation(
             "past_logs": b_row["observed_logs"],
             "actual_30d": round(actual_30d_map.get(item_id, 0.0), 2),
             "baseline_pred": b_row["predicted_30d_wears"],
-            "baseline_cpw_inr": b_row["cpw_inr"],
         }
         for name, pred_map in model_maps.items():
             row_entry[f"{name}_pred"] = pred_map[item_id]["predicted_30d_wears"]
-            row_entry[f"{name}_cpw_inr"] = pred_map[item_id]["cpw_inr"]
         per_item_rows.append(row_entry)
 
     return {
@@ -775,14 +766,12 @@ if __name__ == "__main__":
     print("\n--- Per-Item Forecast Comparison (Eligible Items) ---")
     for row in report["per_item_rows"]:
         rf_pred = row.get("RandomForestRegressor_pred")
-        rf_cpw = row.get("RandomForestRegressor_cpw_inr")
         xgb_part = (
             f" | xgb={row['XGBRegressor_pred']:5.2f}"
             if "XGBRegressor_pred" in row
             else ""
         )
-        cpw_str = f"₹{rf_cpw:.2f}" if rf_cpw is not None else "n/a"
         print(
             f"  {row['name']:26s} | past={row['past_logs']:2d} | actual_30d={row['actual_30d']:5.2f} "
-            f"| base={row['baseline_pred']:5.2f} | rf={rf_pred:5.2f}{xgb_part} | rf_cpw={cpw_str:>8s}"
+            f"| base={row['baseline_pred']:5.2f} | rf={rf_pred:5.2f}{xgb_part}"
         )

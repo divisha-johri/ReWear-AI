@@ -35,9 +35,11 @@ from app.schemas.clothing_item import (
 from app.schemas.vision import (
     ClothingItemEmbeddingRead,
     ClothingItemEmbeddingStatusResponse,
+    VisionBackbone,
     VisionTopPrediction,
     WardrobeImageAnalysisResponse,
     WardrobeImageAnalyzeRequest,
+    WardrobePreviewAnalysisResponse,
 )
 from app.services.storage import (
     ImageStorageBackend,
@@ -128,7 +130,11 @@ def create_wardrobe_item(
         **payload.model_dump(),
     )
     db.add(item)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(item)
     return item
 
@@ -241,8 +247,24 @@ def update_wardrobe_item(
     image_changed = "image_url" in updates and item.image_url != old_image_reference
     if image_changed:
         _clear_stale_vision_state(db, item=item)
+    elif ("category" in updates or "color" in updates) and isinstance(item.attributes, dict):
+        if isinstance(item.attributes.get("vision_analysis"), dict):
+            updated_attrs = dict(item.attributes)
+            vision_meta = dict(updated_attrs["vision_analysis"])
+            if "category" in updates and item.category:
+                vision_meta["category"] = item.category
+                vision_meta["is_uncertain"] = item.category.strip().lower() == "uncertain"
+            if "color" in updates and item.color is not None:
+                vision_meta["color"] = item.color
+            vision_meta["user_corrected"] = True
+            updated_attrs["vision_analysis"] = vision_meta
+            item.attributes = updated_attrs
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(item)
 
     if image_changed and old_image_reference:
@@ -303,7 +325,11 @@ def delete_wardrobe_item(
             user_id=current_user.id,
             item_ids=sibling_item_ids,
         )
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     storage.delete_image(
         old_image_reference,
         user_id=current_user.id,
@@ -482,6 +508,108 @@ def get_wardrobe_item_embedding_status(
 
 
 @router.post(
+    "/analyze-preview",
+    response_model=WardrobePreviewAnalysisResponse,
+    summary="Preview category and multi-color extraction for an uploaded garment photo",
+    description=(
+        "Run garment classification and OpenCV dominant multi-color extraction on an uploaded "
+        "JPEG, PNG, or WebP image before creating or updating a wardrobe item."
+    ),
+    responses={
+        400: {"description": "Empty file, invalid image signature, or MIME mismatch."},
+        413: {"description": "Uploaded file exceeds maximum allowed size."},
+        415: {"description": "Unsupported image MIME type."},
+        429: {"description": "Rate limit exceeded."},
+        503: {"description": "Vision analysis is disabled, missing checkpoints, or unavailable."},
+    },
+)
+@limiter.limit("30/minute")
+async def analyze_wardrobe_upload_preview(
+    request: Request,
+    file: UploadFile = File(..., description="Image file (JPEG, PNG, or WebP)."),
+    color_clusters: int = Query(default=3, ge=1, le=5),
+    backbone: VisionBackbone | None = Query(default=None),
+    current_user: User = Depends(get_current_active_user),
+) -> WardrobePreviewAnalysisResponse:
+    """Extract garment category and multi-color palette directly from an uploaded image."""
+    del current_user
+    settings = get_settings()
+    try:
+        data, _mime, _ext = await validate_image_upload(
+            file,
+            max_bytes=settings.MAX_IMAGE_UPLOAD_BYTES,
+        )
+    finally:
+        await file.close()
+
+    if not settings.VISION_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Vision features are disabled. Set VISION_ENABLED=true once vision "
+                "dependencies and checkpoints are configured."
+            ),
+        )
+
+    try:
+        analysis = await analyze_wardrobe_item_image(
+            data,
+            backbone=backbone,
+            include_embedding=False,
+            color_clusters=color_clusters,
+            settings=settings,
+        )
+    except (
+        VisionServiceDisabledError,
+        VisionCheckpointError,
+        VisionDependencyError,
+        VisionInferenceError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    classification_details = analysis.get("classification_details")
+    if not isinstance(classification_details, dict):
+        classification_details = {}
+    raw_top_preds = classification_details.get("top_predictions") or []
+    try:
+        top_predictions = [
+            VisionTopPrediction.model_validate(entry)
+            for entry in raw_top_preds
+            if isinstance(entry, dict)
+        ]
+        category = str(analysis["category"])
+        predicted_category = str(analysis.get("predicted_category") or category)
+        return WardrobePreviewAnalysisResponse(
+            category=category,
+            predicted_category=predicted_category,
+            confidence=float(analysis["confidence"]),
+            is_uncertain=bool(analysis["is_uncertain"]),
+            backbone=str(
+                classification_details.get("backbone")
+                or backbone
+                or settings.VISION_BACKBONE
+            ),
+            has_trained_head=bool(classification_details.get("has_trained_head", False)),
+            top_predictions=top_predictions,
+            color=str(analysis["color"])[:50] if analysis.get("color") is not None else None,
+            color_palette_names=[
+                str(name) for name in (analysis.get("color_palette_names") or [])
+            ],
+            dominant_hex_codes=[
+                str(code) for code in (analysis.get("dominant_hex_codes") or [])
+            ],
+        )
+    except (KeyError, TypeError, ValueError, ValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision analysis returned an invalid payload.",
+        ) from exc
+
+
+@router.post(
     "/items/{item_id}/analyze",
     response_model=WardrobeImageAnalysisResponse,
     summary="Analyze a clothing item's stored image",
@@ -522,6 +650,8 @@ async def analyze_wardrobe_item_stored_image(
             item.image_url,
             user_id=current_user.id,
             item_id=item.id,
+            allow_remote=True,
+            max_bytes=settings.MAX_IMAGE_UPLOAD_BYTES,
         )
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(

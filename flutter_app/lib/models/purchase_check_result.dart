@@ -73,14 +73,26 @@ class PurchaseCheckResult {
                 ? 'Unique addition! Pairs with $matchingOutfitCount outfit combination(s) in your wardrobe.'
                 : 'Unique wardrobe addition with low visual overlap against your saved items.'));
 
+    final rawRedundancyParsed = rawRedundancy is num
+        ? rawRedundancy.toDouble()
+        : double.tryParse(rawRedundancy?.toString() ?? '') ?? 0.0;
+    final rawCompatibilityParsed = rawCompatibility is num
+        ? rawCompatibility.toDouble()
+        : double.tryParse(rawCompatibility?.toString() ?? '') ?? 0.0;
+
+    final scaledRedundancy =
+        rawRedundancyParsed > 0 && rawRedundancyParsed <= 1.0
+            ? rawRedundancyParsed * 100.0
+            : rawRedundancyParsed;
+    final scaledCompatibility =
+        rawCompatibilityParsed > 0 && rawCompatibilityParsed <= 1.0
+            ? rawCompatibilityParsed * 100.0
+            : rawCompatibilityParsed;
+
     return PurchaseCheckResult(
-      redundancyScore: rawRedundancy is num
-          ? rawRedundancy.toDouble()
-          : double.tryParse(rawRedundancy?.toString() ?? '') ?? 0.0,
+      redundancyScore: scaledRedundancy.clamp(0.0, 100.0),
       verdict: verdict,
-      compatibilityScore: rawCompatibility is num
-          ? rawCompatibility.toDouble()
-          : double.tryParse(rawCompatibility?.toString() ?? '') ?? 0.0,
+      compatibilityScore: scaledCompatibility.clamp(0.0, 100.0),
       explanation:
           (json['explanation'] ?? json['analysis_summary'] ?? '').toString(),
       similarItems: resolvedSimilar,

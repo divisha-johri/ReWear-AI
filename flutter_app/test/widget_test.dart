@@ -18,6 +18,8 @@ void main() {
     expect(find.text('Home'), findsOneWidget);
     expect(find.text('Wardrobe'), findsOneWidget);
     expect(find.text('Discover'), findsOneWidget);
+    expect(find.text('Daily Wear'), findsOneWidget);
+    expect(find.text('Purchase Check'), findsOneWidget);
     expect(find.text('Profile'), findsOneWidget);
   });
 }

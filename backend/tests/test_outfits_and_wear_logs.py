@@ -771,3 +771,56 @@ class OutfitsAndWearLogsTests(unittest.TestCase):
                 else refreshed.last_worn_at.astimezone(timezone.utc)
             )
             self.assertEqual(last_worn, t2)
+
+    def test_outfit_slot_conflict_rejects_dress_with_bottom_422(self) -> None:
+        _, alice_headers = self._register_and_login("alice-slot@example.com", "Alice")
+        dress_res = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Black Dress", "category": "dress"},
+        )
+        self.assertEqual(dress_res.status_code, 201)
+        jeans_res = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Blue Jeans", "category": "jeans"},
+        )
+        self.assertEqual(jeans_res.status_code, 201)
+        shirt_res = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "White Shirt", "category": "shirt"},
+        )
+        self.assertEqual(shirt_res.status_code, 201)
+
+        dress_id = dress_res.json()["id"]
+        jeans_id = jeans_res.json()["id"]
+        shirt_id = shirt_res.json()["id"]
+
+        bad_create = self.client.post(
+            "/outfits",
+            headers=alice_headers,
+            json={
+                "name": "Invalid Dress + Jeans",
+                "clothing_item_ids": [dress_id, jeans_id],
+            },
+        )
+        self.assertEqual(bad_create.status_code, 422)
+
+        good_create = self.client.post(
+            "/outfits",
+            headers=alice_headers,
+            json={
+                "name": "Shirt + Jeans",
+                "clothing_item_ids": [shirt_id, jeans_id],
+            },
+        )
+        self.assertEqual(good_create.status_code, 201)
+        outfit_id = good_create.json()["id"]
+
+        bad_patch = self.client.patch(
+            f"/outfits/{outfit_id}",
+            headers=alice_headers,
+            json={"clothing_item_ids": [dress_id, jeans_id]},
+        )
+        self.assertEqual(bad_patch.status_code, 422)
