@@ -14,11 +14,15 @@ const Color _lightGreen = AppColors.lightGreen;
 class DailyWearPage extends StatefulWidget {
   final ApiClient? apiClient;
   final bool isAuthenticated;
+  final int syncVersion;
+  final VoidCallback? onWearLogged;
 
   const DailyWearPage({
     super.key,
     this.apiClient,
     this.isAuthenticated = false,
+    this.syncVersion = 0,
+    this.onWearLogged,
   });
 
   @override
@@ -42,6 +46,15 @@ class _DailyWearPageState extends State<DailyWearPage> {
   void initState() {
     super.initState();
     _loadWardrobeAndTodayLog();
+  }
+
+  @override
+  void didUpdateWidget(covariant DailyWearPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.syncVersion != oldWidget.syncVersion ||
+        widget.isAuthenticated != oldWidget.isAuthenticated) {
+      _loadWardrobeAndTodayLog();
+    }
   }
 
   @override
@@ -132,6 +145,7 @@ class _DailyWearPageState extends State<DailyWearPage> {
         context,
         '${item['name'] ?? 'Item'} marked as worn!',
       );
+      widget.onWearLogged?.call();
     } catch (error) {
       if (!mounted) return;
       AppFeedback.showError(context, 'Could not log wear: $error');

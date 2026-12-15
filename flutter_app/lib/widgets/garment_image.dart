@@ -18,6 +18,7 @@ class GarmentImage extends StatefulWidget {
   final double borderRadius;
   final BoxFit fit;
   final double iconSize;
+  final Color? placeholderColor;
   final Widget? emptyFallback;
 
   const GarmentImage({
@@ -31,6 +32,7 @@ class GarmentImage extends StatefulWidget {
     this.borderRadius = 10,
     this.fit = BoxFit.cover,
     this.iconSize = 28,
+    this.placeholderColor,
     this.emptyFallback,
   });
 
@@ -157,7 +159,7 @@ class _GarmentImageState extends State<GarmentImage> {
           width: widget.width,
           height: widget.height,
           decoration: BoxDecoration(
-            color: AppColors.lightGreen,
+            color: widget.placeholderColor ?? AppColors.lightGreen,
             borderRadius: BorderRadius.circular(widget.borderRadius),
           ),
           child: Center(

@@ -330,7 +330,7 @@ class UsagePredictionsApiTests(unittest.TestCase):
         for pred in base_body["predictions"]:
             self.assertEqual(pred["prediction_horizon_days"], 30)
             self.assertGreaterEqual(pred["predicted_wears"], 0.0)
-            self.assertIsNotNone(pred["predicted_cost_per_wear"])
+            self.assertNotIn("predicted_cost_per_wear", pred)
             self.assertIn(pred["utilization_tier"], {"underused", "balanced", "frequent"})
             self.assertIsNotNone(pred["clothing_item"])
             self.assertEqual(pred["factors"]["mode"], "baseline")
@@ -467,7 +467,6 @@ class UsagePredictionsApiTests(unittest.TestCase):
                             "clothing_item_id": alice_shirt["id"],
                             "status": "ok",
                             "predicted_30d_wears": 4.75,
-                            "cpw_inr": 150.0,
                             "utilization_tier": "frequent",
                             "confidence_score": 0.85,
                             "observed_logs": 6,
@@ -477,7 +476,6 @@ class UsagePredictionsApiTests(unittest.TestCase):
                             "clothing_item_id": bob_shirt["id"],
                             "status": "ok",
                             "predicted_30d_wears": 9.99,
-                            "cpw_inr": 99.0,
                             "utilization_tier": "frequent",
                             "confidence_score": 0.9,
                             "observed_logs": 8,
@@ -541,12 +539,9 @@ class UsagePredictionsApiTests(unittest.TestCase):
         import ml.service as ml_service_mod
 
         ml_service_mod._get_bootstrap_ml_model.cache_clear()
-        with (
-            patch(
-                "ml.service.load_all_synthetic_users",
-                side_effect=FileNotFoundError("Synthetic dataset not found"),
-            ),
-            self.assertLogs("app.api.routes.usage_predictions", level="WARNING") as log_ctx,
+        with patch(
+            "ml.service.load_all_synthetic_users",
+            side_effect=FileNotFoundError("Synthetic dataset not found"),
         ):
             gen_res = self.client.post(
                 "/usage-predictions",
@@ -557,15 +552,13 @@ class UsagePredictionsApiTests(unittest.TestCase):
         self.assertEqual(gen_res.status_code, 200)
         body = gen_res.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["mode"], "baseline")
-        self.assertEqual(body["model_source"], "baseline_rate")
+        self.assertEqual(body["mode"], "ml")
+        self.assertEqual(body["model_source"], "synthetic_prior_bootstrap")
         self.assertEqual(body["forecasted_count"], 2)
-        self.assertIn("baseline fallback", body["detail"])
         for pred in body["predictions"]:
-            self.assertTrue(pred["factors"]["fallback_applied"])
+            self.assertFalse(pred["factors"]["fallback_applied"])
             self.assertEqual(pred["factors"]["requested_mode"], "ml")
-            self.assertEqual(pred["factors"]["mode"], "baseline")
-        self.assertTrue(any("bootstrap dataset unavailable" in msg for msg in log_ctx.output))
+            self.assertEqual(pred["factors"]["mode"], "ml")
 
     def test_delete_usage_prediction_ownership_and_integrity(self) -> None:
         alice_headers = self._register_and_login("alice-pred-del@example.com", "Alice")
@@ -591,7 +584,6 @@ class UsagePredictionsApiTests(unittest.TestCase):
                             "clothing_item_id": shirt["id"],
                             "status": "ok",
                             "predicted_30d_wears": 3.5,
-                            "cpw_inr": 200.0,
                             "utilization_tier": "balanced",
                             "confidence_score": 0.72,
                             "observed_logs": 1,
@@ -601,7 +593,6 @@ class UsagePredictionsApiTests(unittest.TestCase):
                             "clothing_item_id": jeans["id"],
                             "status": "ok",
                             "predicted_30d_wears": 2.0,
-                            "cpw_inr": 350.0,
                             "utilization_tier": "balanced",
                             "confidence_score": 0.65,
                             "observed_logs": 1,

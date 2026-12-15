@@ -219,6 +219,7 @@ async def generate_outfit_recommendations(
             season=payload.season,
             weather_condition=payload.weather_condition,
             temperature_c=payload.temperature_c,
+            gender_preference=payload.gender_preference,
             top_k=payload.top_k,
         )
     except (MLServiceDisabledError, MLDependencyError) as exc:
@@ -281,6 +282,7 @@ async def generate_outfit_recommendations(
                 "season": payload.season,
                 "weather_condition": payload.weather_condition,
                 "temperature_c": payload.temperature_c,
+                "gender_preference": payload.gender_preference,
                 "outfit_type": candidate.get("outfit_type"),
                 "candidate_id": candidate.get("candidate_id"),
                 "rank": candidate.get("rank", idx),
@@ -591,6 +593,10 @@ def save_recommendation_as_outfit(
             Outfit.user_id == current_user.id,
         )
     )
-    assert saved_outfit is not None
+    if saved_outfit is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Saved outfit could not be loaded after commit.",
+        )
     saved_outfit.outfit_items.sort(key=lambda entry: (entry.sort_order, entry.created_at))
     return saved_outfit

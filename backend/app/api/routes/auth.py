@@ -154,6 +154,25 @@ def update_current_user(
                 detail="Email is already registered",
             )
 
+    gender_pref = updates.pop("gender_preference", None)
+    if "style_preferences" in updates:
+        raw_prefs = updates["style_preferences"]
+        if raw_prefs is None and gender_pref is None:
+            updates["style_preferences"] = None
+        else:
+            merged_prefs = dict(raw_prefs) if isinstance(raw_prefs, dict) else {}
+            if gender_pref is not None:
+                merged_prefs["gender_preference"] = gender_pref
+            updates["style_preferences"] = merged_prefs
+    elif gender_pref is not None:
+        existing_prefs = (
+            dict(current_user.style_preferences)
+            if isinstance(current_user.style_preferences, dict)
+            else {}
+        )
+        existing_prefs["gender_preference"] = gender_pref
+        updates["style_preferences"] = existing_prefs
+
     for field, value in updates.items():
         setattr(current_user, field, value)
 

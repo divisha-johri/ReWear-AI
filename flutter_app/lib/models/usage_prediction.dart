@@ -3,26 +3,22 @@ class ItemUsageForecast {
   final String itemName;
   final String? category;
   final double? predictedWears;
-  final double? predictedCostPerWear;
   final String? utilizationTier;
   final double? confidenceScore;
   final String status;
   final String message;
   final int currentWearCount;
-  final double purchasePrice;
 
   const ItemUsageForecast({
     required this.clothingItemId,
     required this.itemName,
     this.category,
     this.predictedWears,
-    this.predictedCostPerWear,
     this.utilizationTier,
     this.confidenceScore,
     this.status = 'ok',
     this.message = '',
     this.currentWearCount = 0,
-    this.purchasePrice = 0.0,
   });
 
   bool get isForecasted =>
@@ -31,8 +27,6 @@ class ItemUsageForecast {
 
 class UsagePrediction {
   final String status;
-  final double currentCostPerWear;
-  final double predictedCostPerWear30Days;
   final int totalWears;
   final int predictedWears;
   final String message;
@@ -41,8 +35,6 @@ class UsagePrediction {
 
   const UsagePrediction({
     required this.status,
-    this.currentCostPerWear = 0.0,
-    this.predictedCostPerWear30Days = 0.0,
     this.totalWears = 0,
     this.predictedWears = 0,
     this.message = '',
@@ -96,9 +88,6 @@ class UsagePrediction {
         final predictedWears = _parseNullableDouble(
           map['predicted_wears'] ?? map['predicted_30d_wears'],
         );
-        final predictedCpw = _parseNullableDouble(
-          map['predicted_cost_per_wear'] ?? map['cpw_inr'],
-        );
         final entryStatus = (map['status'] ?? '').toString().trim();
         final resolvedStatus =
             (entryStatus == 'not_enough_data' || predictedWears == null)
@@ -107,7 +96,6 @@ class UsagePrediction {
 
         final rawItemWears =
             clothingItem?['wear_count'] ?? factors?['observed_logs'];
-        final rawItemPrice = clothingItem?['purchase_price'];
 
         allForecasts.add(
           ItemUsageForecast(
@@ -118,13 +106,11 @@ class UsagePrediction {
                 .toString(),
             category: clothingItem?['category']?.toString(),
             predictedWears: predictedWears,
-            predictedCostPerWear: predictedCpw,
             utilizationTier: map['utilization_tier']?.toString(),
             confidenceScore: _parseNullableDouble(map['confidence_score']),
             status: resolvedStatus,
             message: (factors?['message'] ?? map['message'] ?? '').toString(),
             currentWearCount: _parseInt(rawItemWears),
-            purchasePrice: _parseNullableDouble(rawItemPrice) ?? 0.0,
           ),
         );
       }
@@ -138,7 +124,6 @@ class UsagePrediction {
             itemName: (map['name'] ?? 'Wardrobe Item').toString(),
             category: map['category']?.toString(),
             predictedWears: null,
-            predictedCostPerWear: null,
             status: 'not_enough_data',
             message: (map['message'] ?? 'Log more wears to unlock forecast')
                 .toString(),
@@ -160,18 +145,6 @@ class UsagePrediction {
       );
       final totalWears = userTotalLogs > 0 ? userTotalLogs : summedWearCount;
 
-      final forecastedPurchaseValue = forecasted.fold<double>(
-        0.0,
-        (sum, item) => sum + item.purchasePrice,
-      );
-      final forecastedCurrentWears = forecasted.fold<int>(
-        0,
-        (sum, item) => sum + item.currentWearCount,
-      );
-      final currentCpw = (forecastedPurchaseValue > 0 && forecastedCurrentWears > 0)
-          ? forecastedPurchaseValue / forecastedCurrentWears
-          : 0.0;
-
       final topStatus = (json['status'] ?? '').toString().trim();
       final isInsufficient = forecasted.isEmpty ||
           topStatus == 'insufficient_data' ||
@@ -182,8 +155,6 @@ class UsagePrediction {
             (json['detail'] ?? json['message'] ?? '').toString().trim();
         return UsagePrediction(
           status: 'not_enough_data',
-          currentCostPerWear: currentCpw,
-          predictedCostPerWear30Days: 0.0,
           totalWears: totalWears,
           predictedWears: 0,
           message: detailMsg.isNotEmpty
@@ -198,13 +169,6 @@ class UsagePrediction {
         0.0,
         (sum, item) => sum + (item.predictedWears ?? 0.0),
       );
-      final cpwValues = forecasted
-          .map((item) => item.predictedCostPerWear)
-          .whereType<double>()
-          .toList();
-      final avgPredictedCpw = cpwValues.isNotEmpty
-          ? cpwValues.reduce((a, b) => a + b) / cpwValues.length
-          : 0.0;
 
       final detailMsg = (json['detail'] ?? json['message'] ?? '').toString().trim();
       final resolvedMsg = detailMsg.isNotEmpty
@@ -214,8 +178,6 @@ class UsagePrediction {
 
       return UsagePrediction(
         status: 'ready',
-        currentCostPerWear: currentCpw,
-        predictedCostPerWear30Days: avgPredictedCpw,
         totalWears: totalWears,
         predictedWears: totalPredictedWears.round(),
         message: resolvedMsg,
@@ -224,15 +186,6 @@ class UsagePrediction {
       );
     }
 
-    final rawCurrentCpw =
-        json['current_cost_per_wear'] ??
-        json['currentCPW'] ??
-        json['currentCostPerWear'];
-    final rawPredictedCpw =
-        json['predicted_cost_per_wear_30_days'] ??
-        json['predicted_cost_per_wear'] ??
-        json['predictedCPW'] ??
-        json['predictedCostPerWear30Days'];
     final rawTotalWears = json['total_wears'] ?? json['totalWears'];
     final rawPredictedWears = json['predicted_wears'] ?? json['predictedWears'];
 
@@ -247,8 +200,6 @@ class UsagePrediction {
 
     return UsagePrediction(
       status: resolvedStatus,
-      currentCostPerWear: _parseNullableDouble(rawCurrentCpw) ?? 0.0,
-      predictedCostPerWear30Days: _parseNullableDouble(rawPredictedCpw) ?? 0.0,
       totalWears: _parseInt(rawTotalWears),
       predictedWears: parsedPredictedWears ?? 0,
       message: (json['message'] ?? '').toString(),
@@ -258,8 +209,6 @@ class UsagePrediction {
   Map<String, dynamic> toJson() {
     return {
       'status': status,
-      'current_cost_per_wear': currentCostPerWear,
-      'predicted_cost_per_wear_30_days': predictedCostPerWear30Days,
       'total_wears': totalWears,
       'predicted_wears': predictedWears,
       'message': message,

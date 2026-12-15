@@ -1,12 +1,27 @@
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from app.schemas._validators import reject_null
 
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+GenderPreference = Literal["male", "female", "unisex"]
+
+
+def normalize_gender_preference_value(value: object) -> object:
+    """Normalize gender preference aliases to male, female, or unisex."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().lower().replace("-", "_").replace(" ", "_")
+        if not cleaned:
+            return None
+        if cleaned == "prefer_not_to_say":
+            return "unisex"
+        return cleaned
+    return value
 
 
 def normalize_email_value(value: object) -> object:
@@ -55,6 +70,7 @@ class UserProfileUpdate(BaseModel):
     full_name: str | None = Field(default=None, max_length=120)
     style_preferences: dict[str, Any] | None = None
     climate_zone: str | None = Field(default=None, max_length=100)
+    gender_preference: GenderPreference | None = None
 
     @field_validator("email", mode="before")
     @classmethod
@@ -67,6 +83,11 @@ class UserProfileUpdate(BaseModel):
     def _strip_optional_fields(cls, value: object) -> object:
         return strip_optional_text(value)
 
+    @field_validator("gender_preference", mode="before")
+    @classmethod
+    def _normalize_gender_preference(cls, value: object) -> object:
+        return normalize_gender_preference_value(value)
+
 
 class UserRead(UserBase):
     """Schema returned for a User record."""
@@ -74,5 +95,18 @@ class UserRead(UserBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    gender_preference: GenderPreference | None = None
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def _populate_gender_preference(self) -> "UserRead":
+        if self.gender_preference is None and isinstance(self.style_preferences, dict):
+            raw = (
+                self.style_preferences.get("gender_preference")
+                or self.style_preferences.get("gender")
+            )
+            normalized = normalize_gender_preference_value(raw)
+            if normalized in {"male", "female", "unisex"}:
+                self.gender_preference = normalized  # type: ignore[assignment]
+        return self

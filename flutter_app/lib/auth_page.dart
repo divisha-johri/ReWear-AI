@@ -181,7 +181,7 @@ class _AuthPageState extends State<AuthPage> {
                         const SizedBox(height: 6),
                         Text(
                           _isSignUp
-                              ? 'Create an account to sync your digital wardrobe, outfits, and sustainability insights.'
+                              ? 'Create an account to sync your digital wardrobe, outfits, and AI styling insights.'
                               : 'Sign in to sync your digital wardrobe and wear logs with the ReWear cloud.',
                           style: const TextStyle(
                             color: Colors.white70,

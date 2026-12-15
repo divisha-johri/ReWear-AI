@@ -116,11 +116,21 @@ void main() {
         findsOneWidget,
       );
 
-      // Select Olive color swatch and save changes.
-      final oliveChip = find.widgetWithText(ChoiceChip, 'Olive');
-      await tester.ensureVisible(oliveChip);
-      await tester.tap(oliveChip);
+      // Select Olive color via override dropdown, pick Work occasion, and save changes.
+      final workChip = find.widgetWithText(FilterChip, 'Work');
+      await tester.ensureVisible(workChip);
+      await tester.tap(workChip);
       await tester.pump();
+
+      final colorDropdown = find.widgetWithText(
+        DropdownButtonFormField<String>,
+        'Primary Color (auto-detected / optional override)',
+      );
+      await tester.ensureVisible(colorDropdown);
+      await tester.tap(colorDropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Olive').last);
+      await tester.pumpAndSettle();
 
       final saveBtn = find.widgetWithText(ElevatedButton, 'Save Changes');
       await tester.ensureVisible(saveBtn);
@@ -128,8 +138,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(updatedIndex, 1);
+      expect(updatedPayload?['category'], 'jacket');
       expect(updatedPayload?['color'], 'Olive');
-      expect(updatedPayload?['dominantHexCode'], '#4F6D4A');
+      expect(updatedPayload?['attributes']['occasions'], contains('work'));
     });
   });
 }

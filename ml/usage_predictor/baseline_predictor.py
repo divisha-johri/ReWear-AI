@@ -192,8 +192,6 @@ def _insufficient_data_record(
         "status": "not_enough_data",
         "message": f"Not enough data yet ({reason})",
         "predicted_30d_wears": None,
-        "cpw_inr": None,
-        "currency": "INR",
         "utilization_tier": "not_enough_data",
         "is_underused": None,
         "confidence_score": 0.0,
@@ -342,11 +340,6 @@ def predict_item_usage(
         predicted_wears = round(max(0.0, predicted_wears), 2)
         utilization_tier, is_underused = _classify_utilization(predicted_wears, tier_cfg)
 
-        purchase_price = item.get("purchase_price")
-        cpw_inr: float | None = None
-        if purchase_price is not None and (observed_logs + predicted_wears) > 0:
-            cpw_inr = round(float(purchase_price) / (observed_logs + predicted_wears), 2)
-
         confidence = min(
             0.95,
             0.35
@@ -363,8 +356,6 @@ def predict_item_usage(
                 "status": "ok",
                 "message": "Forecast computed from verified historical wear logs.",
                 "predicted_30d_wears": predicted_wears,
-                "cpw_inr": cpw_inr,
-                "currency": "INR",
                 "utilization_tier": utilization_tier,
                 "is_underused": is_underused,
                 "confidence_score": round(confidence, 4),
@@ -424,11 +415,10 @@ def _print_user_report(label: str, user_id: str, cutoff_time: str) -> None:
     )
     for row in result["predictions"]:
         if row["status"] == "ok":
-            cpw_str = f"₹{row['cpw_inr']:.2f}" if row["cpw_inr"] is not None else "n/a"
             print(
                 f"  [OK]   {row['name']:28s} | logs={row['observed_logs']:2d} "
                 f"| span={row['log_span_days']:5.1f}d | pred_30d={row['predicted_30d_wears']:5.2f} "
-                f"| tier={row['utilization_tier']:9s} | cpw={cpw_str:>8s} | conf={row['confidence_score']:.2f}"
+                f"| tier={row['utilization_tier']:9s} | conf={row['confidence_score']:.2f}"
             )
         else:
             print(

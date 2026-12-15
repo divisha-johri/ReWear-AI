@@ -360,3 +360,59 @@ def test_vision_service_end_to_end_fastapi_schema_compatibility() -> None:
     assert validated_unique.verdict == "unique"
     assert validated_unique.redundancy_score == pytest.approx(0.0)
     assert validated_unique.matching_item_ids == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Recommender gender, occasion, None guards & compatibility calibration
+# ---------------------------------------------------------------------------
+
+
+def test_gender_filtering_occasion_scoring_and_none_guards() -> None:
+    from ml.recommender.candidate_gen import generate_candidate_outfits
+    from ml.recommender.scorer import score_candidates
+    from ml.service import recommend_outfits_from_records, score_purchase_compatibility
+
+    wardrobe = [
+        {"id": "shirt-1", "name": "Oxford Shirt", "category": "shirt", "color": "white", "season": "all_season", "attributes": {"occasions": None}},
+        {"id": "jeans-1", "name": "Slim Jeans", "category": "jeans", "color": "blue", "season": "all_season", "attributes": None},
+        {"id": "dress-1", "name": "Floral Dress", "category": "dress", "color": "red", "season": "summer", "attributes": {"occasions": ["party", "date"]}},
+        {"id": "skirt-1", "name": "Pleated Skirt", "category": "skirt", "color": "beige", "season": "summer"},
+    ]
+
+    male_recs = recommend_outfits_from_records(
+        wardrobe,
+        [],
+        user={"id": "u1", "style_preferences": {"preferred_colors": None}},
+        occasion="college",
+        weather_condition="cold",
+        gender_preference="male",
+        top_k=5,
+    )
+    assert len(male_recs) >= 1
+    for rec in male_recs:
+        rec_ids = set(rec["item_ids"])
+        assert "dress-1" not in rec_ids
+        assert "skirt-1" not in rec_ids
+
+    # None guards inside score_candidates should never raise TypeError
+    cands = generate_candidate_outfits(wardrobe[:2])
+    scored = score_candidates(
+        cands,
+        occasion="ethnic",
+        weather_condition="hot",
+        user={"style_preferences": {"preferred_colors": None}},
+        wear_logs=None,
+    )
+    assert len(scored) == len(cands)
+    assert all(0.0 <= s["score"] <= 1.0 for s in scored)
+
+    # Zero-wear purchase check score does not inflate to 1.0 artificially
+    compat = score_purchase_compatibility(
+        {"id": "cand", "name": "White Tee", "category": "T-shirt", "color": "white", "season": "summer"},
+        wardrobe[:2],
+        wear_logs=[],
+        occasion="college",
+        weather_condition="hot",
+    )
+    assert 0.0 < compat["compatibility_score"] < 1.0
+    assert compat["top_matching_outfits"][0]["weights"]["U"] == pytest.approx(0.0)

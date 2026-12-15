@@ -10,7 +10,6 @@ import 'package:flutter_app/main.dart';
 import 'package:flutter_app/models/clothing_item.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
-import 'package:flutter_app/sustainability_dashboard_page.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
 
 void main() {
@@ -32,18 +31,27 @@ void main() {
       await tester.tap(find.text("Log Today's Wear"));
       await tester.pumpAndSettle();
       expect(find.text('Daily Wear Log'), findsOneWidget);
-      await tester.pageBack();
+      await tester.tap(find.text('Home'));
       await tester.pumpAndSettle();
 
-      // Switch across all NavigationBar tabs
+      // Switch across primary NavigationBar tabs
       await tester.tap(find.text('Wardrobe'));
       await tester.pumpAndSettle();
       expect(find.text('0 Clothing Items'), findsOneWidget);
 
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
+      expect(find.text("Let's personalize your style"), findsOneWidget);
+      await tester.tap(find.text('Prefer not to say'));
+      await tester.pump();
+      final continueBtn = find.widgetWithText(ElevatedButton, 'Continue');
+      await tester.ensureVisible(continueBtn);
+      await tester.tap(continueBtn);
+      await tester.pumpAndSettle();
       expect(find.text('Discover Your Style'), findsOneWidget);
 
+      await tester.tap(find.text('Home'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Profile'));
       await tester.pumpAndSettle();
       expect(find.text('Mock API Mode'), findsOneWidget);
@@ -91,7 +99,7 @@ void main() {
         'Khaki Chinos',
       );
       await tester.enterText(
-        find.widgetWithText(TextField, 'Price (₹)'),
+        find.widgetWithText(TextField, 'Price (optional)'),
         '1800',
       );
       final saveBtn = find.widgetWithText(ElevatedButton, 'Save Clothing Item');
@@ -146,6 +154,10 @@ void main() {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
+      await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
           {
@@ -169,7 +181,17 @@ void main() {
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byIcon(Icons.favorite_border).first);
+      final discoverScroll = find.descendant(
+        of: find.byType(DiscoverPage),
+        matching: find.byType(Scrollable),
+      ).first;
+      final favBtn = find.byIcon(Icons.favorite_border).first;
+      await tester.scrollUntilVisible(
+        favBtn,
+        300,
+        scrollable: discoverScroll,
+      );
+      await tester.tap(favBtn);
       await tester.pumpAndSettle();
       expect(await LocalWardrobeStorage.loadFavoriteOutfits(), isNotEmpty);
 
@@ -184,52 +206,7 @@ void main() {
       expect(find.byIcon(Icons.favorite), findsWidgets);
     });
 
-    testWidgets('Sustainability Dashboard calculates exact CPW, reuse %, and unused alert', (tester) async {
-      await tester.binding.setSurfaceSize(const Size(412, 915));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final prefs = await SharedPreferences.getInstance();
-
-      await prefs.setString(
-        LocalWardrobeStorage.wardrobeKey,
-        jsonEncode([
-          {
-            'id': 's-1',
-            'name': 'Linen Blazer',
-            'category': 'Outerwear',
-            'price': 2000,
-            'wearCount': 2,
-          },
-          {
-            'id': 's-2',
-            'name': 'Unworn Scarf',
-            'category': 'Accessories',
-            'price': 500,
-            'wearCount': 0,
-          },
-        ]),
-      );
-      await prefs.setStringList(LocalWardrobeStorage.dailyWearKey(), ['s-1']);
-
-      await tester.pumpWidget(
-        const MaterialApp(home: SustainabilityDashboardPage()),
-      );
-      await tester.pumpAndSettle();
-
-      // 1 of 2 items worn -> 50.0% reuse, ₹2500 / 2 wears -> ₹1250.00 CPW
-      expect(find.text('50.0%'), findsOneWidget);
-      expect(find.text('₹1250.00'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('Unused clothing alert'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      expect(find.text('Unused clothing alert'), findsOneWidget);
-      expect(find.textContaining('Unworn Scarf'), findsWidgets);
-    });
-
-    testWidgets('Purchase Check and Virtual Try-On handle missing backend gracefully', (tester) async {
+    testWidgets('Purchase Check surfaces real API errors without mock scores and Virtual Try-On keeps validation guard', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -240,7 +217,7 @@ void main() {
           {
             'id': 'pc-1',
             'name': 'Cotton Shirt',
-            'category': 'Tops',
+            'category': 'shirt',
             'price': 1000,
             'wearCount': 2,
           },
@@ -250,7 +227,13 @@ void main() {
       final api = ApiClient(
         useMock: false,
         authToken: 'tok',
-        client: MockClient((_) async => http.Response('{}', 501)),
+        purchaseCheckEndpoint: '/purchase-checks',
+        client: MockClient(
+          (_) async => http.Response(
+            jsonEncode({'detail': 'Purchase-check ML service unavailable'}),
+            503,
+          ),
+        ),
       );
       addTearDown(api.dispose);
 
@@ -274,8 +257,8 @@ void main() {
       await tester.tap(analyseBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Your Purchase Analysis'), findsOneWidget);
-      expect(find.textContaining('Local Wardrobe Fallback'), findsOneWidget);
+      expect(find.text('Your Purchase Analysis'), findsNothing);
+      expect(find.textContaining('Purchase-check ML service unavailable'), findsWidgets);
 
       // Dismiss SnackBar before switching screens.
       await tester.pumpWidget(const SizedBox.shrink());

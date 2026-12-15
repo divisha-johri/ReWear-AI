@@ -24,9 +24,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from ml.recommender.candidate_gen import (  # noqa: E402
     generate_candidate_outfits,
+    normalize_gender_preference,
     normalize_mvp_category,
 )
 from ml.recommender.scorer import score_candidates  # noqa: E402
+from ml.synthetic_data.generate_synthetic_data import (  # noqa: E402
+    generate_synthetic_dataset,
+)
 from ml.usage_predictor.baseline_predictor import (  # noqa: E402
     HistoryGuardConfig,
     UtilizationThresholds,
@@ -34,6 +38,7 @@ from ml.usage_predictor.baseline_predictor import (  # noqa: E402
 )
 from ml.usage_predictor.ml_predictor import (  # noqa: E402
     RegressorProtocol,
+    SyntheticUserDataset,
     build_models,
     build_rolling_training_set,
     load_all_synthetic_users,
@@ -71,12 +76,12 @@ def _to_str_id(value: Any) -> str | None:
     return text if text else None
 
 
-def _to_float_price(value: Any, default: float = 0.0) -> float:
-    """Convert Decimal/int/float/numeric string price to float."""
+def _to_float_price(value: Any, default: float | None = None) -> float | None:
+    """Convert Decimal/int/float/numeric string price to float, or None when absent."""
     if value is None:
         return default
     if isinstance(value, Decimal):
-        return round(float(value), 2)
+        return round(max(0.0, float(value)), 2)
     try:
         parsed = float(value)
     except (TypeError, ValueError):
@@ -155,17 +160,21 @@ def _normalize_color(
 
 
 def _normalize_season(raw_season: Any) -> str | None:
-    """Normalize backend season or season_tags list into a single season string."""
+    """Normalize backend season or season_tags list into a canonical season string."""
     if raw_season is None:
         return None
     if isinstance(raw_season, (list, tuple, set)):
-        cleaned = [str(s).strip().lower() for s in raw_season if str(s).strip()]
+        cleaned = [
+            str(s).strip().lower().replace("-", "_").replace(" ", "_")
+            for s in raw_season
+            if str(s).strip()
+        ]
         if not cleaned:
             return None
         if "all_season" in cleaned or len(cleaned) > 1:
             return "all_season"
         return cleaned[0]
-    text = str(raw_season).strip()
+    text = str(raw_season).strip().lower().replace("-", "_").replace(" ", "_")
     return text if text else None
 
 
@@ -226,7 +235,8 @@ def normalize_clothing_item(
     price_raw = raw.get("purchase_price")
     if price_raw is None:
         price_raw = raw.get("price_inr")
-    price_inr = _to_float_price(price_raw, default=0.0)
+    purchase_price = _to_float_price(price_raw, default=None)
+    price_inr = purchase_price if purchase_price is not None else 0.0
 
     raw_color = raw.get("color") if raw.get("color") is not None else raw.get("primary_color")
     palette_names = (
@@ -249,7 +259,7 @@ def normalize_clothing_item(
         ),
         "material": raw.get("material"),
         "image_url": raw.get("image_url"),
-        "purchase_price": price_inr,
+        "purchase_price": purchase_price,
         "price_inr": price_inr,
         "currency": str(raw.get("currency") or "INR"),
         "purchase_date": _to_iso_date(raw.get("purchase_date")),
@@ -369,10 +379,40 @@ def _restore_live_provenance_in_outfit(outfit: dict[str, Any]) -> dict[str, Any]
     return restored
 
 
+def _load_or_generate_synthetic_datasets() -> list[SyntheticUserDataset]:
+    """Load synthetic dataset from disk when available, else generate in memory."""
+    try:
+        return load_all_synthetic_users()
+    except FileNotFoundError:
+        payload = generate_synthetic_dataset(seed=42)
+        users = [
+            user for user in payload.get("users", []) if user.get("is_synthetic") is True
+        ]
+        all_items = [
+            item
+            for item in payload.get("clothing_items", [])
+            if item.get("is_synthetic") is True and not item.get("is_archived", False)
+        ]
+        all_logs = [
+            log for log in payload.get("wear_logs", []) if log.get("is_synthetic") is True
+        ]
+        datasets: list[SyntheticUserDataset] = []
+        for user in users:
+            uid = str(user["id"])
+            datasets.append(
+                SyntheticUserDataset(
+                    user=user,
+                    clothing_items=[it for it in all_items if str(it.get("user_id")) == uid],
+                    wear_logs=[lg for lg in all_logs if str(lg.get("user_id")) == uid],
+                )
+            )
+        return datasets
+
+
 @functools.lru_cache(maxsize=1)
 def _get_bootstrap_ml_model() -> RegressorProtocol:
     """Train and cache a RandomForestRegressor on synthetic rolling history as cold-start prior."""
-    datasets = load_all_synthetic_users()
+    datasets = _load_or_generate_synthetic_datasets()
     X_train, y_train = build_rolling_training_set(
         datasets,
         snapshot_cutoffs=(
@@ -444,6 +484,7 @@ def recommend_outfits_from_records(
     season: str | None = None,
     weather_condition: str | None = None,
     temperature_c: float | None = None,
+    gender_preference: str | None = None,
     top_k: int = 3,
     reference_time: datetime | str | None = None,
     weights: Mapping[str, float] | None = None,
@@ -455,6 +496,12 @@ def recommend_outfits_from_records(
 
     norm_user = normalize_user_record(user)
     default_user_id = norm_user["id"] if norm_user else None
+    user_prefs = (norm_user or {}).get("style_preferences") or {}
+    effective_gender = normalize_gender_preference(
+        gender_preference
+        if gender_preference is not None
+        else user_prefs.get("gender_preference") or user_prefs.get("gender")
+    )
 
     norm_items = [
         normalized
@@ -481,7 +528,11 @@ def recommend_outfits_from_records(
     engine_items = _as_engine_copies(norm_items)
     engine_logs = _as_engine_copies(norm_logs)
 
-    candidates = generate_candidate_outfits(engine_items, max_candidates=200)
+    candidates = generate_candidate_outfits(
+        engine_items,
+        max_candidates=200,
+        gender_preference=effective_gender,
+    )
     if not candidates:
         return []
 
@@ -512,7 +563,7 @@ def predict_usage_from_records(
     guard: HistoryGuardConfig | None = None,
     thresholds: UtilizationThresholds | None = None,
 ) -> dict[str, Any]:
-    """Predict 30-day item usage and INR CPW from backend-like records."""
+    """Predict 30-day item usage from backend-like records."""
     normalized_mode = mode.strip().lower()
     if normalized_mode not in {"ml", "baseline"}:
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'ml' or 'baseline'.")
@@ -748,6 +799,20 @@ def score_purchase_compatibility(
     engine_wardrobe = _as_engine_copies([norm_candidate, *norm_wardrobe])
     engine_logs = _as_engine_copies(norm_logs) if norm_logs is not None else None
 
+    compat_weights = (
+        {
+            "C": 0.40,
+            "O": 0.25,
+            "W": 0.20,
+            "P": 0.15,
+            "U": 0.0,
+        }
+        if weights is None
+        else {**dict(weights), "U": 0.0}
+    )
+    if sum(v for k, v in compat_weights.items() if k in {"C", "O", "W", "P"}) <= 0:
+        compat_weights = {"C": 0.40, "O": 0.25, "W": 0.20, "P": 0.15, "U": 0.0}
+
     ranked = score_candidates(
         matching_candidates,
         user=norm_user,
@@ -758,7 +823,7 @@ def score_purchase_compatibility(
         weather_condition=weather_condition,
         temperature_c=temperature_c,
         reference_time=reference_time,
-        weights=weights,
+        weights=compat_weights,
     )
 
     top_matches = [_restore_live_provenance_in_outfit(entry) for entry in ranked[:top_k]]

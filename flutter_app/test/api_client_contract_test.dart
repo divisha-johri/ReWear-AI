@@ -289,10 +289,17 @@ void main() {
       final util = await api.getWardrobeUtilization();
       expect(util.utilizationPercentage, 70.0);
 
-      // Pending ML routes do not call unconfirmed URLs and fall back safely.
+      // Pending ML routes throw 501 unless fallbackOnMissingRoute is true.
       final recs = await api.getRecommendations();
       expect(recs, isEmpty);
-      final check = await api.checkPurchase(name: 'Test Tee');
+      await expectLater(
+        () => api.checkPurchase(name: 'Test Tee'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 501)),
+      );
+      final check = await api.checkPurchase(
+        name: 'Test Tee',
+        fallbackOnMissingRoute: true,
+      );
       expect(check.verdict, 'Consider Buying');
 
       // Straightforward runtime switch between live and mock modes.
@@ -519,7 +526,7 @@ void main() {
       expect(recs.first.id, 'rec-1');
       expect(recs.first.clothingItemIds, ['item-1', 'item-2']);
       expect(recs.first.description, 'Recommended for casual wear.');
-      expect(recs.first.compatibilityScore, closeTo(0.89, 0.001));
+      expect(recs.first.compatibilityScore, closeTo(89.0, 0.01));
       expect(recs.first.occasion, 'casual');
       expect(jsonDecode(recBody!)['occasion'], 'casual');
       expect(jsonDecode(recBody!)['weather_condition'], 'hot');
@@ -528,8 +535,6 @@ void main() {
       expect(prediction.hasEnoughData, isTrue);
       expect(prediction.totalWears, 10);
       expect(prediction.predictedWears, 8);
-      expect(prediction.currentCostPerWear, closeTo(300.0, 0.01));
-      expect(prediction.predictedCostPerWear30Days, closeTo(200.0, 0.01));
       expect(prediction.itemForecasts.length, 3);
       expect(prediction.insufficientDataCount, 1);
       expect(jsonDecode(usageBody!)['mode'], 'ml');

@@ -9,9 +9,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_app/daily_wear_page.dart';
 import 'package:flutter_app/main.dart';
+import 'package:flutter_app/models/style_preference.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
-import 'package:flutter_app/sustainability_dashboard_page.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
 import 'package:flutter_app/widgets/garment_image.dart';
 
@@ -133,6 +133,7 @@ void main() {
               clothes: clothes,
               apiClient: api,
               isAuthenticated: true,
+              genderPreference: StyleGenderPreference.preferNotToSay,
               onReused: (ids, {occasion, weatherCondition}) async {
                 loggedOccasion = occasion;
               },
@@ -172,85 +173,8 @@ void main() {
     });
   });
 
-  group('SustainabilityDashboardPage & PurchaseCheckPage', () {
-    testWidgets('SustainabilityDashboardPage displays backend utilization and 30-Day Usage Forecast', (tester) async {
-      await tester.binding.setSurfaceSize(const Size(412, 915));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final mockHttp = MockClient((request) async {
-        if (request.url.path == '/analytics/overview') {
-          return http.Response(
-            jsonEncode({
-              'total_wardrobe_items': 5,
-              'total_outfits': 2,
-              'total_wear_logs': 14,
-            }),
-            200,
-          );
-        }
-        if (request.url.path == '/analytics/wardrobe-utilization') {
-          return http.Response(
-            jsonEncode({
-              'total_items': 5,
-              'worn_items': 4,
-              'unworn_items': 1,
-              'utilization_percentage': 80.0,
-            }),
-            200,
-          );
-        }
-        if (request.url.path == '/usage-predictions') {
-          return http.Response(
-            jsonEncode({
-              'status': 'ready',
-              'current_cost_per_wear': 150,
-              'predicted_cost_per_wear_30_days': 95,
-              'total_wears': 14,
-              'predicted_wears': 22,
-              'message': 'Projected reuse trend is improving.',
-            }),
-            200,
-          );
-        }
-        return http.Response('{}', 404);
-      });
-
-      final api = ApiClient(
-        useMock: false,
-        authToken: 'tok',
-        usagePredictionEndpoint: '/usage-predictions',
-        client: mockHttp,
-      );
-      addTearDown(api.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SustainabilityDashboardPage(
-            apiClient: api,
-            isAuthenticated: true,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      final scrollable = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text('30-Day Usage Forecast'),
-        200,
-        scrollable: scrollable,
-      );
-      expect(find.text('30-Day Usage Forecast'), findsOneWidget);
-      expect(find.text('Projected reuse trend is improving.'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('80.0%'),
-        200,
-        scrollable: scrollable,
-      );
-      expect(find.text('80.0%'), findsOneWidget);
-    });
-
-    testWidgets('PurchaseCheckPage renders metadata inputs cleanly on mobile viewport', (tester) async {
+  group('PurchaseCheckPage & Analytics Integration', () {
+    testWidgets('PurchaseCheckPage renders metadata inputs and Occasion selector on mobile viewport', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -306,6 +230,10 @@ void main() {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
+        LocalWardrobeStorage.genderPreferenceKey,
+        'prefer_not_to_say',
+      );
+      await prefs.setString(
         LocalWardrobeStorage.wardrobeKey,
         jsonEncode([
           {
@@ -332,8 +260,16 @@ void main() {
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
 
+      final discoverScroll = find.descendant(
+        of: find.byType(DiscoverPage),
+        matching: find.byType(Scrollable),
+      ).first;
       final markOutfitBtn = find.text('Mark Outfit as Worn').first;
-      await tester.ensureVisible(markOutfitBtn);
+      await tester.scrollUntilVisible(
+        markOutfitBtn,
+        300,
+        scrollable: discoverScroll,
+      );
       await tester.tap(markOutfitBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -342,6 +278,11 @@ void main() {
       expect(await LocalWardrobeStorage.loadReusedItemsCount(), 2);
 
       // Tapping again same day should not double-increment and should warn user.
+      await tester.scrollUntilVisible(
+        markOutfitBtn,
+        300,
+        scrollable: discoverScroll,
+      );
       await tester.tap(markOutfitBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -351,46 +292,6 @@ void main() {
         findsOneWidget,
       );
       expect(await LocalWardrobeStorage.loadReusedItemsCount(), 2);
-    });
-
-    testWidgets('SustainabilityDashboardPage works offline without backend', (tester) async {
-      await tester.binding.setSurfaceSize(const Size(412, 915));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        LocalWardrobeStorage.wardrobeKey,
-        jsonEncode([
-          {
-            'id': 'offline-1',
-            'name': 'Kurta',
-            'category': 'Tops',
-            'price': 900,
-            'wearCount': 3,
-          },
-        ]),
-      );
-
-      await tester.pumpWidget(
-        const MaterialApp(home: SustainabilityDashboardPage()),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('Your Fashion Footprint'), findsOneWidget);
-      final scrollable = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text('30-Day Usage Forecast'),
-        200,
-        scrollable: scrollable,
-      );
-      expect(find.text('30-Day Usage Forecast'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.textContaining('1 items • 3 wears'),
-        200,
-        scrollable: scrollable,
-      );
-      expect(find.textContaining('1 items • 3 wears'), findsOneWidget);
     });
 
     testWidgets('DiscoverPage shows rule-based label and recommendation reason', (tester) async {
@@ -415,6 +316,7 @@ void main() {
                   'wearCount': 2,
                 },
               ],
+              genderPreference: StyleGenderPreference.preferNotToSay,
               onReused: (_, {occasion, weatherCondition}) async {},
             ),
           ),
@@ -454,7 +356,7 @@ void main() {
       expect(find.text('Request Virtual Try-On'), findsOneWidget);
     });
 
-    testWidgets('HomePage displays live stats and Sustainability Dashboard navigation', (tester) async {
+    testWidgets('HomePage displays live stats and wardrobe category breakdown', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -465,7 +367,7 @@ void main() {
           {
             'id': 'h-1',
             'name': 'Linen Shirt',
-            'category': 'Tops',
+            'category': 'shirt',
             'price': 1000,
             'wearCount': 2,
           },
@@ -478,13 +380,7 @@ void main() {
       expect(find.text('Wardrobe Used'), findsOneWidget);
       expect(find.text('100%'), findsOneWidget);
       expect(find.textContaining('Least-worn pick: Linen Shirt'), findsOneWidget);
-
-      final dashBtn = find.text('Sustainability Dashboard');
-      await tester.ensureVisible(dashBtn);
-      await tester.tap(dashBtn);
-      await tester.pumpAndSettle();
-
-      expect(find.text('Your Fashion Footprint'), findsOneWidget);
+      expect(find.text('Tops: 1'), findsOneWidget);
     });
 
     testWidgets('DiscoverPage calls POST /recommendations/outfits and renders AI Smart Rewear cards', (tester) async {
@@ -535,18 +431,19 @@ void main() {
                 {
                   'id': 'uuid-top-1',
                   'name': 'Cotton Tee',
-                  'category': 'Tops',
+                  'category': 'T-shirt',
                   'wearCount': 1,
                 },
                 {
                   'id': 'uuid-bottom-1',
                   'name': 'Chinos',
-                  'category': 'Bottoms',
+                  'category': 'trousers',
                   'wearCount': 2,
                 },
               ],
               apiClient: api,
               isAuthenticated: true,
+              genderPreference: StyleGenderPreference.male,
               onReused: (_, {occasion, weatherCondition}) async {},
             ),
           ),
@@ -555,8 +452,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(calls, contains('POST /recommendations/outfits'));
-      expect(find.text('AI Smart Rewear'), findsOneWidget);
-      expect(find.textContaining('Casual Outfit #1 • 91% match'), findsOneWidget);
+      expect(find.text('Top 3 Outfit Recommendations'), findsOneWidget);
+      expect(find.text('Casual Outfit #1'), findsOneWidget);
+      expect(find.text('91% Match'), findsOneWidget);
       expect(
         find.text('ML matched cotton tee and chinos for casual wear.'),
         findsOneWidget,

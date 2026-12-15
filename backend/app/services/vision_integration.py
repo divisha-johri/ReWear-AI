@@ -11,7 +11,7 @@ from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
-from app.core.config import Settings, get_settings
+from app.core.config import SUPPORTED_VISION_BACKBONES, Settings, get_settings
 from app.services.ml_integration import MLIntegrationError
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -49,10 +49,16 @@ def _ensure_repo_root_on_path() -> None:
 def resolve_checkpoint_path(
     checkpoint_path: str | Path | None,
     *,
+    backbone: str | None = None,
     settings: Settings | None = None,
 ) -> Path:
     """Resolve and verify an explicit or configured classifier checkpoint file."""
     resolved_settings = settings or get_settings()
+    canonical_backbone: str | None = None
+    if backbone is not None:
+        normalized_backbone = backbone.strip().lower().replace("-", "_")
+        canonical_backbone = SUPPORTED_VISION_BACKBONES.get(normalized_backbone, normalized_backbone)
+
     raw_path = checkpoint_path if checkpoint_path is not None else resolved_settings.VISION_CHECKPOINT_PATH
     if raw_path is None or not str(raw_path).strip():
         raise VisionCheckpointError(
@@ -63,6 +69,22 @@ def resolve_checkpoint_path(
     candidate = Path(str(raw_path).strip())
     if not candidate.is_absolute():
         candidate = _REPO_ROOT / candidate
+
+    if checkpoint_path is None and canonical_backbone is not None:
+        other_backbones = {"mobilenet_v3_large", "resnet50"} - {canonical_backbone}
+        if any(other in candidate.stem.lower() for other in other_backbones):
+            sibling = candidate.with_name(f"{canonical_backbone}.pth")
+            repo_default = _REPO_ROOT / "ml" / "weights" / f"{canonical_backbone}.pth"
+            if sibling.is_file():
+                candidate = sibling
+            elif repo_default.is_file():
+                candidate = repo_default
+            else:
+                raise VisionCheckpointError(
+                    f"Configured checkpoint '{candidate.name}' does not match requested "
+                    f"backbone '{canonical_backbone}', and '{sibling}' was not found."
+                )
+
     resolved_path = candidate.resolve()
     if not resolved_path.is_file():
         raise VisionCheckpointError(
@@ -159,7 +181,11 @@ def _prepare_classifier_options(
     resolved_checkpoint: str | None = None
     if require_checkpoint or checkpoint_path is not None or settings.VISION_CHECKPOINT_PATH:
         resolved_checkpoint = str(
-            resolve_checkpoint_path(checkpoint_path, settings=settings)
+            resolve_checkpoint_path(
+                checkpoint_path,
+                backbone=effective_backbone,
+                settings=settings,
+            )
         )
     return effective_backbone, resolved_checkpoint, effective_pretrained
 

@@ -23,6 +23,14 @@ class OutfitRecommendation {
     this.items = const [],
   });
 
+  int get compatibilityPercent {
+    if (compatibilityScore <= 0) return 0;
+    final scaled = compatibilityScore <= 1.0
+        ? compatibilityScore * 100.0
+        : compatibilityScore;
+    return scaled.round().clamp(0, 100);
+  }
+
   factory OutfitRecommendation.fromJson(Map<String, dynamic> json) {
     final contextMap = json['context'] is Map
         ? Map<String, dynamic>.from(json['context'] as Map)
@@ -42,9 +50,12 @@ class OutfitRecommendation {
         : parsedItems.map((item) => item.id).where((id) => id.isNotEmpty).toList();
 
     final rawScore = json['compatibility_score'] ?? json['confidence_score'];
-    final score = rawScore is num
+    final parsedScore = rawScore is num
         ? rawScore.toDouble()
         : double.tryParse(rawScore?.toString() ?? '') ?? 0.0;
+    final score = parsedScore <= 1.0 && parsedScore > 0.0
+        ? parsedScore * 100.0
+        : parsedScore;
 
     return OutfitRecommendation(
       id: (json['id'] ?? '').toString(),

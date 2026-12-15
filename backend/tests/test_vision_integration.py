@@ -933,3 +933,83 @@ class WardrobeVisionApiAndEmbeddingTests(unittest.TestCase):
         self.assertIn("/wardrobe/items/{item_id}/embedding", spec["paths"])
         status_schema = spec["components"]["schemas"]["ClothingItemEmbeddingStatusResponse"]
         self.assertNotIn("embedding", status_schema["properties"])
+
+    def test_analyze_preview_and_resnet50_checkpoint_and_patch_vision_sync(self) -> None:
+        from pathlib import Path
+        from app.services.vision_integration import resolve_checkpoint_path
+
+        # 1. Explicit resnet50 backbone switches off mobilenet_v3_large.pth to resnet50.pth when present
+        os.environ["VISION_ENABLED"] = "true"
+        os.environ["VISION_CHECKPOINT_PATH"] = "ml/weights/mobilenet_v3_large.pth"
+        get_settings.cache_clear()
+        mobilenet_resolved = resolve_checkpoint_path(None, backbone="mobilenet_v3_large")
+        self.assertEqual(Path(mobilenet_resolved).name, "mobilenet_v3_large.pth")
+        if (Path(mobilenet_resolved).parent / "resnet50.pth").is_file():
+            resnet_resolved = resolve_checkpoint_path(None, backbone="resnet50")
+            self.assertEqual(Path(resnet_resolved).name, "resnet50.pth")
+
+        alice_headers = self._register_and_login("alice-preview@example.com", "Alice")
+        mock_preview = {
+            "category": "jeans",
+            "predicted_category": "jeans",
+            "confidence": 0.87,
+            "is_uncertain": False,
+            "color": "navy",
+            "color_palette_names": ["navy", "blue"],
+            "dominant_hex_codes": ["#1F3A5F", "#3B82F6"],
+            "classification_details": {
+                "category": "jeans",
+                "predicted_category": "jeans",
+                "confidence": 0.87,
+                "is_uncertain": False,
+                "backbone": "mobilenet_v3_large",
+                "has_trained_head": True,
+                "top_predictions": [{"category": "jeans", "confidence": 0.87}],
+            },
+        }
+        with patch(
+            "app.api.routes.wardrobe.analyze_wardrobe_item_image",
+            new=AsyncMock(return_value=mock_preview),
+        ):
+            preview_res = self.client.post(
+                "/wardrobe/analyze-preview",
+                headers=alice_headers,
+                files={"file": ("jeans.png", _VALID_PNG_BYTES, "image/png")},
+            )
+        self.assertEqual(preview_res.status_code, 200)
+        p_body = preview_res.json()
+        self.assertEqual(p_body["category"], "jeans")
+        self.assertEqual(p_body["color_palette_names"], ["navy", "blue"])
+        self.assertEqual(p_body["dominant_hex_codes"], ["#1F3A5F", "#3B82F6"])
+
+        # 2. Updating category/color via PATCH syncs attributes["vision_analysis"]
+        created = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={
+                "name": "Denim",
+                "category": "shirt",
+                "color": "black",
+                "attributes": {
+                    "vision_analysis": {
+                        "category": "shirt",
+                        "color": "black",
+                        "is_uncertain": True,
+                    }
+                },
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        item_id = created.json()["id"]
+
+        patched = self.client.patch(
+            f"/wardrobe/items/{item_id}",
+            headers=alice_headers,
+            json={"category": "jeans", "color": "navy"},
+        )
+        self.assertEqual(patched.status_code, 200)
+        patched_body = patched.json()
+        self.assertEqual(patched_body["category"], "jeans")
+        self.assertEqual(patched_body["attributes"]["vision_analysis"]["category"], "jeans")
+        self.assertEqual(patched_body["attributes"]["vision_analysis"]["color"], "navy")
+        self.assertFalse(patched_body["attributes"]["vision_analysis"]["is_uncertain"])

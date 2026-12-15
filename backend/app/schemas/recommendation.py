@@ -6,6 +6,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationInfo,
 
 from app.schemas._validators import reject_null, strip_required_text
 from app.schemas.clothing_item import ClothingItemRead
+from app.schemas.user import GenderPreference, normalize_gender_preference_value
 
 RecommendationStatus = Literal["pending", "accepted", "dismissed", "saved"]
 RecommendationDecisionStatus = Literal["accepted", "dismissed"]
@@ -61,7 +62,13 @@ class OutfitRecommendationGenerateRequest(BaseModel):
     season: str | None = Field(default=None, max_length=40)
     weather_condition: str | None = Field(default=None, max_length=80)
     temperature_c: float | None = Field(default=None, ge=-60.0, le=60.0)
+    gender_preference: GenderPreference | None = Field(default=None)
     top_k: int = Field(default=3, ge=1, le=10)
+
+    @field_validator("gender_preference", mode="before")
+    @classmethod
+    def _normalize_gender_preference(cls, value: object) -> object:
+        return normalize_gender_preference_value(value)
 
 
 class RecommendationDetailRead(RecommendationRead):

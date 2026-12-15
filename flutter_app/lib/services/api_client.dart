@@ -50,6 +50,7 @@ class ApiClient {
 
   bool useMock;
   String? authToken;
+  void Function()? onUnauthorized;
 
   ApiClient({
     bool? useMock,
@@ -61,6 +62,7 @@ class ApiClient {
     this.recommendationsEndpoint,
     this.usagePredictionEndpoint,
     this.purchaseCheckEndpoint,
+    this.onUnauthorized,
   }) : useMock = useMock ?? ApiConfig.defaultUseMock,
        baseUrl = _normalizeBaseUrl(baseUrl ?? ApiConfig.baseUrl),
        _client = client ?? http.Client(),
@@ -197,6 +199,13 @@ class ApiClient {
       }
     }
 
+    if (response.statusCode == 401 &&
+        authToken != null &&
+        !endpoint.startsWith('/auth/login') &&
+        !endpoint.startsWith('/auth/register')) {
+      onUnauthorized?.call();
+    }
+
     throw ApiException(
       statusCode: response.statusCode,
       message: _extractErrorMessage(response.statusCode, response.body),
@@ -284,6 +293,59 @@ class ApiClient {
 
     final data = await _request('GET', '/auth/me');
     return UserProfile.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  Future<UserProfile> updateProfile({
+    String? email,
+    String? fullName,
+    String? climateZone,
+    String? genderPreference,
+    Map<String, dynamic>? stylePreferences,
+  }) async {
+    if (useMock) {
+      return UserProfile(
+        id: 'mock_user_1',
+        email: email ?? 'member@rewear.ai',
+        fullName: fullName ?? 'Fashion Lover',
+        climateZone: climateZone,
+        genderPreference: genderPreference,
+        stylePreferences: stylePreferences,
+      );
+    }
+
+    final body = <String, dynamic>{
+      if (email != null && email.trim().isNotEmpty)
+        'email': email.trim().toLowerCase(),
+      if (fullName != null) 'full_name': fullName.trim(),
+      if (climateZone != null) 'climate_zone': climateZone.trim(),
+      if (genderPreference != null && genderPreference.trim().isNotEmpty)
+        'gender_preference': genderPreference.trim().toLowerCase(),
+      if (stylePreferences != null) 'style_preferences': stylePreferences,
+    };
+
+    final data = await _request('PATCH', '/auth/me', body: body);
+    return UserProfile.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  Future<String> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    if (useMock) {
+      return 'Password updated successfully';
+    }
+    final data = await _request(
+      'POST',
+      '/auth/change-password',
+      body: {
+        'current_password': currentPassword,
+        'new_password': newPassword,
+      },
+    );
+    if (data is Map && data['message'] != null) {
+      return data['message'].toString();
+    }
+    return 'Password updated successfully';
   }
 
   // --------------------------------------------------
@@ -512,11 +574,131 @@ class ApiClient {
       return ClothingItem.fromJson(decoded);
     }
 
+    if (response.statusCode == 401 && authToken != null) {
+      onUnauthorized?.call();
+    }
+
     throw ApiException(
       statusCode: response.statusCode,
       message: _extractErrorMessage(response.statusCode, response.body),
       responseBody: response.body,
     );
+  }
+
+  /// Calls `POST /wardrobe/analyze-preview` before item creation to extract
+  /// garment category, confidence, dominant hex palette, and palette color names.
+  Future<Map<String, dynamic>> analyzeWardrobePreview(
+    Uint8List imageBytes, {
+    String? filename,
+    int colorClusters = 3,
+    String? backbone,
+  }) async {
+    if (useMock) {
+      return <String, dynamic>{
+        'category': 'shirt',
+        'predicted_category': 'shirt',
+        'confidence': 0.88,
+        'is_uncertain': false,
+        'color': 'White',
+        'color_palette_names': <String>['White', 'Beige'],
+        'dominant_hex_codes': <String>['#F5F5F0', '#EDE4D5'],
+      };
+    }
+
+    final (mediaType, ext) = detectImageMimeAndExtension(imageBytes);
+    final effectiveFilename =
+        (filename != null && filename.trim().isNotEmpty)
+            ? filename.trim()
+            : 'preview.$ext';
+
+    final request = http.MultipartRequest(
+      'POST',
+      _buildUri('/wardrobe/analyze-preview', {
+        'color_clusters': colorClusters.toString(),
+        if (backbone != null && backbone.trim().isNotEmpty)
+          'backbone': backbone.trim(),
+      }),
+    );
+    if (authToken != null && authToken!.isNotEmpty) {
+      request.headers['Authorization'] = 'Bearer $authToken';
+    }
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'file',
+        imageBytes,
+        filename: effectiveFilename,
+        contentType: mediaType,
+      ),
+    );
+
+    late http.Response response;
+    try {
+      final streamedResponse =
+          await _client.send(request).timeout(uploadTimeout);
+      response = await http.Response.fromStream(streamedResponse)
+          .timeout(uploadTimeout);
+    } on TimeoutException {
+      throw ApiException(
+        statusCode: 408,
+        message: 'Vision preview timed out after ${uploadTimeout.inSeconds}s.',
+        isNetworkError: true,
+        isTimeout: true,
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        message: 'Network error analyzing preview: ${e.message}',
+        isNetworkError: true,
+      );
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      final decoded = jsonDecode(response.body);
+      return decoded is Map
+          ? Map<String, dynamic>.from(decoded)
+          : <String, dynamic>{};
+    }
+
+    if (response.statusCode == 401 && authToken != null) {
+      onUnauthorized?.call();
+    }
+
+    throw ApiException(
+      statusCode: response.statusCode,
+      message: _extractErrorMessage(response.statusCode, response.body),
+      responseBody: response.body,
+    );
+  }
+
+  /// Runs `POST /wardrobe/items/{id}/analyze` on a persisted wardrobe item.
+  Future<Map<String, dynamic>> analyzeClothingItem(
+    String itemId, {
+    bool applySuggestions = true,
+    bool includeEmbedding = true,
+    int colorClusters = 3,
+    String? backbone,
+  }) async {
+    if (useMock) {
+      return <String, dynamic>{
+        'item_id': itemId,
+        'applied': applySuggestions,
+      };
+    }
+
+    final data = await _request(
+      'POST',
+      '/wardrobe/items/$itemId/analyze',
+      body: {
+        'apply_suggestions': applySuggestions,
+        'include_embedding': includeEmbedding,
+        'color_clusters': colorClusters,
+        if (backbone != null && backbone.trim().isNotEmpty)
+          'backbone': backbone.trim(),
+      },
+    );
+    return data is Map
+        ? Map<String, dynamic>.from(data)
+        : <String, dynamic>{};
   }
 
   Future<Uint8List?> fetchClothingImageBytes(String itemId) async {
@@ -938,6 +1120,7 @@ class ApiClient {
     String? season,
     String? weatherCondition,
     double? temperatureC,
+    String? genderPreference,
     int topK = 5,
     bool fallbackOnMissingRoute = true,
   }) async {
@@ -963,6 +1146,9 @@ class ApiClient {
                 if (weatherCondition != null &&
                     weatherCondition.trim().isNotEmpty)
                   'weather_condition': weatherCondition.trim(),
+                if (genderPreference != null &&
+                    genderPreference.trim().isNotEmpty)
+                  'gender_preference': genderPreference.trim().toLowerCase(),
                 'temperature_c': ?temperatureC,
                 'top_k': topK,
               },
@@ -991,16 +1177,14 @@ class ApiClient {
   }
 
   /// Calls [usagePredictionEndpoint] (e.g. `POST /usage-predictions`) when
-  /// configured and aggregates per-item 30-day wear and INR CPW forecasts.
+  /// configured and aggregates per-item 30-day wear forecasts.
   Future<UsagePrediction> getUsagePrediction({
     List<String>? clothingItemIds,
     String mode = 'ml',
-    bool fallbackOnMissingRoute = true,
+    bool fallbackOnMissingRoute = false,
   }) async {
     UsagePrediction mockPrediction() => UsagePrediction.fromJson({
       'status': 'not_enough_data',
-      'current_cost_per_wear': 160,
-      'predicted_cost_per_wear_30_days': 120,
       'total_wears': 5,
       'predicted_wears': 7,
       'message': 'Log more wears to unlock forecast.',
@@ -1050,14 +1234,14 @@ class ApiClient {
     String? season,
     String? weatherCondition,
     double? temperatureC,
-    bool fallbackOnMissingRoute = true,
+    bool fallbackOnMissingRoute = false,
   }) async {
     PurchaseCheckResult mockResult() => const PurchaseCheckResult(
       redundancyScore: 35,
       verdict: 'Consider Buying',
-      compatibilityScore: 85,
+      compatibilityScore: 72,
       explanation:
-          'This is a mock result. Connect the AI purchase-check API for real analysis.',
+          'Offline demo estimate while signed out. Sign in for live ResNet-50 compatibility analysis.',
       similarItems: ['White Shirt'],
       recommendation:
           'Compare this item with your existing wardrobe before purchasing.',
@@ -1151,6 +1335,10 @@ class ApiClient {
         message: 'Network error reaching $baseUrl: ${e.message}',
         isNetworkError: true,
       );
+    }
+
+    if (response.statusCode == 401 && authToken != null) {
+      onUnauthorized?.call();
     }
 
     if (response.statusCode == 404 && fallbackOnMissingRoute) {
