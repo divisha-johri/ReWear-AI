@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../theme/app_colors.dart';
+import 'rewear_components.dart';
 
 /// Backend enforces `MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024`.
 const int maxUploadImageBytes = 5 * 1024 * 1024;
@@ -20,43 +21,112 @@ Future<String?> pickGarmentImageBase64(
   chosenSource ??= await showModalBottomSheet<ImageSource>(
     context: context,
     backgroundColor: AppColors.cream,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+    ),
     builder: (sheetContext) {
-      return SafeArea(
+      return SafeSplashScope(
+        child: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  'Select Photo Source',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.forest,
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AppColors.border,
+                    borderRadius: BorderRadius.circular(4),
                   ),
                 ),
               ),
-              ListTile(
-                leading: const Icon(
-                  Icons.camera_alt_outlined,
-                  color: AppColors.forest,
+              const SizedBox(height: 16),
+              const Text(
+                'Select Photo Source',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.forestDeep,
                 ),
-                title: const Text('Take Photo'),
-                onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
               ),
-              ListTile(
-                leading: const Icon(
-                  Icons.photo_library_outlined,
-                  color: AppColors.forest,
+              const SizedBox(height: 4),
+              const Text(
+                'Use clear natural lighting for best wardrobe previews.',
+                style: TextStyle(color: AppColors.mutedText, fontSize: 12.5),
+              ),
+              const SizedBox(height: 14),
+              Material(
+                color: AppColors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: const BorderSide(color: AppColors.border),
                 ),
-                title: const Text('Choose from Gallery'),
-                onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    ListTile(
+                      leading: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppColors.sageSoft,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(
+                          Icons.camera_alt_outlined,
+                          color: AppColors.forest,
+                          size: 20,
+                        ),
+                      ),
+                      title: const Text(
+                        'Take Photo',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.charcoal,
+                        ),
+                      ),
+                      trailing: const Icon(
+                        Icons.chevron_right,
+                        color: AppColors.mutedText,
+                      ),
+                      onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppColors.sageSoft,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(
+                          Icons.photo_library_outlined,
+                          color: AppColors.forest,
+                          size: 20,
+                        ),
+                      ),
+                      title: const Text(
+                        'Choose from Gallery',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.charcoal,
+                        ),
+                      ),
+                      trailing: const Icon(
+                        Icons.chevron_right,
+                        color: AppColors.mutedText,
+                      ),
+                      onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
         ),
+      ),
       );
     },
   );

@@ -1239,6 +1239,9 @@ class ApiClient {
   Future<RecommendationListResponse> getRecommendationsPage({
     String? status,
     String? recommendationType,
+    String? genderPreference,
+    String? occasion,
+    String? weather,
     int skip = 0,
     int limit = 20,
   }) async {
@@ -1260,6 +1263,14 @@ class ApiClient {
       if (status != null && status.trim().isNotEmpty) 'status': status.trim(),
       if (recommendationType != null && recommendationType.trim().isNotEmpty)
         'recommendation_type': recommendationType.trim(),
+      if (genderPreference != null && genderPreference.trim().isNotEmpty)
+        'gender_preference': genderPreference.trim(),
+      if (occasion != null && occasion.trim().isNotEmpty && occasion != 'All')
+        'occasion': occasion.trim(),
+      if (weather != null &&
+          weather.trim().isNotEmpty &&
+          weather != 'Any weather')
+        'weather': weather.trim(),
     };
 
     final data = await _request(
@@ -1293,16 +1304,31 @@ class ApiClient {
   Future<List<OutfitRecommendation>> getRecommendations({
     String? status,
     String? recommendationType,
+    String? genderPreference,
+    String? occasion,
+    String? weather,
+    bool fallbackOnMissingRoute = false,
     int skip = 0,
     int limit = 20,
   }) async {
-    final page = await getRecommendationsPage(
-      status: status,
-      recommendationType: recommendationType,
-      skip: skip,
-      limit: limit,
-    );
-    return page.items;
+    try {
+      final page = await getRecommendationsPage(
+        status: status,
+        recommendationType: recommendationType,
+        genderPreference: genderPreference,
+        occasion: occasion,
+        weather: weather,
+        skip: skip,
+        limit: limit,
+      );
+      return page.items;
+    } on ApiException catch (e) {
+      if (fallbackOnMissingRoute &&
+          (e.statusCode == 404 || e.statusCode == 501)) {
+        return const [];
+      }
+      rethrow;
+    }
   }
 
   /// Retrieves a single recommendation via `GET /recommendations/{recommendation_id}`.

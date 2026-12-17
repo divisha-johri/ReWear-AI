@@ -18,7 +18,7 @@ enum _PrivateImageStatus {
 
 /// Displays a clothing item's offline base64 image, authenticated private backend
 /// image (`GET /wardrobe/items/{id}/image` or `GET /purchase-checks/{id}/image`),
-/// or external HTTP(S) image with consistent loading, missing-image, and error states.
+/// or external HTTP(S) image with neutral studio placeholders and loading/error states.
 class GarmentImage extends StatefulWidget {
   final String? itemId;
   final String? purchaseCheckId;
@@ -34,6 +34,7 @@ class GarmentImage extends StatefulWidget {
   final Widget? emptyFallback;
   final Widget? loadingFallback;
   final Widget? errorFallback;
+  final Color? placeholderColor;
 
   const GarmentImage({
     super.key,
@@ -45,12 +46,13 @@ class GarmentImage extends StatefulWidget {
     this.imageUrl = '',
     this.width,
     this.height,
-    this.borderRadius = 10,
+    this.borderRadius = 14,
     this.fit = BoxFit.cover,
     this.iconSize = 28,
     this.emptyFallback,
     this.loadingFallback,
     this.errorFallback,
+    this.placeholderColor,
   });
 
   @override
@@ -233,12 +235,14 @@ class _GarmentImageState extends State<GarmentImage> {
   }
 
   Widget _buildBoxPlaceholder(Widget inner) {
+    final bg = widget.placeholderColor ?? AppColors.warmIvory;
     return Container(
       width: widget.width,
       height: widget.height,
       decoration: BoxDecoration(
-        color: AppColors.lightGreen,
+        color: bg,
         borderRadius: BorderRadius.circular(widget.borderRadius),
+        border: Border.all(color: AppColors.border.withValues(alpha: 0.7)),
       ),
       child: Center(child: inner),
     );
@@ -251,7 +255,7 @@ class _GarmentImageState extends State<GarmentImage> {
         _buildBoxPlaceholder(
           Icon(
             Icons.checkroom,
-            color: AppColors.forest,
+            color: AppColors.mutedTaupe,
             size: widget.iconSize,
           ),
         );
@@ -261,7 +265,7 @@ class _GarmentImageState extends State<GarmentImage> {
         _buildBoxPlaceholder(
           Icon(
             Icons.broken_image,
-            color: AppColors.forest,
+            color: AppColors.mutedTaupe,
             size: widget.iconSize,
           ),
         );
@@ -274,7 +278,7 @@ class _GarmentImageState extends State<GarmentImage> {
             height: widget.iconSize * 0.7,
             child: const CircularProgressIndicator(
               strokeWidth: 2,
-              color: AppColors.forest,
+              color: AppColors.deepForest,
             ),
           ),
         );

@@ -31,22 +31,36 @@ void main() {
       await tester.pumpWidget(const ReWearApp());
       await tester.pumpAndSettle();
 
-      // Home -> Daily Wear Log
-      await tester.tap(find.text("Log Today's Wear"));
+      // Navigate via Daily Wear tab and back to Home
+      await tester.tap(find.text('Daily Wear'));
       await tester.pumpAndSettle();
       expect(find.text('Daily Wear Log'), findsOneWidget);
-      await tester.pageBack();
+
+      await tester.tap(find.text('Purchase Check'));
+      await tester.pumpAndSettle();
+      expect(find.text('Should I Buy This?'), findsOneWidget);
+
+      await tester.tap(find.text('Home'));
       await tester.pumpAndSettle();
 
-      // Switch across all NavigationBar tabs
+      // Switch across Wardrobe & Discover tabs
       await tester.tap(find.text('Wardrobe'));
       await tester.pumpAndSettle();
       expect(find.text('0 Clothing Items'), findsOneWidget);
 
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
+      expect(find.text("Let's personalize your style"), findsOneWidget);
+      await tester.tap(find.text('Prefer not to say'));
+      await tester.pumpAndSettle();
+      final continueBtn = find.widgetWithText(ElevatedButton, 'Continue');
+      await tester.ensureVisible(continueBtn);
+      await tester.tap(continueBtn);
+      await tester.pumpAndSettle();
       expect(find.text('Discover Your Style'), findsOneWidget);
 
+      await tester.tap(find.text('Home'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Profile'));
       await tester.pumpAndSettle();
       expect(find.text('Mock API Mode'), findsOneWidget);
@@ -171,12 +185,20 @@ void main() {
 
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Female'));
+      await tester.pumpAndSettle();
+      final continueBtn = find.widgetWithText(ElevatedButton, 'Continue');
+      await tester.ensureVisible(continueBtn);
+      await tester.tap(continueBtn);
+      await tester.pumpAndSettle();
 
-      await tester.tap(find.byIcon(Icons.favorite_border).first);
+      final favBtn = find.byIcon(Icons.favorite_border).first;
+      await tester.ensureVisible(favBtn);
+      await tester.tap(favBtn);
       await tester.pumpAndSettle();
       expect(await LocalWardrobeStorage.loadFavoriteOutfits(), isNotEmpty);
 
-      // Restart app and confirm favourite survives.
+      // Restart app and confirm onboarding is skipped and favourite survives.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
       await tester.pumpWidget(const ReWearApp());
@@ -184,10 +206,11 @@ void main() {
 
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
+      expect(find.text("Let's personalize your style"), findsNothing);
       expect(find.byIcon(Icons.favorite), findsWidgets);
     });
 
-    testWidgets('Sustainability Dashboard calculates exact CPW, reuse %, and unused alert', (tester) async {
+    testWidgets('Wardrobe Analytics calculates utilization %, total items, and unused alert without CPW', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -215,13 +238,15 @@ void main() {
       await prefs.setStringList(LocalWardrobeStorage.dailyWearKey(), ['s-1']);
 
       await tester.pumpWidget(
-        const MaterialApp(home: SustainabilityDashboardPage()),
+        const MaterialApp(home: WardrobeAnalyticsPage()),
       );
       await tester.pumpAndSettle();
 
-      // 1 of 2 items worn -> 50.0% reuse, ₹2500 / 2 wears -> ₹1250.00 CPW
+      // 1 of 2 items worn -> 50.0% utilization, 2 total closet items, no CPW UI
       expect(find.text('50.0%'), findsOneWidget);
-      expect(find.text('₹1250.00'), findsOneWidget);
+      expect(find.text('Total Closet Items'), findsOneWidget);
+      expect(find.textContaining('CPW'), findsNothing);
+      expect(find.textContaining('Cost Per Wear'), findsNothing);
 
       await tester.scrollUntilVisible(
         find.text('Unused clothing alert'),

@@ -12,6 +12,7 @@ import 'services/local_wardrobe_storage.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
 import 'widgets/garment_image.dart';
+import 'widgets/rewear_components.dart';
 import 'widgets/ui_feedback.dart';
 
 class VirtualTryOnPage extends StatefulWidget {
@@ -46,7 +47,6 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
   String? statusMessage;
   String? errorMessage;
 
-  // Empty unless explicitly configured with a confirmed try-on endpoint.
   String get _confirmedEndpoint =>
       (widget.tryOnEndpoint ?? const String.fromEnvironment('TRY_ON_API_URL'))
           .trim();
@@ -240,9 +240,8 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
 
   @override
   Widget build(BuildContext context) {
-    const forest = AppColors.forest;
-
-    return Scaffold(
+    return SafeSplashScope(
+      child: Scaffold(
       backgroundColor: AppColors.cream,
       appBar: AppBar(
         title: const Text('Virtual Try-On'),
@@ -264,16 +263,9 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Container(
+              EditorialHeroBanner(
+                backgroundColor: AppColors.forestDeep,
                 padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [forest, AppColors.forestDeep],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(22),
-                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -282,12 +274,12 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                         Container(
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.14),
+                            color: AppColors.white.withValues(alpha: 0.12),
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: const Icon(
                             Icons.accessibility_new_rounded,
-                            color: AppColors.cream,
+                            color: AppColors.sage,
                             size: 24,
                           ),
                         ),
@@ -297,17 +289,22 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                             'Try Before You Wear',
                             style: TextStyle(
                               fontSize: 22,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.white,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.cream,
+                              letterSpacing: -0.3,
                             ),
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 10),
-                    const Text(
+                    Text(
                       'Upload your photo and choose clothing from your wardrobe to request a try-on preview.',
-                      style: TextStyle(color: Colors.white70, fontSize: 13),
+                      style: TextStyle(
+                        color: AppColors.cream.withValues(alpha: 0.78),
+                        fontSize: 13,
+                        height: 1.4,
+                      ),
                     ),
                   ],
                 ),
@@ -330,6 +327,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     const AppSectionHeader(
+                      kicker: 'Step 01',
                       title: '1. Upload Your Photo',
                       subtitle: 'Used only with your explicit consent',
                     ),
@@ -338,7 +336,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                       ClipRRect(
                         borderRadius: BorderRadius.circular(14),
                         child: Container(
-                          color: AppColors.sand,
+                          color: AppColors.warmBeige.withValues(alpha: 0.5),
                           height: 200,
                           child: Image.memory(
                             personImageBytes!,
@@ -353,7 +351,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                     ],
                     OutlinedButton.icon(
                       onPressed: loading ? null : selectPersonImage,
-                      icon: const Icon(Icons.person_outline),
+                      icon: const Icon(Icons.person_outline, size: 18),
                       label: Text(
                         personImage == null
                             ? 'Choose Your Photo'
@@ -371,6 +369,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     AppSectionHeader(
+                      kicker: 'Step 02',
                       title: '2. Select Clothing From Your Wardrobe',
                       subtitle: '$_totalSelectedGarments item(s) selected',
                     ),
@@ -379,7 +378,9 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                       const Padding(
                         padding: EdgeInsets.all(16),
                         child: Center(
-                          child: CircularProgressIndicator(color: forest),
+                          child: CircularProgressIndicator(
+                            color: AppColors.forest,
+                          ),
                         ),
                       )
                     else if (wardrobeItems.isEmpty)
@@ -390,67 +391,67 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                             'Add clothes in Wardrobe or pick garment photos below.',
                       )
                     else
-                      Container(
+                      ConstrainedBox(
                         constraints: const BoxConstraints(maxHeight: 240),
-                        decoration: BoxDecoration(
-                          color: AppColors.surfaceWarm,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: AppColors.border),
-                        ),
                         child: Material(
-                          type: MaterialType.transparency,
-                          borderRadius: BorderRadius.circular(14),
+                          color: AppColors.surfaceWarm,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            side: const BorderSide(color: AppColors.border),
+                          ),
                           clipBehavior: Clip.antiAlias,
                           child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: wardrobeItems.length,
-                          separatorBuilder: (_, _) => const Divider(),
-                          itemBuilder: (context, index) {
-                            final item = wardrobeItems[index];
-                            final id = item['id']?.toString() ?? '';
-                            final name = item['name']?.toString() ?? 'Item';
-                            final category = item['category']?.toString() ?? '';
-                            final imageBase64 =
-                                item['imageBase64']?.toString() ?? '';
-                            final isSelected = selectedWardrobeIds.contains(id);
+                            shrinkWrap: true,
+                            itemCount: wardrobeItems.length,
+                            separatorBuilder: (_, _) => const Divider(),
+                            itemBuilder: (context, index) {
+                              final item = wardrobeItems[index];
+                              final id = item['id']?.toString() ?? '';
+                              final name = item['name']?.toString() ?? 'Item';
+                              final category =
+                                  item['category']?.toString() ?? '';
+                              final imageBase64 =
+                                  item['imageBase64']?.toString() ?? '';
+                              final isSelected =
+                                  selectedWardrobeIds.contains(id);
 
-                            return CheckboxListTile(
-                              value: isSelected,
-                              activeColor: forest,
-                              secondary: GarmentImage(
-                                itemId: id,
-                                apiClient: widget.apiClient,
-                                imageBase64: imageBase64,
-                                imageUrl: item['imageUrl']?.toString() ??
-                                    item['image_url']?.toString() ??
-                                    '',
-                                width: 46,
-                                height: 46,
-                                borderRadius: 10,
-                                iconSize: 20,
-                              ),
-                              title: Text(
-                                name,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: AppColors.ink,
+                              return CheckboxListTile(
+                                value: isSelected,
+                                activeColor: AppColors.forest,
+                                secondary: GarmentImage(
+                                  itemId: id,
+                                  apiClient: widget.apiClient,
+                                  imageBase64: imageBase64,
+                                  imageUrl: item['imageUrl']?.toString() ??
+                                      item['image_url']?.toString() ??
+                                      '',
+                                  width: 46,
+                                  height: 46,
+                                  borderRadius: 10,
+                                  iconSize: 20,
                                 ),
-                              ),
-                              subtitle: Text(category),
-                              onChanged: loading || id.isEmpty
-                                  ? null
-                                  : (checked) {
-                                      setState(() {
-                                        if (checked == true) {
-                                          selectedWardrobeIds.add(id);
-                                        } else {
-                                          selectedWardrobeIds.remove(id);
-                                        }
-                                        resultImage = null;
-                                        statusMessage = null;
-                                        errorMessage = null;
-                                      });
-                                    },
+                                title: Text(
+                                  name,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.charcoal,
+                                  ),
+                                ),
+                                subtitle: Text(category),
+                                onChanged: loading || id.isEmpty
+                                    ? null
+                                    : (checked) {
+                                        setState(() {
+                                          if (checked == true) {
+                                            selectedWardrobeIds.add(id);
+                                          } else {
+                                            selectedWardrobeIds.remove(id);
+                                          }
+                                          resultImage = null;
+                                          statusMessage = null;
+                                          errorMessage = null;
+                                        });
+                                      },
                               );
                             },
                           ),
@@ -459,7 +460,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                     const SizedBox(height: 12),
                     OutlinedButton.icon(
                       onPressed: loading ? null : selectGarmentImages,
-                      icon: const Icon(Icons.photo_library_outlined),
+                      icon: const Icon(Icons.photo_library_outlined, size: 18),
                       label: const Text('Or Pick Additional Clothing Photos'),
                     ),
                     if (garmentImages.isNotEmpty ||
@@ -470,7 +471,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                           'Selected: ${selectedWardrobeIds.length} wardrobe item(s), '
                           '${garmentImages.length} extra photo(s).',
                           style: const TextStyle(
-                            color: forest,
+                            color: AppColors.forestDeep,
                             fontWeight: FontWeight.w600,
                             fontSize: 12.5,
                           ),
@@ -489,7 +490,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                 color: AppColors.surfaceWarm,
                 child: CheckboxListTile(
                   value: consent,
-                  activeColor: forest,
+                  activeColor: AppColors.forest,
                   contentPadding: EdgeInsets.zero,
                   title: const Text(
                     'I consent to processing my uploaded photo for virtual try-on.',
@@ -508,9 +509,10 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
 
               ElevatedButton.icon(
                 onPressed: loading ? null : generateOutfit,
-                icon: const Icon(Icons.auto_awesome),
-                label:
-                    Text(loading ? 'Generating...' : 'Request Virtual Try-On'),
+                icon: const Icon(Icons.auto_awesome, size: 18),
+                label: Text(
+                  loading ? 'Generating...' : 'Request Virtual Try-On',
+                ),
               ),
 
               if (loading) ...[
@@ -557,6 +559,7 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
           ),
         ),
       ),
+    ),
     );
   }
 
