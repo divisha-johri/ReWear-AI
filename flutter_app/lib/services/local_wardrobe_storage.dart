@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/style_preference.dart';
+import '../models/wear_log.dart';
 
 /// Result of logging one or more items as worn for a given day.
 class WearLogBatchResult {
@@ -43,6 +44,20 @@ class LocalWardrobeStorage {
     final formatted =
         '${target.year}-${target.month.toString().padLeft(2, '0')}-${target.day.toString().padLeft(2, '0')}';
     return '$wornItemsPrefix$formatted';
+  }
+
+  static String dailyLookbookKey([DateTime? date]) {
+    final target = date ?? DateTime.now();
+    final formatted =
+        '${target.year}-${target.month.toString().padLeft(2, '0')}-${target.day.toString().padLeft(2, '0')}';
+    return '$wornLookbooksPrefix$formatted';
+  }
+
+  /// Clears all user-scoped cached wardrobe, outfit, wear-log, and preference
+  /// entries on logout or account switch so two accounts never bleed state.
+  static Future<void> clearAllUserState() async {
+    await clearAllLocalData();
+    await clearGenderPreference();
   }
 
   /// Loads wardrobe items and backfills missing `id` values once if needed.
@@ -121,6 +136,43 @@ class LocalWardrobeStorage {
     return logs;
   }
 
+  /// Synchronizes `GET /wear-logs` entries from the backend into local daily
+  /// `worn_items_YYYY-MM-DD` keys and returns the resolved total wear count.
+  static Future<int> syncDailyLogsFromWearLogs(
+    List<WearLogEntry> wearLogs, {
+    List<Map<String, dynamic>>? wardrobeItems,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final byDate = <String, Set<String>>{};
+
+    for (final log in wearLogs) {
+      final itemId = log.clothingItemId?.trim() ?? '';
+      if (itemId.isEmpty) continue;
+      final localDate = log.wornAt.toLocal();
+      final key = dailyWearKey(localDate);
+      byDate.putIfAbsent(key, () => <String>{}).add(itemId);
+    }
+
+    for (final entry in byDate.entries) {
+      final existing = Set<String>.from(prefs.getStringList(entry.key) ?? []);
+      existing.addAll(entry.value);
+      await prefs.setStringList(entry.key, existing.toList());
+    }
+
+    final wardrobeCountSum = (wardrobeItems ?? const <Map<String, dynamic>>[])
+        .fold<int>(
+          0,
+          (sum, item) =>
+              sum +
+              ((item['wearCount'] ?? item['wear_count'] ?? 0) as num).toInt(),
+        );
+    final resolvedTotal = wearLogs.length > wardrobeCountSum
+        ? wearLogs.length
+        : wardrobeCountSum;
+    await prefs.setInt(reusedItemsKey, resolvedTotal);
+    return resolvedTotal;
+  }
+
   /// Marks [itemIds] as worn today, preventing duplicate same-day entries and
   /// keeping `wearCount`, `worn_items_YYYY-MM-DD`, and `reused_items` in sync.
   static Future<WearLogBatchResult> logItemsWornToday(
@@ -143,7 +195,10 @@ class LocalWardrobeStorage {
       );
       if (index == -1) continue;
 
-      final currentCount = (wardrobe[index]['wearCount'] as num?)?.toInt() ?? 0;
+      final currentCount =
+          ((wardrobe[index]['wearCount'] ?? wardrobe[index]['wear_count'] ?? 0)
+                  as num)
+              .toInt();
       final newCount = currentCount + 1;
       wardrobe[index] = {
         ...wardrobe[index],
@@ -345,13 +400,6 @@ class LocalWardrobeStorage {
   static Future<void> clearGenderPreference() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(genderPreferenceKey);
-  }
-
-  static String dailyLookbookKey([DateTime? date]) {
-    final target = date ?? DateTime.now();
-    final formatted =
-        '${target.year}-${target.month.toString().padLeft(2, '0')}-${target.day.toString().padLeft(2, '0')}';
-    return '$wornLookbooksPrefix$formatted';
   }
 
   static Future<List<String>> loadWornLookbooksForDate([DateTime? date]) async {

@@ -41,6 +41,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
   late final bool _ownsApiClient;
 
   String? selectedCategory;
+  String selectedOccasion = 'Casual';
   String? imageBase64;
   bool isLoading = false;
 
@@ -156,24 +157,24 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
     double? price,
   }) async {
     final wardrobe = await LocalWardrobeStorage.loadWardrobe();
+    final targetBucket = category != null && category.isNotEmpty
+        ? categoryFilterBucket(category)
+        : null;
     final matching = wardrobe.where((item) {
-      final itemCategory = item['category']?.toString().toLowerCase() ?? '';
+      final itemBucket = categoryFilterBucket(item['category']?.toString());
       final itemLabel = item['name']?.toString().toLowerCase() ?? '';
-      final catMatch = category != null &&
-          category.isNotEmpty &&
-          itemCategory == category.toLowerCase();
+      final catMatch = targetBucket != null && itemBucket == targetBucket;
       final nameMatch = itemName.isNotEmpty &&
           (itemLabel.contains(itemName.toLowerCase()) ||
               itemName.toLowerCase().contains(itemLabel));
       return catMatch || nameMatch;
     }).toList();
 
-    final sameCategoryCount = category == null
+    final sameCategoryCount = targetBucket == null
         ? 0
         : wardrobe
             .where((i) =>
-                (i['category']?.toString().toLowerCase() ?? '') ==
-                category.toLowerCase())
+                categoryFilterBucket(i['category']?.toString()) == targetBucket)
             .length;
     final redundancy = wardrobe.isEmpty
         ? 0.0
@@ -244,6 +245,9 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
         return;
       }
 
+      final normalizedCategory = selectedCategory != null
+          ? normalizeToMvpCategory(selectedCategory)
+          : null;
       final PurchaseCheckResult response;
       if (imageBase64 != null && imageBase64!.isNotEmpty) {
         final raw = imageBase64!.contains(',')
@@ -252,15 +256,16 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
         response = await _apiClient.analyzePurchase(
           imageBytes: base64Decode(raw),
           itemName: itemName.isEmpty ? null : itemName,
-          category: selectedCategory,
+          category: normalizedCategory,
           price: parsedPrice,
+          occasion: selectedOccasion.toLowerCase(),
         );
       } else {
-        response = await _apiClient.checkPurchase(
+        response = await _apiClient.submitPurchaseCheck(
           name: itemName.isEmpty ? null : itemName,
-          category: selectedCategory,
+          category: normalizedCategory,
           price: parsedPrice,
-          fallbackOnMissingRoute: false,
+          occasion: selectedOccasion.toLowerCase(),
         );
       }
 
@@ -780,11 +785,15 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                               decoration: const InputDecoration(
                                 labelText: 'Category (optional)',
                               ),
-                              items: clothingCategories.map((c) {
+                              items: editableClothingCategories
+                                  .where((c) => c != 'uncertain')
+                                  .map((c) {
                                 return DropdownMenuItem(
                                   value: c,
-                                  child:
-                                      Text(c, overflow: TextOverflow.ellipsis),
+                                  child: Text(
+                                    categoryDisplayLabel(c),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 );
                               }).toList(),
                               onChanged: isLoading
@@ -807,6 +816,27 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                             ),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        initialValue: selectedOccasion,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Occasion',
+                        ),
+                        items: wardrobeOccasionOptions.map((occ) {
+                          return DropdownMenuItem(
+                            value: occ,
+                            child: Text(occ, overflow: TextOverflow.ellipsis),
+                          );
+                        }).toList(),
+                        onChanged: isLoading
+                            ? null
+                            : (value) {
+                                if (value != null) {
+                                  setState(() => selectedOccasion = value);
+                                }
+                              },
                       ),
                     ],
                   ),

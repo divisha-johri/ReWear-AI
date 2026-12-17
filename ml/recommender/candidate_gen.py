@@ -82,22 +82,91 @@ _SUBCATEGORY_TO_MVP: dict[str, str] = {
 
 _CATEGORY_TO_MVP: dict[str, str] = {
     "shirt": "shirt",
+    "shirts": "shirt",
     "t-shirt": "T-shirt",
+    "t-shirts": "T-shirt",
     "t_shirt": "T-shirt",
+    "tshirt": "T-shirt",
+    "top": "shirt",
     "tops": "shirt",
     "jeans": "jeans",
     "trousers": "trousers",
+    "trouser": "trousers",
+    "pants": "trousers",
+    "bottom": "trousers",
     "bottoms": "trousers",
     "skirt": "skirt",
+    "skirts": "skirt",
     "dress": "dress",
     "dresses": "dress",
     "jacket": "jacket",
+    "jackets": "jacket",
+    "coat": "jacket",
     "outerwear": "jacket",
     "shoes": "shoes",
+    "shoe": "shoes",
     "footwear": "shoes",
     "accessories": "accessories",
     "accessory": "accessories",
 }
+
+_GENDER_ALIASES: dict[str, str] = {
+    "male": "male",
+    "men": "male",
+    "mens": "male",
+    "man": "male",
+    "female": "female",
+    "women": "female",
+    "womens": "female",
+    "woman": "female",
+    "unisex": "unisex",
+    "prefer_not_to_say": "unisex",
+    "all": "unisex",
+}
+
+
+def normalize_gender_preference(raw: Any) -> str | None:
+    """Normalize a user gender/style preference into male, female, or unisex."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    if not cleaned:
+        return None
+    return _GENDER_ALIASES.get(cleaned)
+
+
+def is_item_allowed_for_gender(
+    item: dict[str, Any],
+    gender_preference: str | None,
+) -> bool:
+    """Filter incompatible gendered garments unless explicitly opted in."""
+    normalized_pref = normalize_gender_preference(gender_preference)
+    if normalized_pref is None or normalized_pref == "unisex":
+        return True
+
+    raw_attrs = item.get("attributes")
+    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+
+    if attrs.get("unisex") is True:
+        return True
+
+    opt_in = attrs.get("include_for_genders")
+    if isinstance(opt_in, (list, tuple, set)):
+        allowed = {normalize_gender_preference(g) for g in opt_in}
+        if normalized_pref in allowed or "unisex" in allowed:
+            return True
+
+    item_gender = normalize_gender_preference(item.get("gender") or attrs.get("gender"))
+    if item_gender is not None:
+        if item_gender == "unisex" or item_gender == normalized_pref:
+            return True
+        return False
+
+    mvp_cat = normalize_mvp_category(item)
+    if normalized_pref == "male" and mvp_cat in {"dress", "skirt"}:
+        return False
+
+    return True
 
 _USER_PROFILE_ALIASES: dict[str, str] = {
     "syn_user_active": "active",
@@ -224,6 +293,8 @@ def _build_candidate_record(
 
 def _partition_items_by_role(
     clothing_items: Sequence[dict[str, Any]],
+    *,
+    gender_preference: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Partition clothing items into deterministic MVP role buckets."""
     buckets: dict[str, list[dict[str, Any]]] = {
@@ -241,6 +312,8 @@ def _partition_items_by_role(
 
     for item in sorted_items:
         if item.get("is_synthetic") is not True or item.get("is_archived", False):
+            continue
+        if not is_item_allowed_for_gender(item, gender_preference):
             continue
         mvp_cat = normalize_mvp_category(item)
         if mvp_cat in TOP_CATEGORIES:
@@ -263,6 +336,7 @@ def generate_candidate_outfits(
     clothing_items: Sequence[dict[str, Any]],
     max_candidates: int = 200,
     include_optional_layers: bool = True,
+    gender_preference: str | None = None,
 ) -> list[dict[str, Any]]:
     """Generate deterministic valid candidate outfits capped at ``max_candidates``.
 
@@ -278,7 +352,10 @@ def generate_candidate_outfits(
     if max_candidates < 1:
         raise ValueError("max_candidates must be at least 1.")
 
-    buckets = _partition_items_by_role(clothing_items)
+    buckets = _partition_items_by_role(
+        clothing_items,
+        gender_preference=gender_preference,
+    )
 
     base_outfits: list[tuple[str, dict[str, dict[str, Any]]]] = []
     for top in buckets["tops"]:

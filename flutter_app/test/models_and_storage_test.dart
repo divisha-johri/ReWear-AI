@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:flutter_app/core/wardrobe_constants.dart';
 import 'package:flutter_app/models/clothing_item.dart';
 import 'package:flutter_app/models/purchase_check_result.dart';
 import 'package:flutter_app/models/usage_prediction.dart';
+import 'package:flutter_app/models/user_profile.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
 
@@ -33,7 +35,6 @@ void main() {
       expect(backendItem.wearCount, 4);
       expect(backendItem.purchasePrice, 1250.50);
       expect(backendItem.dominantHexCodes, ['#FFFFFF', '#D9D9D9']);
-      expect(backendItem.costPerWear, closeTo(312.625, 0.001));
 
       final localItem = ClothingItem.fromJson({
         'id': 'local-1',
@@ -52,26 +53,18 @@ void main() {
     test('UsagePrediction.fromJson parses snake_case and legacy camelCase keys', () {
       final snake = UsagePrediction.fromJson({
         'status': 'ready',
-        'current_cost_per_wear': 160,
-        'predicted_cost_per_wear_30_days': 120,
         'total_wears': 5,
         'predicted_wears': 7,
         'message': 'Forecast ready',
       });
-      expect(snake.currentCostPerWear, 160);
-      expect(snake.predictedCostPerWear30Days, 120);
       expect(snake.totalWears, 5);
       expect(snake.predictedWears, 7);
 
       final legacy = UsagePrediction.fromJson({
         'status': 'not_enough_data',
-        'currentCPW': 200,
-        'predictedCPW': 150,
         'totalWears': 3,
         'predictedWears': 5,
       });
-      expect(legacy.currentCostPerWear, 200);
-      expect(legacy.predictedCostPerWear30Days, 150);
       expect(legacy.totalWears, 3);
       expect(legacy.predictedWears, 5);
     });
@@ -104,10 +97,40 @@ void main() {
       expect(wardrobe.first.purchasePrice, 799);
 
       final prediction = await client.getUsagePrediction();
-      expect(prediction.currentCostPerWear, 160);
-      expect(prediction.predictedCostPerWear30Days, 120);
       expect(prediction.totalWears, 5);
       expect(prediction.predictedWears, 7);
+    });
+
+    test('ClothingItem.toUpdateJson omits local:// image_url and normalizes category', () {
+      final item = ClothingItem.fromJson({
+        'id': 'item-patch-1',
+        'name': 'Blue Jeans',
+        'category': 'Bottoms',
+        'image_url': 'local://users/u1/items/item-patch-1/abc.jpg',
+        'dominant_hex_codes': ['#1F3A5F'],
+        'attributes': {
+          'occasions': ['college', 'casual'],
+        },
+      });
+      final patchPayload = item.toUpdateJson();
+      expect(patchPayload.containsKey('image_url'), isFalse);
+      expect(patchPayload['category'], 'trousers');
+      expect(patchPayload['attributes']['occasions'], ['college', 'casual']);
+
+      final user = UserProfile.fromJson({
+        'id': 'u1',
+        'email': 'u@example.com',
+        'style_preferences': {'gender_preference': 'male'},
+      });
+      expect(user.genderPreference, 'male');
+      expect(
+        validateOutfitSlotCompatibility(['dress', 'trousers']),
+        isNotNull,
+      );
+      expect(
+        validateOutfitSlotCompatibility(['shirt', 'jeans', 'jacket']),
+        isNull,
+      );
     });
   });
 

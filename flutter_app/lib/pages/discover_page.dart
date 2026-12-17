@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../core/wardrobe_constants.dart';
 import '../models/outfit_recommendation.dart';
 import '../models/style_preference.dart';
 import '../services/api_client.dart';
@@ -67,6 +68,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   String? _recommendationsError;
 
   final Set<String> _favourites = {};
+  final Map<String, String> _favouriteBackendIds = {};
   final Set<String> _wornLookbooksToday = {};
   final Set<String> _wornItemsToday = {};
   List<Map<String, dynamic>> _plannedOutfits = [];
@@ -230,6 +232,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
           await OfflineSyncService.instance.syncAll(widget.apiClient!);
           planned = await LocalWardrobeStorage.loadPlannedOutfits();
           final remoteOutfits = await widget.apiClient!.getOutfits();
+          _favouriteBackendIds.clear();
+          for (final o in remoteOutfits) {
+            if (o.isFavorite && o.clothingItemIds.isNotEmpty) {
+              final idsKey = (List<String>.from(o.clothingItemIds)..sort())
+                  .join('|');
+              _favouriteBackendIds[idsKey] = o.id;
+              saved.add(idsKey);
+            }
+          }
           planned = await OfflineSyncService.instance.mergeRemoteOutfits(
             remoteOutfits,
             planned,
@@ -303,9 +314,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
     });
 
     try {
-      final weatherParam = selectedWeather == 'Any weather'
-          ? null
-          : selectedWeather.toLowerCase();
+      final normalizedWeather = normalizeWeatherConditionForBackend(
+        selectedWeather,
+      );
+      final weatherParam =
+          normalizedWeather.isEmpty ? null : normalizedWeather;
       final occasionParam = selectedOccasion == 'All'
           ? 'casual'
           : selectedOccasion.toLowerCase();
@@ -428,7 +441,6 @@ class _DiscoverPageState extends State<DiscoverPage> {
         .where((c) => rec.clothingItemIds.contains(c['id']?.toString()))
         .toList();
   }
-
   Future<void> _toggleFavourite(
     List<Map<String, dynamic>> items, {
     String? title,
@@ -469,11 +481,46 @@ class _DiscoverPageState extends State<DiscoverPage> {
         final serverItemIds = allItemIds
             .where((id) => !OfflineSyncService.isTemporaryLocalId(id))
             .toList();
-        if (plannedOutfitId != null &&
-            !OfflineSyncService.isTemporaryLocalId(plannedOutfitId)) {
+        final existingBackendId =
+            plannedOutfitId ?? _favouriteBackendIds[key];
+
+        if (!willBeFavourite &&
+            existingBackendId != null &&
+            !OfflineSyncService.isTemporaryLocalId(existingBackendId)) {
+          try {
+            if (plannedOutfitId == null) {
+              await widget.apiClient!.deleteOutfit(existingBackendId);
+              _favouriteBackendIds.remove(key);
+            } else {
+              await widget.apiClient!.updateOutfit(
+                existingBackendId,
+                isFavorite: false,
+              );
+            }
+          } catch (e) {
+            if (OfflineSyncService.isTransientFailure(e) ||
+                (e is ApiException && e.isUnauthorized) ||
+                e is! ApiException) {
+              if (plannedOutfitId == null) {
+                await OfflineSyncService.instance.enqueueOutfitDelete(
+                  existingBackendId,
+                );
+                _favouriteBackendIds.remove(key);
+              } else {
+                await OfflineSyncService.instance.enqueueOutfitUpdate(
+                  existingBackendId,
+                  {'is_favorite': false},
+                );
+              }
+            } else {
+              rethrow;
+            }
+          }
+        } else if (existingBackendId != null &&
+            !OfflineSyncService.isTemporaryLocalId(existingBackendId)) {
           try {
             await widget.apiClient!.updateOutfit(
-              plannedOutfitId,
+              existingBackendId,
               isFavorite: willBeFavourite,
             );
           } catch (e) {
@@ -481,7 +528,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 (e is ApiException && e.isUnauthorized) ||
                 e is! ApiException) {
               await OfflineSyncService.instance.enqueueOutfitUpdate(
-                plannedOutfitId,
+                existingBackendId,
                 {'is_favorite': willBeFavourite},
               );
             } else {
@@ -496,12 +543,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
         } else if (willBeFavourite && allItemIds.isNotEmpty) {
           if (serverItemIds.length == allItemIds.length) {
             try {
-              await widget.apiClient!.createOutfit(
+              final created = await widget.apiClient!.createOutfit(
                 name: title ?? '$selectedOccasion Look',
                 occasion: selectedOccasion,
                 isFavorite: true,
                 clothingItemIds: serverItemIds,
               );
+              _favouriteBackendIds[key] = created.id;
             } catch (e) {
               if (OfflineSyncService.isTransientFailure(e) ||
                   (e is ApiException && e.isUnauthorized) ||
@@ -543,28 +591,54 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
   }
 
+  bool _matchesGender(Map<String, dynamic> item) {
+    final activeStyle = _exploreAllStyles
+        ? null
+        : (_styleBrowseOverride ?? _effectiveGender);
+    if (activeStyle != StyleGenderPreference.male) return true;
+    final mvpCat = normalizeToMvpCategory(item['category']?.toString());
+    if (mvpCat == 'dress' || mvpCat == 'skirt') {
+      final attrs = item['attributes'] is Map
+          ? Map<String, dynamic>.from(item['attributes'] as Map)
+          : null;
+      return attrs?['unisex_opt_in'] == true;
+    }
+    return true;
+  }
+
+  bool _matchesOccasionTag(Map<String, dynamic> item) {
+    if (selectedOccasion == 'All') return true;
+    final attrs = item['attributes'] is Map
+        ? Map<String, dynamic>.from(item['attributes'] as Map)
+        : null;
+    final raw = attrs?['occasions'];
+    if (raw is! List || raw.isEmpty) return false;
+    final target = selectedOccasion.toLowerCase();
+    return raw.any((entry) => entry.toString().trim().toLowerCase() == target);
+  }
+
   bool _matchesWeather(Map<String, dynamic> item) {
     if (selectedWeather == 'Any weather') return true;
-    final season = (item['season']?.toString() ?? '').toLowerCase();
-    final category = (item['category']?.toString() ?? '').toLowerCase();
+    final season = normalizeSeasonForBackend(item['season']?.toString());
+    final slot = resolveOutfitSlot(item['category']?.toString());
 
     switch (selectedWeather) {
       case 'Hot':
         return season.isEmpty ||
             season == 'summer' ||
-            season == 'all-season' ||
+            season == 'all_season' ||
             season == 'spring';
       case 'Cold':
         return season.isEmpty ||
             season == 'winter' ||
             season == 'fall' ||
-            season == 'all-season' ||
-            category == 'outerwear';
+            season == 'all_season' ||
+            slot == 'outerwear';
       case 'Rainy':
         return season.isEmpty ||
             season == 'rainy' ||
-            season == 'all-season' ||
-            category == 'outerwear';
+            season == 'all_season' ||
+            slot == 'outerwear';
       default:
         return true;
     }
@@ -572,35 +646,49 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   List<Map<String, dynamic>> _generateOutfits() {
     int wearCount(Map<String, dynamic> item) {
-      final value = item['wearCount'];
+      final value = item['wearCount'] ?? item['wear_count'];
       if (value is num) return value.toInt();
       return int.tryParse(value?.toString() ?? '0') ?? 0;
     }
 
-    final weatherPool = widget.clothes.where(_matchesWeather).toList();
+    final genderPool = widget.clothes.where(_matchesGender).toList();
+    final weatherPool = genderPool.where(_matchesWeather).toList();
     final usedWeatherFilter =
         selectedWeather != 'Any weather' && weatherPool.isNotEmpty;
-    final sourcePool = usedWeatherFilter ? weatherPool : widget.clothes;
+    final weatherFiltered = usedWeatherFilter ? weatherPool : genderPool;
+
+    final occasionMatches = weatherFiltered.where(_matchesOccasionTag).toList();
+    final usedOccasionFilter =
+        selectedOccasion != 'All' && occasionMatches.isNotEmpty;
+    final sourcePool = usedOccasionFilter ? occasionMatches : weatherFiltered;
 
     final tops = sourcePool
-        .where((item) => item['category'] == 'Tops')
+        .where((item) => resolveOutfitSlot(item['category']?.toString()) == 'top')
         .toList()
       ..sort((a, b) => wearCount(a).compareTo(wearCount(b)));
 
     final bottoms = sourcePool
-        .where((item) => item['category'] == 'Bottoms')
+        .where(
+          (item) => resolveOutfitSlot(item['category']?.toString()) == 'bottom',
+        )
         .toList()
       ..sort((a, b) => wearCount(a).compareTo(wearCount(b)));
 
     final dresses = sourcePool
-        .where((item) => item['category'] == 'Dresses')
+        .where(
+          (item) => resolveOutfitSlot(item['category']?.toString()) == 'dress',
+        )
         .toList()
       ..sort((a, b) => wearCount(a).compareTo(wearCount(b)));
 
     final outerwearList =
         (selectedWeather == 'Cold' || selectedWeather == 'Rainy')
             ? (sourcePool
-                .where((item) => item['category'] == 'Outerwear')
+                .where(
+                  (item) =>
+                      resolveOutfitSlot(item['category']?.toString()) ==
+                      'outerwear',
+                )
                 .toList()
               ..sort((a, b) => wearCount(a).compareTo(wearCount(b))))
             : <Map<String, dynamic>>[];
@@ -1412,7 +1500,6 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 }),
               const SizedBox(height: 22),
             ],
-
             AppSectionHeader(
               kicker: 'Curated For You',
               title: 'Rule-Based Smart Rewear',
@@ -1585,6 +1672,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 foregroundColor: AppColors.charcoal,
                 borderColor: AppColors.border,
               ),
+              if (look.compatibilityPercent != null)
+                EditorialPillBadge(
+                  label: '${look.compatibilityPercent}% Match',
+                  backgroundColor: AppColors.sageSoft,
+                  foregroundColor: AppColors.deepForest,
+                  borderColor: AppColors.sageBorder,
+                ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1976,6 +2070,7 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
   late String _occasion;
   String _season = 'All-Season';
   bool _saving = false;
+  String? _validationError;
 
   @override
   void initState() {
@@ -1983,6 +2078,12 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
     _occasion = widget.initialOccasion;
   }
 
+  String? _currentSlotConflict() {
+    final selectedCategories = widget.clothes
+        .where((item) => _selectedIds.contains(item['id']?.toString() ?? ''))
+        .map((item) => item['category']?.toString());
+    return validateOutfitSlotCompatibility(selectedCategories);
+  }
   @override
   void dispose() {
     _nameController.dispose();
@@ -2082,6 +2183,13 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                 fontSize: 13.5,
               ),
             ),
+            if (_validationError != null) ...[
+              const SizedBox(height: 8),
+              AppStatusBanner(
+                kind: FeedbackKind.warning,
+                message: _validationError!,
+              ),
+            ],
             const SizedBox(height: 8),
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 220),
@@ -2108,7 +2216,9 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                         itemId: item['id']?.toString(),
                         apiClient: widget.apiClient,
                         imageBase64: item['imageBase64']?.toString() ?? '',
-                        imageUrl: item['imageUrl']?.toString() ?? '',
+                        imageUrl: item['imageUrl']?.toString() ??
+                            item['image_url']?.toString() ??
+                            '',
                         width: 40,
                         height: 40,
                         borderRadius: 9,
@@ -2121,7 +2231,9 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                           color: AppColors.charcoal,
                         ),
                       ),
-                      subtitle: Text(item['category']?.toString() ?? ''),
+                      subtitle: Text(
+                        categoryDisplayLabel(item['category']?.toString()),
+                      ),
                       onChanged: id.isEmpty
                           ? null
                           : (val) {
@@ -2131,6 +2243,7 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                                 } else {
                                   _selectedIds.remove(id);
                                 }
+                                _validationError = _currentSlotConflict();
                               });
                             },
                     );
@@ -2142,7 +2255,7 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
             SizedBox(
               width: double.infinity,
               child: ElevatedButton(
-                onPressed: _saving
+                onPressed: _saving || _validationError != null
                     ? null
                     : () async {
                         final title = _nameController.text.trim();
@@ -2154,6 +2267,11 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
                               ),
                             ),
                           );
+                          return;
+                        }
+                        final conflict = _currentSlotConflict();
+                        if (conflict != null) {
+                          setState(() => _validationError = conflict);
                           return;
                         }
                         setState(() => _saving = true);

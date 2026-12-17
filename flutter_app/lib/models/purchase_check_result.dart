@@ -23,6 +23,8 @@ class PurchaseCheckResult {
   final String recommendation;
   final Map<String, dynamic>? classification;
   final Map<String, dynamic>? colors;
+  final String? detectedCategory;
+  final String? detectedColor;
   final List<Map<String, dynamic>> topMatchingOutfits;
   final int matchingOutfitCount;
   final List<Map<String, dynamic>> similarityMatches;
@@ -52,6 +54,8 @@ class PurchaseCheckResult {
     this.recommendation = '',
     this.classification,
     this.colors,
+    this.detectedCategory,
+    this.detectedColor,
     this.topMatchingOutfits = const [],
     this.matchingOutfitCount = 0,
     this.similarityMatches = const [],
@@ -96,6 +100,8 @@ class PurchaseCheckResult {
       recommendation: recommendation,
       classification: classification,
       colors: colors,
+      detectedCategory: detectedCategory,
+      detectedColor: detectedColor,
       topMatchingOutfits: topMatchingOutfits,
       matchingOutfitCount: matchingOutfitCount,
       similarityMatches: similarityMatches,
@@ -164,7 +170,31 @@ class PurchaseCheckResult {
             : parsedMatchingIds);
 
     final rawClassification = json['classification'];
+    final classificationMap = rawClassification is Map
+        ? Map<String, dynamic>.from(rawClassification)
+        : null;
     final rawColors = json['colors'];
+    final colorsMap =
+        rawColors is Map ? Map<String, dynamic>.from(rawColors) : null;
+
+    final detectedCategory =
+        (json['category'] ?? classificationMap?['category'])?.toString();
+    final detectedColor =
+        (json['color'] ?? colorsMap?['primary_color'])?.toString();
+
+    final verdict = (json['verdict'] ?? 'Unknown').toString();
+    final matchingOutfitCount = _parseInt(json['matching_outfit_count']);
+
+    final explicitRec = (json['recommendation'] ?? '').toString().trim();
+    final synthesizedRec = explicitRec.isNotEmpty
+        ? explicitRec
+        : (parsedId != null
+            ? (verdict.toLowerCase() == 'redundant'
+                ? 'You already own ${resolvedSimilar.isEmpty ? 'similar item(s)' : '${resolvedSimilar.length} similar item(s)'}. Consider skipping this purchase to avoid duplicate wear.'
+                : (matchingOutfitCount > 0
+                    ? 'Unique addition! Pairs with $matchingOutfitCount outfit combination(s) in your wardrobe.'
+                    : 'Unique wardrobe addition with low visual overlap against your saved items.'))
+            : '');
 
     List<Map<String, dynamic>> parseMapList(dynamic raw) {
       if (raw is! List) return const [];
@@ -184,7 +214,7 @@ class PurchaseCheckResult {
       price: _parseNullableDouble(json['price']),
       imageUrl: sanitizedImageUrl,
       redundancyScore: parsedRedundancy,
-      verdict: (json['verdict'] ?? 'Unknown').toString(),
+      verdict: verdict,
       compatibilityScore: parsedCompatOrNull ?? 0.0,
       compatibilityScoreOrNull: parsedCompatOrNull,
       explanation:
@@ -192,13 +222,13 @@ class PurchaseCheckResult {
       similarItems: resolvedSimilar,
       matchingItemIds: parsedMatchingIds,
       matchingItems: parsedMatchingItems,
-      recommendation: (json['recommendation'] ?? '').toString(),
-      classification: rawClassification is Map
-          ? Map<String, dynamic>.from(rawClassification)
-          : null,
-      colors: rawColors is Map ? Map<String, dynamic>.from(rawColors) : null,
+      recommendation: synthesizedRec,
+      classification: classificationMap,
+      colors: colorsMap,
+      detectedCategory: detectedCategory,
+      detectedColor: detectedColor,
       topMatchingOutfits: parseMapList(json['top_matching_outfits']),
-      matchingOutfitCount: _parseInt(json['matching_outfit_count']),
+      matchingOutfitCount: matchingOutfitCount,
       similarityMatches: parseMapList(json['similarity_matches']),
       comparedEmbeddingsCount: _parseInt(json['compared_embeddings_count']),
       totalActiveWardrobeItems: _parseInt(json['total_active_wardrobe_items']),
@@ -230,6 +260,9 @@ class PurchaseCheckResult {
       'similar_items': similarItems,
       'matching_item_ids': matchingItemIds,
       'recommendation': recommendation,
+      if (detectedCategory != null) 'category': detectedCategory,
+      if (detectedColor != null) 'color': detectedColor,
+      'matching_outfit_count': matchingOutfitCount,
     };
   }
 }

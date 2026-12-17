@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../core/wardrobe_constants.dart';
 import '../daily_wear_page.dart';
 import '../models/user_profile.dart';
 import '../services/api_client.dart';
@@ -142,6 +143,17 @@ class _HomePageState extends State<HomePage> {
         ),
       ),
     );
+  }
+
+  Map<String, int> _buildCategoryBreakdown(List<Map<String, dynamic>> items) {
+    final counts = <String, int>{
+      for (final bucket in clothingCategories) bucket: 0,
+    };
+    for (final item in items) {
+      final bucket = categoryFilterBucket(item['category']?.toString());
+      counts[bucket] = (counts[bucket] ?? 0) + 1;
+    }
+    return counts;
   }
 
   Map<String, dynamic>? _leastWornGarment(List<Map<String, dynamic>> items) {
@@ -653,6 +665,22 @@ class _HomePageState extends State<HomePage> {
                           color: AppColors.deepForest,
                         ),
                       ),
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: _buildCategoryBreakdown(clothes)
+                            .entries
+                            .where((e) => e.value > 0)
+                            .map((entry) {
+                          return EditorialPillBadge(
+                            label: '${entry.key}: ${entry.value}',
+                            backgroundColor: AppColors.warmIvory,
+                            foregroundColor: AppColors.charcoal,
+                            borderColor: AppColors.border,
+                          );
+                        }).toList(),
+                      ),
                     ],
                   ),
                 ),
@@ -738,7 +766,7 @@ class _HomePageState extends State<HomePage> {
                                   const SizedBox(width: 6),
                                   Expanded(
                                     child: Text(
-                                      '${item['category'] ?? ''} • $wearCount wears',
+                                      '${categoryDisplayLabel(item['category']?.toString())} • $wearCount wears',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: AppTypography.body(

@@ -4,7 +4,6 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from fastapi import (
@@ -78,21 +77,6 @@ def _parse_utc_datetime(raw_value: Any) -> datetime:
         except ValueError:
             pass
     return utc_now()
-
-
-def _to_decimal_cpw(raw_cpw: Any) -> Decimal | None:
-    if raw_cpw is None or isinstance(raw_cpw, bool):
-        return None
-    try:
-        dec = Decimal(str(raw_cpw))
-    except (InvalidOperation, ValueError, TypeError):
-        return None
-    if not dec.is_finite() or dec < Decimal("0"):
-        return None
-    quantized = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    if quantized >= Decimal("100000000"):
-        return None
-    return quantized
 
 
 def _validate_target_item_ids(
@@ -326,7 +310,6 @@ async def generate_usage_predictions(
             clothing_item_id=item_uuid,
             prediction_horizon_days=30,
             predicted_wears=round(predicted_wears, 4),
-            predicted_cost_per_wear=_to_decimal_cpw(entry.get("cpw_inr")),
             utilization_tier=utilization_tier,
             confidence_score=confidence_score,
             factors={
@@ -338,7 +321,6 @@ async def generate_usage_predictions(
                 "user_total_logs": entry.get("user_total_logs", user_total_logs),
                 "user_span_days": entry.get("user_span_days", user_span_days),
                 "is_underused": entry.get("is_underused"),
-                "currency": entry.get("currency", "INR"),
                 "message": entry.get("message"),
                 "guard": guard_meta,
                 "requested_mode": payload.mode,

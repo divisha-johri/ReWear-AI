@@ -291,6 +291,20 @@ void main() {
       final util = await api.getWardrobeUtilization();
       expect(util.utilizationPercentage, 70.0);
 
+      // Pending ML routes return [] for unconfigured recommendations and throw 501
+      // for unconfigured checkPurchase unless fallbackOnMissingRoute is true.
+      final recs = await api.getRecommendations();
+      expect(recs, isEmpty);
+      await expectLater(
+        () => api.checkPurchase(name: 'Test Tee'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 501)),
+      );
+      final fallbackCheck = await api.checkPurchase(
+        name: 'Test Tee',
+        fallbackOnMissingRoute: true,
+      );
+      expect(fallbackCheck.verdict, 'Consider Buying');
+
       // Straightforward runtime switch between live and mock modes.
       api.setUseMock(true);
       expect(await api.checkHealth(), isTrue);
@@ -801,7 +815,7 @@ void main() {
       );
 
       await expectLater(
-        () => api.getRecommendations(),
+        () => api.getRecommendations(fallbackOnMissingRoute: false),
         throwsA(
           isA<ApiException>()
               .having((e) => e.statusCode, 'statusCode', 404)
@@ -1344,7 +1358,7 @@ void main() {
 
       final api = ApiClient(
         useMock: false,
-        authToken: 'tok',
+        authToken: 'vision-jwt',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
       );
@@ -1357,6 +1371,239 @@ void main() {
           throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', code)),
         );
       }
+    });
+
+    test('configured ML endpoints integrate with FastAPI schemas and multipart upload', () async {
+      final calls = <String>[];
+      String? recBody;
+      String? usageBody;
+      String? purchaseContentType;
+      Uint8List? purchaseBodyBytes;
+      String? imageAuthHeader;
+
+      final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01]);
+
+      final mockHttp = MockClient((request) async {
+        calls.add('${request.method} ${request.url.path}');
+
+        if (request.method == 'POST' && request.url.path == '/recommendations/outfits') {
+          recBody = request.body;
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'generated_count': 1,
+              'recommendations': [
+                {
+                  'id': 'rec-1',
+                  'title': 'Casual Outfit #1',
+                  'rationale': 'Recommended for casual wear.',
+                  'confidence_score': 0.89,
+                  'suggested_item_ids': ['item-1', 'item-2'],
+                  'context': {'occasion': 'casual', 'weather_condition': 'hot'},
+                },
+              ],
+            }),
+            200,
+          );
+        }
+
+        if (request.method == 'POST' && request.url.path == '/usage-predictions') {
+          usageBody = request.body;
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'mode': 'ml',
+              'model_source': 'ml',
+              'user_total_logs': 10,
+              'forecasted_count': 2,
+              'not_enough_data_count': 1,
+              'predictions': [
+                {
+                  'clothing_item_id': 'item-1',
+                  'predicted_wears': 4.4,
+                  'utilization_tier': 'balanced',
+                  'confidence_score': 0.82,
+                  'clothing_item': {
+                    'id': 'item-1',
+                    'name': 'White Shirt',
+                    'category': 'Tops',
+                    'purchase_price': '1200.00',
+                    'wear_count': 6,
+                  },
+                },
+                {
+                  'clothing_item_id': 'item-2',
+                  'predicted_wears': 3.6,
+                  'utilization_tier': 'underused',
+                  'confidence_score': 0.74,
+                  'clothing_item': {
+                    'id': 'item-2',
+                    'name': 'Blue Jeans',
+                    'category': 'Bottoms',
+                    'purchase_price': '1800.00',
+                    'wear_count': 4,
+                  },
+                },
+              ],
+              'insufficient_data_items': [
+                {
+                  'clothing_item_id': 'item-3',
+                  'name': 'New Blazer',
+                  'category': 'Outerwear',
+                  'status': 'not_enough_data',
+                  'message': 'Not enough data yet',
+                  'observed_logs': 1,
+                  'log_span_days': 0.0,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+
+        if (request.method == 'POST' && request.url.path == '/purchase-checks') {
+          purchaseContentType = request.headers['content-type'];
+          purchaseBodyBytes = request.bodyBytes;
+          return http.Response(
+            jsonEncode({
+              'id': 'chk-1',
+              'item_name': 'Olive Overshirt',
+              'category': 'jacket',
+              'verdict': 'unique',
+              'compatibility_score': 0.84,
+              'redundancy_score': 0.18,
+              'analysis_summary': 'Low overlap with existing wardrobe.',
+              'matching_item_ids': ['item-1'],
+              'matching_items': [
+                {'id': 'item-1', 'name': 'White Shirt', 'category': 'shirt'},
+              ],
+              'matching_outfit_count': 3,
+            }),
+            201,
+          );
+        }
+
+        if (request.method == 'GET' && request.url.path == '/wardrobe/items/item-1/image') {
+          imageAuthHeader = request.headers['Authorization'];
+          return http.Response.bytes(
+            pngBytes,
+            200,
+            headers: {'content-type': 'image/png'},
+          );
+        }
+
+        return http.Response('{}', 404);
+      });
+
+      final apiMl = ApiClient(
+        useMock: false,
+        authToken: 'tok-live',
+        baseUrl: 'http://127.0.0.1:8000',
+        recommendationsEndpoint: '/recommendations/outfits',
+        usagePredictionEndpoint: '/usage-predictions',
+        purchaseCheckEndpoint: '/purchase-checks',
+        client: mockHttp,
+      );
+      addTearDown(apiMl.dispose);
+
+      final recs = await apiMl.getRecommendations(
+        occasion: 'casual',
+        season: 'Summer',
+        weatherCondition: 'hot',
+      );
+      expect(recs.length, 1);
+      expect(recs.first.id, 'rec-1');
+      expect(recs.first.clothingItemIds, ['item-1', 'item-2']);
+      expect(recs.first.description, 'Recommended for casual wear.');
+      expect(recs.first.compatibilityScore, closeTo(89.0, 0.01));
+      expect(recs.first.occasion, 'casual');
+      expect(jsonDecode(recBody!)['occasion'], 'casual');
+      expect(jsonDecode(recBody!)['weather_condition'], 'hot');
+
+      final prediction = await apiMl.getUsagePrediction();
+      expect(prediction.hasEnoughData, isTrue);
+      expect(prediction.totalWears, 10);
+      expect(prediction.predictedWears, 8);
+      expect(prediction.itemForecasts.length, 3);
+      expect(prediction.insufficientDataCount, 1);
+      expect(jsonDecode(usageBody!)['mode'], 'ml');
+
+      final purchase = await apiMl.checkPurchase(
+        name: 'Olive Overshirt',
+        category: 'Outerwear',
+        price: 2499,
+        imageBytes: pngBytes,
+        filename: 'overshirt.png',
+        occasion: 'casual',
+      );
+      expect(purchaseContentType, contains('multipart/form-data'));
+      expect(purchaseBodyBytes, isNotNull);
+      expect(purchaseBodyBytes!.length, greaterThan(pngBytes.length));
+      final purchaseBodyLatin1 = latin1.decode(purchaseBodyBytes!);
+      expect(
+        purchaseBodyLatin1.toLowerCase(),
+        contains('content-disposition: form-data; name="file"; filename="overshirt.png"'),
+      );
+      expect(purchaseBodyLatin1, contains(latin1.decode(pngBytes)));
+      expect(purchaseBodyLatin1, contains('Olive Overshirt'));
+      expect(purchase.verdict, 'unique');
+      expect(purchase.compatibilityScore, closeTo(84.0, 0.01));
+      expect(purchase.redundancyScore, closeTo(18.0, 0.01));
+      expect(purchase.similarItems, ['White Shirt (shirt)']);
+      expect(purchase.matchingOutfitCount, 3);
+
+      final fetchedImage = await apiMl.fetchClothingImageBytes('item-1');
+      expect(fetchedImage, pngBytes);
+      expect(imageAuthHeader, 'Bearer tok-live');
+
+      expect(calls, [
+        'POST /recommendations/outfits',
+        'POST /usage-predictions',
+        'POST /purchase-checks',
+        'GET /wardrobe/items/item-1/image',
+      ]);
+    });
+
+    test('getUsagePrediction preserves not_enough_data when backend returns insufficient history', () async {
+      final mockHttp = MockClient((request) async {
+        return http.Response(
+          jsonEncode({
+            'status': 'insufficient_data',
+            'detail': 'Insufficient wear history to generate forecasts yet.',
+            'mode': 'ml',
+            'model_source': 'ml',
+            'user_total_logs': 2,
+            'forecasted_count': 0,
+            'not_enough_data_count': 1,
+            'predictions': [],
+            'insufficient_data_items': [
+              {
+                'clothing_item_id': 'item-1',
+                'name': 'White Tee',
+                'status': 'not_enough_data',
+                'message': 'Need at least 3 logs',
+                'observed_logs': 2,
+              },
+            ],
+          }),
+          200,
+        );
+      });
+
+      final api = ApiClient(
+        useMock: false,
+        authToken: 'tok',
+        usagePredictionEndpoint: '/usage-predictions',
+        client: mockHttp,
+      );
+      addTearDown(api.dispose);
+
+      final prediction = await api.getUsagePrediction();
+      expect(prediction.hasEnoughData, isFalse);
+      expect(prediction.status, 'not_enough_data');
+      expect(prediction.predictedWears, 0);
+      expect(prediction.itemForecasts.length, 1);
+      expect(prediction.itemForecasts.first.isForecasted, isFalse);
     });
   });
 }

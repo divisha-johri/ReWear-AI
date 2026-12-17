@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
@@ -15,7 +17,7 @@ class DailyWearPage extends StatefulWidget {
   final ApiClient? apiClient;
   final bool isAuthenticated;
   final int syncVersion;
-  final Future<void> Function()? onWearLogged;
+  final FutureOr<void> Function()? onWearLogged;
 
   const DailyWearPage({
     super.key,
@@ -162,6 +164,7 @@ class _DailyWearPageState extends State<DailyWearPage> {
         context,
         '${item['name'] ?? 'Item'} marked as worn!',
       );
+      widget.onWearLogged?.call();
     } catch (error) {
       if (!mounted) return;
       AppFeedback.showError(context, 'Could not log wear: $error');

@@ -52,6 +52,14 @@ class OutfitRecommendation {
 
   bool get isAccepted => status == 'accepted';
 
+  int get compatibilityPercent {
+    final source =
+        compatibilityScore > 0 ? compatibilityScore : (confidenceScore ?? 0.0);
+    if (source <= 0) return 0;
+    final scaled = source <= 1.0 ? source * 100.0 : source;
+    return scaled.round().clamp(0, 100);
+  }
+
   static double? _parseNullableDouble(dynamic raw) {
     if (raw == null) return null;
     if (raw is num) return raw.toDouble();
@@ -80,7 +88,9 @@ class OutfitRecommendation {
 
     final parsedConfidence = _parseNullableDouble(json['confidence_score']);
     final parsedCompatibility = _parseNullableDouble(json['compatibility_score']);
-    final effectiveScore = parsedConfidence ?? parsedCompatibility ?? 0.0;
+    final rawScore = parsedCompatibility ?? parsedConfidence ?? 0.0;
+    final scaledCompatibility =
+        (rawScore > 0.0 && rawScore <= 1.0) ? rawScore * 100.0 : rawScore;
 
     final resolvedRationale = json['rationale']?.toString();
     final resolvedDescription =
@@ -104,7 +114,7 @@ class OutfitRecommendation {
       description: resolvedDescription,
       clothingItemIds: parsedIds,
       confidenceScore: parsedConfidence,
-      compatibilityScore: effectiveScore,
+      compatibilityScore: scaledCompatibility,
       status: (json['status'] ?? 'pending').toString(),
       items: parsedItems,
       imageUrl: json['image_url']?.toString() ??
@@ -135,6 +145,7 @@ class OutfitRecommendation {
       'compatibility_score': compatibilityScore,
       'status': status,
       if (imageUrl != null) 'image_url': imageUrl,
+      if (items.isNotEmpty) 'items': items.map((e) => e.toJson()).toList(),
       if (createdAt != null) 'created_at': createdAt!.toUtc().toIso8601String(),
       if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
     };

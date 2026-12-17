@@ -20,6 +20,8 @@ enum _PrivateImageStatus {
 /// image (`GET /wardrobe/items/{id}/image` or `GET /purchase-checks/{id}/image`),
 /// or external HTTP(S) image with neutral studio placeholders and loading/error states.
 class GarmentImage extends StatefulWidget {
+  static void clearCache() => PrivateImageCache.instance.clear();
+
   final String? itemId;
   final String? purchaseCheckId;
   final ApiClient? apiClient;
@@ -31,10 +33,10 @@ class GarmentImage extends StatefulWidget {
   final double borderRadius;
   final BoxFit fit;
   final double iconSize;
+  final Color? placeholderColor;
   final Widget? emptyFallback;
   final Widget? loadingFallback;
   final Widget? errorFallback;
-  final Color? placeholderColor;
 
   const GarmentImage({
     super.key,
@@ -49,10 +51,10 @@ class GarmentImage extends StatefulWidget {
     this.borderRadius = 14,
     this.fit = BoxFit.cover,
     this.iconSize = 28,
+    this.placeholderColor,
     this.emptyFallback,
     this.loadingFallback,
     this.errorFallback,
-    this.placeholderColor,
   });
 
   @override
@@ -282,7 +284,6 @@ class _GarmentImageState extends State<GarmentImage> {
             ),
           ),
         );
-
     if (widget.imageBase64.isNotEmpty) {
       try {
         final rawBase64 = widget.imageBase64.contains(',')

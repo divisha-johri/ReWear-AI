@@ -615,7 +615,6 @@ class ProfileContent extends StatelessWidget {
                 ),
               ),
             ],
-
             if (onToggleMockApi != null) ...[
               const SizedBox(height: 16),
               EditorialCard(
@@ -701,7 +700,7 @@ class ProfileContent extends StatelessWidget {
               ),
             ),
           ),
-            EditorialPillBadge(
+          EditorialPillBadge(
             label: value,
             backgroundColor: AppColors.softBeige,
             foregroundColor: AppColors.charcoal,
@@ -711,7 +710,6 @@ class ProfileContent extends StatelessWidget {
     );
   }
 }
-
 class _EditProfileSheet extends StatefulWidget {
   final UserProfile user;
   final ApiClient apiClient;

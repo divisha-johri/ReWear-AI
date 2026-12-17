@@ -182,7 +182,6 @@ class DatabaseArchitectureTests(unittest.TestCase):
                 clothing_item_id=item.id,
                 prediction_horizon_days=30,
                 predicted_wears=6.5,
-                predicted_cost_per_wear=Decimal("22.85"),
                 utilization_tier="high",
                 confidence_score=0.84,
                 factors={"season_match": 0.9},

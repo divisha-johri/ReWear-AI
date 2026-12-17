@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -13,8 +14,8 @@ import 'package:flutter_app/main.dart';
 import 'package:flutter_app/models/style_preference.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
-import 'package:flutter_app/sustainability_dashboard_page.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
+import 'package:flutter_app/widgets/garment_image.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -179,85 +180,8 @@ void main() {
     });
   });
 
-  group('SustainabilityDashboardPage & PurchaseCheckPage', () {
-    testWidgets('SustainabilityDashboardPage displays backend utilization and 30-Day Usage Forecast', (tester) async {
-      await tester.binding.setSurfaceSize(const Size(412, 915));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-
-      final mockHttp = MockClient((request) async {
-        if (request.url.path == '/analytics/overview') {
-          return http.Response(
-            jsonEncode({
-              'total_wardrobe_items': 5,
-              'total_outfits': 2,
-              'total_wear_logs': 14,
-            }),
-            200,
-          );
-        }
-        if (request.url.path == '/analytics/wardrobe-utilization') {
-          return http.Response(
-            jsonEncode({
-              'total_items': 5,
-              'worn_items': 4,
-              'unworn_items': 1,
-              'utilization_percentage': 80.0,
-            }),
-            200,
-          );
-        }
-        if (request.url.path == '/usage-predictions') {
-          return http.Response(
-            jsonEncode({
-              'status': 'ready',
-              'current_cost_per_wear': 150,
-              'predicted_cost_per_wear_30_days': 95,
-              'total_wears': 14,
-              'predicted_wears': 22,
-              'message': 'Projected reuse trend is improving.',
-            }),
-            200,
-          );
-        }
-        return http.Response('{}', 404);
-      });
-
-      final api = ApiClient(
-        useMock: false,
-        authToken: 'tok',
-        usagePredictionEndpoint: '/usage-predictions',
-        client: mockHttp,
-      );
-      addTearDown(api.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SustainabilityDashboardPage(
-            apiClient: api,
-            isAuthenticated: true,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      final scrollable = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text('30-Day Usage Forecast'),
-        200,
-        scrollable: scrollable,
-      );
-      expect(find.text('30-Day Usage Forecast'), findsOneWidget);
-      expect(find.text('Projected reuse trend is improving.'), findsOneWidget);
-
-      await tester.scrollUntilVisible(
-        find.text('80.0%'),
-        200,
-        scrollable: scrollable,
-      );
-      expect(find.text('80.0%'), findsOneWidget);
-    });
-
-    testWidgets('PurchaseCheckPage renders metadata inputs cleanly on mobile viewport', (tester) async {
+  group('PurchaseCheckPage & Analytics Integration', () {
+    testWidgets('PurchaseCheckPage renders metadata inputs and Occasion selector on mobile viewport', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -343,8 +267,16 @@ void main() {
       await tester.tap(find.text('Discover'));
       await tester.pumpAndSettle();
 
+      final discoverScroll = find.descendant(
+        of: find.byType(DiscoverPage),
+        matching: find.byType(Scrollable),
+      ).first;
       final markOutfitBtn = find.text('Mark Outfit as Worn').first;
-      await tester.ensureVisible(markOutfitBtn);
+      await tester.scrollUntilVisible(
+        markOutfitBtn,
+        300,
+        scrollable: discoverScroll,
+      );
       await tester.tap(markOutfitBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -352,9 +284,13 @@ void main() {
       expect(find.text('Outfit marked as reused!'), findsOneWidget);
       expect(await LocalWardrobeStorage.loadReusedItemsCount(), 2);
 
-      // Let the floating SnackBar dismiss before tapping the button again.
+      // Let the floating SnackBar dismiss and scroll to the button before tapping again.
       await tester.pump(const Duration(seconds: 5));
-      await tester.ensureVisible(markOutfitBtn);
+      await tester.scrollUntilVisible(
+        markOutfitBtn,
+        300,
+        scrollable: discoverScroll,
+      );
       await tester.tap(markOutfitBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -409,7 +345,6 @@ void main() {
       );
       expect(find.textContaining('1 items • 3 wears'), findsOneWidget);
     });
-
     testWidgets('DiscoverPage shows rule-based label and recommendation reason', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -476,7 +411,7 @@ void main() {
       expect(find.text('Request Virtual Try-On'), findsOneWidget);
     });
 
-    testWidgets('HomePage displays live stats and Sustainability Dashboard navigation', (tester) async {
+    testWidgets('HomePage displays live stats and wardrobe category breakdown', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -491,7 +426,7 @@ void main() {
           {
             'id': 'h-1',
             'name': 'Linen Shirt',
-            'category': 'Tops',
+            'category': 'shirt',
             'price': 1000,
             'wearCount': 2,
           },
@@ -504,6 +439,7 @@ void main() {
       expect(find.text('Wardrobe Used'), findsOneWidget);
       expect(find.text('100%'), findsOneWidget);
       expect(find.textContaining('Least-worn pick: Linen Shirt'), findsOneWidget);
+      expect(find.text('Tops: 1'), findsOneWidget);
 
       final dashBtn = find.text('Wardrobe Analytics');
       await tester.ensureVisible(dashBtn);
@@ -512,6 +448,137 @@ void main() {
 
       expect(find.text('Your Wardrobe Insights'), findsOneWidget);
       expect(find.textContaining('CPW'), findsNothing);
+    });
+
+    testWidgets('DiscoverPage calls POST /recommendations/outfits and renders AI Smart Rewear cards', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 915));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final calls = <String>[];
+      final mockHttp = MockClient((request) async {
+        calls.add('${request.method} ${request.url.path}');
+        if (request.method == 'GET' && request.url.path == '/outfits') {
+          return http.Response('[]', 200);
+        }
+        if (request.method == 'GET' && request.url.path == '/recommendations') {
+          return http.Response(
+            jsonEncode({'total': 0, 'skip': 0, 'limit': 20, 'items': []}),
+            200,
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/recommendations/outfits') {
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'generated_count': 1,
+              'recommendations': [
+                {
+                  'id': 'rec-ai-1',
+                  'title': 'Casual Outfit #1',
+                  'rationale': 'ML matched cotton tee and chinos for casual wear.',
+                  'confidence_score': 0.91,
+                  'suggested_item_ids': ['uuid-top-1', 'uuid-bottom-1'],
+                  'context': {'occasion': 'casual'},
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(
+        useMock: false,
+        authToken: 'tok',
+        recommendationsEndpoint: '/recommendations/outfits',
+        client: mockHttp,
+      );
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiscoverPage(
+              clothes: const [
+                {
+                  'id': 'uuid-top-1',
+                  'name': 'Cotton Tee',
+                  'category': 'T-shirt',
+                  'wearCount': 1,
+                },
+                {
+                  'id': 'uuid-bottom-1',
+                  'name': 'Chinos',
+                  'category': 'trousers',
+                  'wearCount': 2,
+                },
+              ],
+              apiClient: api,
+              isAuthenticated: true,
+              genderPreference: StyleGenderPreference.male,
+              onReused: (_, {occasion, weatherCondition}) async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(calls, contains('POST /recommendations/outfits'));
+      expect(find.text('Top 3 Outfit Recommendations'), findsOneWidget);
+      expect(find.text('Casual Outfit #1'), findsOneWidget);
+      expect(find.text('91% Match'), findsOneWidget);
+      expect(
+        find.text('ML matched cotton tee and chinos for casual wear.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('GarmentImage loads private local:// wardrobe image with Bearer auth', (tester) async {
+      GarmentImage.clearCache();
+      String? authHeader;
+      // 1x1 transparent PNG
+      final validPng = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+
+      final imageMockHttp = MockClient((request) async {
+        if (request.url.path == '/wardrobe/items/item-42/image') {
+          authHeader = request.headers['Authorization'];
+          return http.Response.bytes(validPng, 200);
+        }
+        return http.Response('{}', 404);
+      });
+
+      final imageApi = ApiClient(
+        useMock: false,
+        authToken: 'secret-jwt',
+        client: imageMockHttp,
+      );
+      addTearDown(imageApi.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GarmentImage(
+              itemId: 'item-42',
+              imageUrl: 'local://users/u1/items/item-42/abc.png',
+              apiClient: imageApi,
+              width: 60,
+              height: 60,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(authHeader, 'Bearer secret-jwt');
+      expect(find.byType(Image), findsOneWidget);
     });
 
     testWidgets('DiscoverPage loads, generates, and saves backend AI recommendations', (tester) async {

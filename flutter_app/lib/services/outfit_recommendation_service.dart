@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../core/wardrobe_constants.dart';
 import '../models/outfit_recommendation.dart';
 import '../models/style_preference.dart';
 import 'api_client.dart';
@@ -34,6 +35,7 @@ class CuratedOutfitLook {
   final String? assetImagePath;
   final bool isMockData;
   final String sourceLabel;
+  final int? compatibilityPercent;
 
   const CuratedOutfitLook({
     required this.id,
@@ -48,6 +50,7 @@ class CuratedOutfitLook {
     this.assetImagePath,
     this.isMockData = true,
     this.sourceLabel = 'Curated Lookbook (Mock Data)',
+    this.compatibilityPercent,
   });
 
   String get styleBadgeLabel {
@@ -80,14 +83,15 @@ class OutfitRecommendationService {
   static const List<String> allOccasionFilters = [
     'All',
     'Casual',
+    'College',
+    'Work',
+    'Party',
+    'Date',
+    'Ethnic',
     'Formal',
     'Traditional',
     'Streetwear',
     'Western',
-    'Ethnic',
-    'Party',
-    'Work',
-    'College',
   ];
 
   static const List<String> allWeatherFilters = [
@@ -131,10 +135,20 @@ class OutfitRecommendationService {
         isAuthenticated &&
         (apiClient.recommendationsEndpoint?.trim().isNotEmpty ?? false)) {
       try {
+        final isOutfitsPost =
+            apiClient.recommendationsEndpoint!.trim().endsWith('/outfits');
+        final normalizedWeather = normalizeWeatherConditionForBackend(weather);
         final remote = await apiClient.getRecommendations(
-          genderPreference: effectiveStyle?.apiValue ?? 'all',
-          occasion: occasion,
-          weather: weather,
+          genderPreference: isOutfitsPost
+              ? effectiveStyle?.apiValue
+              : (effectiveStyle?.apiValue ?? 'all'),
+          occasion: isOutfitsPost
+              ? (occasion == 'All' ? null : occasion.toLowerCase())
+              : occasion,
+          weather: isOutfitsPost ? null : weather,
+          weatherCondition: isOutfitsPost
+              ? (normalizedWeather.isEmpty ? null : normalizedWeather)
+              : null,
         );
         if (remote.isNotEmpty) {
           final mapped = remote.take(3).map((rec) {
@@ -150,7 +164,7 @@ class OutfitRecommendationService {
           );
         }
       } catch (e) {
-        debugPrint('Backend recommendations unavailable, using mock fallback: $e');
+        debugPrint('Backend recommendations unavailable, using lookbook fallback: $e');
       }
     }
 
@@ -174,9 +188,22 @@ class OutfitRecommendationService {
     StyleGenderPreference style,
     List<Map<String, dynamic>> wardrobe,
   ) {
-    final matched = wardrobe
-        .where((item) => rec.clothingItemIds.contains(item['id']?.toString()))
-        .toList();
+    final matched = <Map<String, dynamic>>[];
+    if (rec.items.isNotEmpty) {
+      for (final apiItem in rec.items) {
+        final localMatch = wardrobe.cast<Map<String, dynamic>?>().firstWhere(
+              (w) => w?['id']?.toString() == apiItem.id,
+              orElse: () => null,
+            );
+        matched.add(localMatch ?? apiItem.toLocalMap());
+      }
+    } else {
+      matched.addAll(
+        wardrobe
+            .where((item) => rec.clothingItemIds.contains(item['id']?.toString()))
+            .toList(),
+      );
+    }
 
     return CuratedOutfitLook(
       id: rec.id.isNotEmpty ? rec.id : 'api_${rec.title.hashCode}',
@@ -187,11 +214,12 @@ class OutfitRecommendationService {
       occasion: rec.occasion.isNotEmpty ? rec.occasion : 'Casual',
       weatherTags: const ['Any weather'],
       genderCategory: style,
+      compatibilityPercent: rec.compatibilityPercent,
       pieces: matched.isNotEmpty
-          ? matched.take(3).map((item) {
+          ? matched.take(4).map((item) {
               return OutfitPieceVisual(
                 name: item['name']?.toString() ?? 'Garment',
-                category: item['category']?.toString() ?? 'Tops',
+                category: categoryDisplayLabel(item['category']?.toString()),
                 swatchColor: _colorFromName(item['color']?.toString()),
                 icon: _iconForCategory(item['category']?.toString()),
               );
@@ -213,7 +241,7 @@ class OutfitRecommendationService {
       matchedWardrobeItems: matched,
       remoteImageUrl: rec.imageUrl,
       isMockData: false,
-      sourceLabel: 'Backend Recommendation API',
+      sourceLabel: 'Backend AI Recommender',
     );
   }
 
@@ -229,6 +257,15 @@ class OutfitRecommendationService {
     final scored = <(int score, CuratedOutfitLook look)>[];
 
     for (final look in _mockCatalog) {
+      if (!exploreAllStyles &&
+          targetStyle == StyleGenderPreference.male &&
+          look.pieces.any(
+            (p) => resolveOutfitSlot(p.category) == 'dress' ||
+                normalizeToMvpCategory(p.category) == 'skirt',
+          )) {
+        continue;
+      }
+
       var score = 0;
 
       if (exploreAllStyles) {
@@ -251,9 +288,11 @@ class OutfitRecommendationService {
       if (occasion == 'All') {
         score += 12;
       } else if (look.occasion.toLowerCase() == occasion.toLowerCase()) {
-        score += 45;
+        score += 80;
       } else if (_isRelatedOccasion(look.occasion, occasion)) {
-        score += 15;
+        score += 30;
+      } else {
+        score -= 25;
       }
 
       if (weather == 'Any weather' ||
@@ -281,7 +320,7 @@ class OutfitRecommendationService {
           assetImagePath: look.assetImagePath ?? _defaultAssetFor(look),
           isMockData: true,
           sourceLabel: matched.isNotEmpty
-              ? 'Mock Lookbook + Wardrobe Match'
+              ? 'Lookbook + Wardrobe Match'
               : 'Sample Lookbook (Mock Data)',
         ),
       ));
@@ -334,6 +373,12 @@ class OutfitRecommendationService {
         (la == 'college' && lb == 'streetwear')) {
       return true;
     }
+    if ((la == 'party' && lb == 'date') ||
+        (la == 'date' && lb == 'party') ||
+        (la == 'casual' && lb == 'date') ||
+        (la == 'date' && lb == 'casual')) {
+      return true;
+    }
     return false;
   }
 
@@ -346,11 +391,12 @@ class OutfitRecommendationService {
     final usedIds = <String>{};
 
     for (final piece in look.pieces) {
+      final pieceBucket = categoryFilterBucket(piece.category);
       final candidate = wardrobe.where((item) {
         final id = item['id']?.toString() ?? '';
         if (usedIds.contains(id)) return false;
-        final cat = (item['category']?.toString() ?? '').toLowerCase();
-        return cat == piece.category.toLowerCase();
+        return categoryFilterBucket(item['category']?.toString()) ==
+            pieceBucket;
       }).toList()
         ..sort((a, b) {
           final aw = (a['wearCount'] as num?)?.toInt() ?? 0;
@@ -416,7 +462,7 @@ class OutfitRecommendationService {
   }
 
   static IconData _iconForCategory(String? category) {
-    switch ((category ?? '').trim().toLowerCase()) {
+    switch (categoryFilterBucket(category).toLowerCase()) {
       case 'tops':
         return Icons.checkroom_outlined;
       case 'bottoms':

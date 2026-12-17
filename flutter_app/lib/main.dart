@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import 'auth_page.dart';
+import 'core/wardrobe_constants.dart';
 import 'daily_wear_page.dart';
 import 'models/clothing_item.dart';
 import 'models/style_preference.dart';
@@ -20,6 +21,7 @@ import 'services/offline_sync_service.dart';
 import 'services/private_image_cache.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
+import 'widgets/garment_image.dart';
 import 'widgets/ui_feedback.dart';
 
 export 'core/wardrobe_constants.dart';
@@ -28,6 +30,7 @@ export 'pages/home_page.dart';
 export 'pages/profile_page.dart';
 export 'pages/purchase_check_page.dart';
 export 'pages/wardrobe_page.dart';
+export 'sustainability_dashboard_page.dart';
 
 const Color forest = AppColors.forest;
 const Color cream = AppColors.cream;
@@ -61,11 +64,16 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
-  final ApiClient _apiClient = ApiClient();
+  final ApiClient _apiClient = ApiClient(
+    recommendationsEndpoint: '/recommendations/outfits',
+    usagePredictionEndpoint: '/usage-predictions',
+    purchaseCheckEndpoint: '/purchase-checks',
+  );
 
   int selectedIndex = 0;
   int _syncVersion = 0;
   bool isLoading = true;
+  bool _handlingUnauthorized = false;
 
   UserProfile? currentUser;
   StyleGenderPreference? genderPreference;
@@ -77,12 +85,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _apiClient.onUnauthorized = () => _handleSessionExpired();
     loadWardrobe();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _apiClient.onUnauthorized = null;
     _apiClient.dispose();
     super.dispose();
   }
@@ -107,7 +117,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   Future<void> loadWardrobe() async {
     try {
+      final previousUserId = currentUser?.id;
       currentUser = await AuthSessionService.restoreSession(_apiClient);
+      if (currentUser != null &&
+          previousUserId != null &&
+          previousUserId != currentUser!.id) {
+        await LocalWardrobeStorage.clearAllUserState();
+        GarmentImage.clearCache();
+      }
+
       var localClothes = await LocalWardrobeStorage.loadWardrobe();
       clothes = localClothes;
 
@@ -127,6 +145,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
               localClothes,
             );
             await LocalWardrobeStorage.saveWardrobe(clothes);
+
+            try {
+              final wearLogs = await _apiClient.getWearLogs(limit: 200);
+              reusedItems = await LocalWardrobeStorage.syncDailyLogsFromWearLogs(
+                wearLogs,
+                wardrobeItems: clothes,
+              );
+            } catch (e) {
+              debugPrint('Wear logs sync skipped: $e');
+            }
           } on ApiException catch (e) {
             if (e.isUnauthorized) {
               await _handleSessionExpired();
@@ -141,16 +169,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
       reusedItems = await LocalWardrobeStorage.loadReusedItemsCount();
       todayWearIds = await LocalWardrobeStorage.loadWornIdsForDate();
-      genderPreference = await LocalWardrobeStorage.loadGenderPreference();
-      if (genderPreference == null &&
-          currentUser?.stylePreferences?['gender'] != null) {
-        final remotePref = StyleGenderPreference.fromStorage(
-          currentUser!.stylePreferences!['gender'].toString(),
-        );
-        if (remotePref != null) {
-          genderPreference = remotePref;
-          await LocalWardrobeStorage.saveGenderPreference(remotePref);
-        }
+
+      final serverGenderPref = StyleGenderPreference.fromStorage(
+        currentUser?.genderPreference ??
+            currentUser?.stylePreferences?['gender']?.toString(),
+      );
+      if (serverGenderPref != null) {
+        genderPreference = serverGenderPref;
+        await LocalWardrobeStorage.saveGenderPreference(serverGenderPref);
+      } else {
+        genderPreference = await LocalWardrobeStorage.loadGenderPreference();
       }
       _syncVersion++;
     } catch (e) {
@@ -163,6 +191,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> openAuthPage({bool initialIsSignUp = false}) async {
+    final previousUserId = currentUser?.id;
     final user = await Navigator.push<UserProfile>(
       context,
       AppPageRoute<UserProfile>(
@@ -174,8 +203,18 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     );
 
     if (user != null && mounted) {
+      if (previousUserId != user.id) {
+        await LocalWardrobeStorage.clearAllUserState();
+        GarmentImage.clearCache();
+      }
       setState(() {
         currentUser = user;
+        clothes = [];
+        todayWearIds = [];
+        reusedItems = 0;
+        genderPreference = StyleGenderPreference.fromStorage(
+          user.genderPreference,
+        );
       });
       await loadWardrobe();
       if (!mounted) return;
@@ -242,12 +281,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   Future<void> logout() async {
     await AuthSessionService.logout(_apiClient);
+    await LocalWardrobeStorage.clearAllUserState();
+    GarmentImage.clearCache();
     if (!mounted) return;
     setState(() {
       currentUser = null;
       clothes = [];
       todayWearIds = [];
       reusedItems = 0;
+      genderPreference = null;
+      _syncVersion++;
     });
     AppFeedback.showInfo(context, 'Signed out and cleared local account data.');
   }
@@ -256,17 +299,26 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() {
       currentUser = updated;
+      final serverGender = StyleGenderPreference.fromStorage(
+        updated.genderPreference,
+      );
+      if (serverGender != null) {
+        genderPreference = serverGender;
+      }
     });
   }
 
   Future<void> _handleAccountDeleted() async {
+    GarmentImage.clearCache();
     if (!mounted) return;
     setState(() {
       currentUser = null;
       clothes = [];
       todayWearIds = [];
       reusedItems = 0;
+      genderPreference = null;
       selectedIndex = 0;
+      _syncVersion++;
     });
     AppFeedback.showInfo(
       context,
@@ -275,34 +327,45 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _handleSessionExpired() async {
-    final pendingCount = await OfflineSyncService.instance.pendingCount();
-    if (pendingCount > 0) {
-      _apiClient.setAuthToken(null);
-      PrivateImageCache.instance.clear();
-      await AuthSessionService.clearSession();
+    if (_handlingUnauthorized) return;
+    _handlingUnauthorized = true;
+    try {
+      final pendingCount = await OfflineSyncService.instance.pendingCount();
+      if (pendingCount > 0) {
+        _apiClient.setAuthToken(null);
+        PrivateImageCache.instance.clear();
+        GarmentImage.clearCache();
+        await AuthSessionService.clearSession();
+        if (!mounted) return;
+        setState(() {
+          currentUser = null;
+        });
+        AppFeedback.showWarning(
+          context,
+          'Session expired. $pendingCount offline change(s) preserved until you sign in again.',
+        );
+        return;
+      }
+
+      await AuthSessionService.logout(_apiClient);
+      await LocalWardrobeStorage.clearAllUserState();
+      GarmentImage.clearCache();
       if (!mounted) return;
       setState(() {
         currentUser = null;
+        clothes = [];
+        todayWearIds = [];
+        reusedItems = 0;
+        genderPreference = null;
+        _syncVersion++;
       });
       AppFeedback.showWarning(
         context,
-        'Session expired. $pendingCount offline change(s) preserved until you sign in again.',
+        'Your session has expired. Please sign in again.',
       );
-      return;
+    } finally {
+      _handlingUnauthorized = false;
     }
-
-    await AuthSessionService.logout(_apiClient);
-    if (!mounted) return;
-    setState(() {
-      currentUser = null;
-      clothes = [];
-      todayWearIds = [];
-      reusedItems = 0;
-    });
-    AppFeedback.showWarning(
-      context,
-      'Your session has expired. Please sign in again.',
-    );
   }
 
   Future<void> saveWardrobe() async {
@@ -319,19 +382,56 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         ? newItem['id'].toString()
         : 'wardrobe_${DateTime.now().microsecondsSinceEpoch}_${clothes.length}';
     newItem['id'] = localTempId;
+    final existingHexes =
+        (newItem['dominant_hex_codes'] ?? newItem['dominantHexCodes']) as List?;
 
     var queuedOffline = false;
     if (currentUser != null) {
       ClothingItem? created;
       try {
-        created = await _apiClient.addClothing(
+        var activeItem = await _apiClient.addClothing(
           ClothingItem.fromJson(newItem),
         );
+        created = activeItem;
         if (imageBase64.isNotEmpty) {
           final bytes = base64Decode(imageBase64);
-          created = await _apiClient.uploadClothingImage(created.id, bytes);
+          try {
+            activeItem = await _apiClient.uploadClothingImage(
+              activeItem.id,
+              bytes,
+            );
+            created = activeItem;
+          } catch (uploadError) {
+            if (!OfflineSyncService.isTransientFailure(uploadError) &&
+                !(uploadError is ApiException && uploadError.isUnauthorized)) {
+              // Roll back empty DB record so permanent image errors do not leave an orphan item.
+              try {
+                await _apiClient.deleteClothing(activeItem.id);
+              } catch (_) {}
+              created = null;
+            }
+            rethrow;
+          }
+          if (existingHexes == null || existingHexes.isEmpty) {
+            try {
+              final analyzed = await _apiClient.analyzeClothingItem(
+                activeItem.id,
+                applySuggestions: true,
+                includeEmbedding: true,
+              );
+              final updatedRaw = analyzed['item'];
+              if (updatedRaw is Map) {
+                activeItem = ClothingItem.fromJson(
+                  Map<String, dynamic>.from(updatedRaw),
+                );
+                created = activeItem;
+              }
+            } catch (analyzeError) {
+              debugPrint('Auto vision analyze after upload failed: $analyzeError');
+            }
+          }
         }
-        newItem = created.copyWith(imageBase64: imageBase64).toLocalMap();
+        newItem = activeItem.copyWith(imageBase64: imageBase64).toLocalMap();
       } catch (e) {
         debugPrint('Backend addClothing failed, queueing for offline sync: $e');
         if (created != null) {
@@ -377,6 +477,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     if (queuedOffline) {
       newItem['pendingSync'] = true;
     }
+    newItem['id'] = (newItem['id']?.toString().isNotEmpty ?? false)
+        ? newItem['id']
+        : localTempId;
     setState(() {
       clothes.add(newItem);
       _syncVersion++;
@@ -392,8 +495,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   Future<void> deleteClothing(int index) async {
     if (index < 0 || index >= clothes.length) return;
-    final removedName = clothes[index]['name']?.toString() ?? 'Item';
-    final id = clothes[index]['id']?.toString() ?? '';
+    final removed = Map<String, dynamic>.from(clothes[index]);
+    final removedName = removed['name']?.toString() ?? 'Item';
+    final id = removed['id']?.toString() ?? '';
 
     setState(() {
       clothes.removeAt(index);
@@ -409,12 +513,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       } catch (e) {
         debugPrint('Backend deleteClothing failed, queueing: $e');
         if (OfflineSyncService.isTransientFailure(e) ||
-            (e is ApiException && e.isUnauthorized)) {
+            (e is ApiException && e.isUnauthorized) ||
+            e is! ApiException) {
           await OfflineSyncService.instance.enqueueWardrobeDelete(id);
           if (e is ApiException && e.isUnauthorized) {
             await _handleSessionExpired();
           }
-        } else if (e is ApiException && !e.isNotFound) {
+        } else if (!e.isNotFound) {
           await OfflineSyncService.instance.enqueueWardrobeDelete(id);
         }
       }
@@ -446,7 +551,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final newImage = merged['imageBase64']?.toString() ?? '';
     final oldImage = previous['imageBase64']?.toString() ?? '';
     final model = ClothingItem.fromJson(merged);
-    final updatePayload = model.toCreateJson();
+    final updatePayload = model.toUpdateJson();
     final changedImageBase64 =
         (newImage.isNotEmpty && newImage != oldImage) ? newImage : null;
 
@@ -564,9 +669,24 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   Future<void> updateGenderPreference(StyleGenderPreference preference) async {
     await LocalWardrobeStorage.saveGenderPreference(preference);
+    if (currentUser != null) {
+      try {
+        final updatedUser = await _apiClient.updateProfile(
+          genderPreference: preference.apiValue,
+        );
+        currentUser = updatedUser;
+        final token = _apiClient.authToken;
+        if (token != null) {
+          await AuthSessionService.saveSession(token: token, user: updatedUser);
+        }
+      } catch (e) {
+        debugPrint('Could not sync gender preference to backend: $e');
+      }
+    }
     if (!mounted) return;
     setState(() {
       genderPreference = preference;
+      _syncVersion++;
     });
   }
 
@@ -599,14 +719,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       });
     }
 
-    final normalizedWeather =
-        weatherCondition == 'Any weather' ? null : weatherCondition;
+    final rawWeather = normalizeWeatherConditionForBackend(weatherCondition);
+    final normalizedWeather = rawWeather.isEmpty ? null : rawWeather;
+    final normalizedOccasion = occasion?.toLowerCase();
     for (final id in result.newlyLoggedIds) {
       if (currentUser != null && !OfflineSyncService.isTemporaryLocalId(id)) {
         try {
           await _apiClient.createWearLog(
             clothingItemId: id,
-            occasion: occasion,
+            occasion: normalizedOccasion,
             weatherCondition: normalizedWeather,
           );
           continue;
@@ -620,7 +741,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
           if (e is ApiException && e.isUnauthorized) {
             await OfflineSyncService.instance.enqueueWearLogCreate(
               clothingItemId: id,
-              occasion: occasion,
+              occasion: normalizedOccasion,
               weatherCondition: normalizedWeather,
             );
             await _handleSessionExpired();
@@ -630,7 +751,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       }
       await OfflineSyncService.instance.enqueueWearLogCreate(
         clothingItemId: id,
-        occasion: occasion,
+        occasion: normalizedOccasion,
         weatherCondition: normalizedWeather,
       );
     }

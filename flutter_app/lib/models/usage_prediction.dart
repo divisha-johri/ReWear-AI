@@ -1,7 +1,35 @@
 import 'clothing_item.dart';
 
-/// Usage prediction record compatible with FastAPI's `UsagePredictionDetailRead`
-/// and summary forecast cards.
+/// Per-item 30-day usage forecast entry returned inside `POST /usage-predictions`.
+class ItemUsageForecast {
+  final String clothingItemId;
+  final String itemName;
+  final String? category;
+  final double? predictedWears;
+  final String? utilizationTier;
+  final double? confidenceScore;
+  final String status;
+  final String message;
+  final int currentWearCount;
+
+  const ItemUsageForecast({
+    required this.clothingItemId,
+    required this.itemName,
+    this.category,
+    this.predictedWears,
+    this.utilizationTier,
+    this.confidenceScore,
+    this.status = 'ok',
+    this.message = '',
+    this.currentWearCount = 0,
+  });
+
+  bool get isForecasted =>
+      status != 'not_enough_data' && predictedWears != null;
+}
+
+/// Usage prediction record compatible with FastAPI's `UsagePredictionDetailRead`,
+/// batch `UsagePredictionGenerateResponse`, and summary forecast cards.
 class UsagePrediction {
   final String? id;
   final String? userId;
@@ -21,6 +49,8 @@ class UsagePrediction {
   final DateTime? predictedAt;
   final DateTime? createdAt;
   final DateTime? updatedAt;
+  final List<ItemUsageForecast> itemForecasts;
+  final int insufficientDataCount;
 
   const UsagePrediction({
     this.id,
@@ -41,6 +71,8 @@ class UsagePrediction {
     this.predictedAt,
     this.createdAt,
     this.updatedAt,
+    this.itemForecasts = const [],
+    this.insufficientDataCount = 0,
   }) : predictedWearsExact = predictedWearsExact ?? predictedWears * 1.0;
 
   bool get hasEnoughData =>
@@ -66,18 +98,142 @@ class UsagePrediction {
   }
 
   static double? _parseNullableDouble(dynamic raw) {
-    if (raw == null) return null;
+    if (raw == null || raw is bool) return null;
     if (raw is num) return raw.toDouble();
     return double.tryParse(raw.toString());
   }
 
   static int? _parseNullableInt(dynamic raw) {
-    if (raw == null) return null;
+    if (raw == null || raw is bool) return null;
     if (raw is num) return raw.toInt();
     return int.tryParse(raw.toString());
   }
 
+  static int _parseInt(dynamic raw) {
+    if (raw == null || raw is bool) return 0;
+    if (raw is num) return raw.toInt();
+    return int.tryParse(raw.toString()) ?? 0;
+  }
+
   factory UsagePrediction.fromJson(Map<String, dynamic> json) {
+    final rawList = (json['predictions'] ?? json['items']) as List<dynamic>?;
+    final rawInsufficient = json['insufficient_data_items'] as List<dynamic>?;
+
+    if (rawList != null || rawInsufficient != null) {
+      final allForecasts = <ItemUsageForecast>[];
+
+      for (final entry in rawList ?? const <dynamic>[]) {
+        if (entry is! Map) continue;
+        final map = Map<String, dynamic>.from(entry);
+        final clothingItem = map['clothing_item'] is Map
+            ? Map<String, dynamic>.from(map['clothing_item'] as Map)
+            : null;
+        final factors = map['factors'] is Map
+            ? Map<String, dynamic>.from(map['factors'] as Map)
+            : null;
+
+        final predictedWears = _parseNullableDouble(
+          map['predicted_wears'] ?? map['predicted_30d_wears'],
+        );
+        final entryStatus = (map['status'] ?? '').toString().trim();
+        final resolvedStatus =
+            (entryStatus == 'not_enough_data' || predictedWears == null)
+                ? 'not_enough_data'
+                : 'ok';
+
+        final rawItemWears =
+            clothingItem?['wear_count'] ?? factors?['observed_logs'];
+
+        allForecasts.add(
+          ItemUsageForecast(
+            clothingItemId: (map['clothing_item_id'] ?? '').toString(),
+            itemName: (clothingItem?['name'] ??
+                    map['name'] ??
+                    'Wardrobe Item')
+                .toString(),
+            category: clothingItem?['category']?.toString(),
+            predictedWears: predictedWears,
+            utilizationTier: map['utilization_tier']?.toString(),
+            confidenceScore: _parseNullableDouble(map['confidence_score']),
+            status: resolvedStatus,
+            message: (factors?['message'] ?? map['message'] ?? '').toString(),
+            currentWearCount: _parseInt(rawItemWears),
+          ),
+        );
+      }
+
+      for (final entry in rawInsufficient ?? const <dynamic>[]) {
+        if (entry is! Map) continue;
+        final map = Map<String, dynamic>.from(entry);
+        allForecasts.add(
+          ItemUsageForecast(
+            clothingItemId: (map['clothing_item_id'] ?? '').toString(),
+            itemName: (map['name'] ?? 'Wardrobe Item').toString(),
+            category: map['category']?.toString(),
+            predictedWears: null,
+            status: 'not_enough_data',
+            message: (map['message'] ?? 'Log more wears to unlock forecast')
+                .toString(),
+            currentWearCount: _parseInt(map['observed_logs']),
+          ),
+        );
+      }
+
+      final forecasted =
+          allForecasts.where((f) => f.isForecasted).toList(growable: false);
+      final insufficientCount =
+          (json['not_enough_data_count'] as num?)?.toInt() ??
+              allForecasts.where((f) => !f.isForecasted).length;
+
+      final userTotalLogs = _parseInt(json['user_total_logs']);
+      final summedWearCount = allForecasts.fold<int>(
+        0,
+        (sum, item) => sum + item.currentWearCount,
+      );
+      final totalWears = userTotalLogs > 0 ? userTotalLogs : summedWearCount;
+
+      final topStatus = (json['status'] ?? '').toString().trim();
+      final isInsufficient = forecasted.isEmpty ||
+          topStatus == 'insufficient_data' ||
+          topStatus == 'not_enough_data';
+
+      if (isInsufficient) {
+        final detailMsg =
+            (json['detail'] ?? json['message'] ?? '').toString().trim();
+        return UsagePrediction(
+          status: 'not_enough_data',
+          totalWears: totalWears,
+          predictedWears: 0,
+          message: detailMsg.isNotEmpty
+              ? detailMsg
+              : 'Log more wears to unlock forecast',
+          itemForecasts: allForecasts,
+          insufficientDataCount: insufficientCount,
+        );
+      }
+
+      final totalPredictedWears = forecasted.fold<double>(
+        0.0,
+        (sum, item) => sum + (item.predictedWears ?? 0.0),
+      );
+
+      final detailMsg = (json['detail'] ?? json['message'] ?? '').toString().trim();
+      final resolvedMsg = detailMsg.isNotEmpty
+          ? detailMsg
+          : '30-day forecast ready for ${forecasted.length} item(s)'
+              '${insufficientCount > 0 ? ' ($insufficientCount need more wears)' : ''}.';
+
+      return UsagePrediction(
+        status: 'ready',
+        totalWears: totalWears,
+        predictedWears: totalPredictedWears.round(),
+        predictedWearsExact: totalPredictedWears,
+        message: resolvedMsg,
+        itemForecasts: allForecasts,
+        insufficientDataCount: insufficientCount,
+      );
+    }
+
     final rawFactors = json['factors'];
     final factorsMap = rawFactors is Map
         ? Map<String, dynamic>.from(rawFactors)
@@ -116,8 +272,6 @@ class UsagePrediction {
         ) ??
         0.0;
 
-    // FastAPI `UsagePredictionDetailRead` omits `status` when persisted; treat
-    // records carrying an id/predicted_wears as ready unless explicitly flagged.
     final bool looksLikeDetailRecord =
         json['id'] != null ||
         json['clothing_item_id'] != null ||
@@ -165,9 +319,6 @@ class UsagePrediction {
       if (clothingItemId != null) 'clothing_item_id': clothingItemId,
       'prediction_horizon_days': predictionHorizonDays,
       'status': status,
-      'current_cost_per_wear': currentCostPerWear,
-      'predicted_cost_per_wear': predictedCostPerWear30Days,
-      'predicted_cost_per_wear_30_days': predictedCostPerWear30Days,
       'total_wears': totalWears,
       'predicted_wears': predictedWearsExact,
       if (utilizationTier != null) 'utilization_tier': utilizationTier,

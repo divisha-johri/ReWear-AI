@@ -243,7 +243,7 @@ def test_normalization_types_and_outfit_expansion() -> str:
 
     blazer = next(it for it in norm_items if it and it["name"] == "Navy Structured Blazer")
     assert isinstance(blazer["id"], str)
-    assert blazer["price_inr"] == 0.0 and blazer["purchase_price"] == 0.0
+    assert blazer["price_inr"] == 0.0 and blazer["purchase_price"] is None
 
     kurta_shirt = next(it for it in norm_items if it and it["name"] == "Crisp Cotton Kurta Shirt")
     assert kurta_shirt["subcategory"] == "shirt"
@@ -323,11 +323,10 @@ def test_predict_usage_ml_and_baseline_modes() -> str:
         p for p in ml_res["predictions"] if p["name"] == "Crisp Cotton Kurta Shirt"
     )
     assert kurta_pred["status"] == "ok"
-    assert kurta_pred["currency"] == "INR" and isinstance(kurta_pred["cpw_inr"], float)
+    assert "cpw_inr" not in kurta_pred
     return (
         f"ml_forecasted={ml_res['summary']['forecasted_items']}/7, "
-        f"guarded={ml_res['summary']['not_enough_data_items']}, "
-        f"kurta_cpw=₹{kurta_pred['cpw_inr']:.2f}"
+        f"guarded={ml_res['summary']['not_enough_data_items']}"
     )
 
 

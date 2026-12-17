@@ -1,3 +1,4 @@
+import '../core/wardrobe_constants.dart';
 import '../services/private_image_cache.dart';
 
 /// Wardrobe item model compatible with both FastAPI (`ClothingItemRead`)
@@ -51,10 +52,34 @@ class ClothingItem {
     this.updatedAt,
   });
 
-  // Calculate cost per wear in rupees.
   double get costPerWear {
     if (wearCount <= 0) return purchasePrice;
     return purchasePrice / wearCount;
+  }
+
+  List<String> get colorPaletteNames {
+    final raw = attributes?['color_palette_names'];
+    if (raw is List) {
+      return raw
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+    }
+    if (color != null && color!.trim().isNotEmpty) {
+      return [color!.trim()];
+    }
+    return const [];
+  }
+
+  List<String> get occasions {
+    final raw = attributes?['occasions'];
+    if (raw is List) {
+      return raw
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+    }
+    return const [];
   }
 
   // Convert JSON received from the backend or local storage into a ClothingItem.
@@ -64,10 +89,14 @@ class ClothingItem {
         ? Map<String, dynamic>.from(rawAttributes)
         : null;
 
+    final visionAnalysis = attributesMap?['vision_analysis'] is Map
+        ? Map<String, dynamic>.from(attributesMap!['vision_analysis'] as Map)
+        : null;
     final rawHexList =
         (json['dominant_hex_codes'] ??
                 json['dominantHexCodes'] ??
-                attributesMap?['dominant_hex_codes'])
+                attributesMap?['dominant_hex_codes'] ??
+                visionAnalysis?['dominant_hex_codes'])
             as List<dynamic>?;
     final singleHex = json['dominantHexCode']?.toString();
     final dominantHexCodes = rawHexList != null
@@ -136,10 +165,14 @@ class ClothingItem {
       if (isUncertain) 'is_uncertain': true,
     };
     final roundedPrice = double.parse(purchasePrice.toStringAsFixed(2));
+    final normalizedCategory = normalizeToMvpCategory(category);
+    final sanitizedImageUrl = imageUrl.trim().startsWith('local://')
+        ? ''
+        : imageUrl.trim();
 
     return {
       'name': name,
-      'category': category,
+      'category': normalizedCategory,
       if (subcategory != null && subcategory!.isNotEmpty)
         'subcategory': subcategory,
       if (color != null && color!.isNotEmpty) 'color': color,
@@ -147,14 +180,49 @@ class ClothingItem {
       if (size != null && size!.isNotEmpty) 'size': size,
       if (season != null && season!.isNotEmpty) 'season': season,
       if (material != null && material!.isNotEmpty) 'material': material,
-      if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://'))
-        'image_url': imageUrl,
+      if (sanitizedImageUrl.startsWith('http://') ||
+          sanitizedImageUrl.startsWith('https://'))
+        'image_url': sanitizedImageUrl,
       'purchase_price': roundedPrice,
       if (purchaseDate != null)
         'purchase_date': purchaseDate!.toIso8601String().split('T').first,
       'wear_count': wearCount,
       if (lastWornAt != null)
         'last_worn_at': lastWornAt!.toUtc().toIso8601String(),
+      'is_archived': isArchived,
+      if (mergedAttributes.isNotEmpty) 'attributes': mergedAttributes,
+    };
+  }
+
+  /// Payload for `PATCH /wardrobe/items/{id}` (`ClothingItemUpdateRequest`).
+  /// Excludes `local://` private storage URIs so backend URL validation never
+  /// rejects legitimate detail/category edits.
+  Map<String, dynamic> toUpdateJson() {
+    final mergedAttributes = <String, dynamic>{
+      ...?attributes,
+      if (dominantHexCodes.isNotEmpty) 'dominant_hex_codes': dominantHexCodes,
+      'is_uncertain': isUncertain,
+    };
+    final roundedPrice = double.parse(purchasePrice.toStringAsFixed(2));
+    final normalizedCategory = normalizeToMvpCategory(category);
+    final sanitizedImageUrl = imageUrl.trim().startsWith('local://')
+        ? ''
+        : imageUrl.trim();
+
+    return {
+      'name': name,
+      'category': normalizedCategory,
+      if (subcategory != null && subcategory!.isNotEmpty)
+        'subcategory': subcategory,
+      if (color != null && color!.isNotEmpty) 'color': color,
+      if (brand != null && brand!.isNotEmpty) 'brand': brand,
+      if (size != null && size!.isNotEmpty) 'size': size,
+      if (season != null && season!.isNotEmpty) 'season': season,
+      if (material != null && material!.isNotEmpty) 'material': material,
+      if (sanitizedImageUrl.startsWith('http://') ||
+          sanitizedImageUrl.startsWith('https://'))
+        'image_url': sanitizedImageUrl,
+      'purchase_price': roundedPrice,
       'is_archived': isArchived,
       if (mergedAttributes.isNotEmpty) 'attributes': mergedAttributes,
     };

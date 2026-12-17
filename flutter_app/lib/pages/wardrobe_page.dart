@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -92,6 +95,7 @@ class _WardrobePageState extends State<WardrobePage> {
           isEdit: isEdit,
           original: original,
           apiClient: widget.apiClient,
+          isAuthenticated: widget.isAuthenticated,
           canUseRemoteVision: _canUseRemoteVision,
           autoAnalyzeOnOpen: autoAnalyze,
           onSessionExpired: widget.onSessionExpired,
@@ -101,8 +105,6 @@ class _WardrobePageState extends State<WardrobePage> {
           onSubmit: (payload) async {
             if (isEdit) {
               await widget.onUpdate(editIndex, payload);
-              if (!mounted) return;
-              AppFeedback.showSuccess(context, 'Clothing details updated.');
             } else {
               await widget.onAdd(payload);
             }
@@ -146,19 +148,25 @@ class _WardrobePageState extends State<WardrobePage> {
     final filteredClothes = widget.clothes.asMap().entries.where((entry) {
       final item = entry.value;
       if (selectedFilter != 'All' &&
-          (item['category']?.toString().toLowerCase() ?? '') !=
-              selectedFilter.toLowerCase()) {
+          !categoryMatchesFilter(item['category']?.toString(), selectedFilter)) {
         return false;
       }
       if (selectedSeason != 'All' &&
-          (item['season']?.toString().toLowerCase() ?? '') !=
-              selectedSeason.toLowerCase()) {
+          normalizeSeasonForBackend(item['season']?.toString()) !=
+              normalizeSeasonForBackend(selectedSeason)) {
         return false;
       }
-      if (selectedColor != 'All' &&
-          (item['color']?.toString().toLowerCase() ?? '') !=
-              selectedColor.toLowerCase()) {
-        return false;
+      if (selectedColor != 'All') {
+        final primaryColor = (item['color']?.toString() ?? '').toLowerCase();
+        final attrs = item['attributes'] is Map
+            ? Map<String, dynamic>.from(item['attributes'] as Map)
+            : null;
+        final palette = (attrs?['color_palette_names'] as List<dynamic>? ?? [])
+            .map((e) => e.toString().toLowerCase());
+        if (primaryColor != selectedColor.toLowerCase() &&
+            !palette.contains(selectedColor.toLowerCase())) {
+          return false;
+        }
       }
       if (normalizedQuery.isNotEmpty) {
         final searchable = [
@@ -481,11 +489,16 @@ class _WardrobePageState extends State<WardrobePage> {
     final imageUrl =
         item['imageUrl']?.toString() ?? item['image_url']?.toString() ?? '';
     final hex = item['dominantHexCode']?.toString() ?? '#EDE4D5';
+    final rawHexList =
+        (item['dominant_hex_codes'] ?? item['dominantHexCodes']) as List?;
+    final paletteHexes = (rawHexList != null && rawHexList.isNotEmpty)
+        ? rawHexList.map((e) => e.toString()).take(3).toList()
+        : <String>[hex];
     final colorName = item['color']?.toString() ?? '';
     final brand = item['brand']?.toString() ?? '';
-    final category = item['category']?.toString() ?? '';
+    final category = categoryDisplayLabel(item['category']?.toString());
     final needsReview = item['isUncertain'] == true ||
-        category.toLowerCase() == 'uncertain';
+        (item['category']?.toString().toLowerCase() ?? '') == 'uncertain';
 
     return LuxuryPressScale(
       onTap: () => _editClothing(originalIndex),
@@ -589,17 +602,26 @@ class _WardrobePageState extends State<WardrobePage> {
                         Positioned(
                           top: 8,
                           right: 8,
-                          child: Container(
-                            width: 20,
-                            height: 20,
-                            decoration: BoxDecoration(
-                              color: colorFromHexSafe(hex),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: AppColors.white,
-                                width: 1.8,
-                              ),
-                            ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (var i = 0; i < paletteHexes.length; i++)
+                                Transform.translate(
+                                  offset: Offset(-4.0 * i, 0),
+                                  child: Container(
+                                    width: 18,
+                                    height: 18,
+                                    decoration: BoxDecoration(
+                                      color: colorFromHexSafe(paletteHexes[i]),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: AppColors.white,
+                                        width: 1.6,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                         Positioned(
@@ -760,6 +782,7 @@ class _ClothingFormSheet extends StatefulWidget {
   final bool isEdit;
   final Map<String, dynamic> original;
   final ApiClient? apiClient;
+  final bool isAuthenticated;
   final bool canUseRemoteVision;
   final bool autoAnalyzeOnOpen;
   final Future<void> Function()? onSessionExpired;
@@ -772,6 +795,7 @@ class _ClothingFormSheet extends StatefulWidget {
     required this.isEdit,
     required this.original,
     this.apiClient,
+    this.isAuthenticated = false,
     this.canUseRemoteVision = false,
     this.autoAnalyzeOnOpen = false,
     this.onSessionExpired,
@@ -796,11 +820,16 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
   late String _category;
   late String _imageBase64;
   late String _selectedColorName;
-  late String _dominantHex;
+  late List<String> _dominantHexCodes;
+  late List<String> _colorPaletteNames;
+  late Set<String> _selectedOccasions;
   late String _season;
   late bool _needsReview;
   bool _isPickingImage = false;
+  bool _isAnalyzingImage = false;
   bool _isSaving = false;
+  String? _analysisNote;
+  String? _saveError;
 
   ClothingItemEmbeddingStatus? _embeddingStatus;
   bool _loadingEmbeddingStatus = false;
@@ -812,7 +841,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
 
   bool get _hasRemoteItem =>
       widget.isEdit &&
-      widget.canUseRemoteVision &&
+      (widget.canUseRemoteVision || widget.isAuthenticated) &&
       widget.apiClient != null &&
       _itemId.isNotEmpty &&
       !_itemId.startsWith('wardrobe_');
@@ -841,20 +870,50 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
     );
 
     final rawCategory = orig['category']?.toString() ?? '';
-    _category = clothingCategories.contains(rawCategory)
-        ? rawCategory
-        : clothingCategories.first;
+    _category = normalizeToMvpCategory(rawCategory);
+    if (!editableClothingCategories.contains(_category)) {
+      _category = 'shirt';
+    }
     _imageBase64 = orig['imageBase64']?.toString() ?? '';
+
+    final attrs = orig['attributes'] is Map
+        ? Map<String, dynamic>.from(orig['attributes'] as Map)
+        : null;
+
+    final rawHexList =
+        (orig['dominant_hex_codes'] ??
+                orig['dominantHexCodes'] ??
+                attrs?['dominant_hex_codes'])
+            as List<dynamic>?;
+    final singleHex = orig['dominantHexCode']?.toString() ?? '';
+    _dominantHexCodes = rawHexList != null && rawHexList.isNotEmpty
+        ? rawHexList.map((e) => e.toString()).where((e) => e.isNotEmpty).toList()
+        : (singleHex.isNotEmpty ? <String>[singleHex] : <String>[]);
+
+    final rawPalette = attrs?['color_palette_names'] as List<dynamic>?;
+    _colorPaletteNames = rawPalette != null
+        ? rawPalette.map((e) => e.toString()).where((e) => e.isNotEmpty).toList()
+        : <String>[];
+
     _selectedColorName =
         orig['color']?.toString().trim().isNotEmpty == true
-            ? orig['color'].toString()
-            : 'Beige';
-    _dominantHex = orig['dominantHexCode']?.toString().isNotEmpty == true
-        ? orig['dominantHexCode'].toString()
-        : (widget.colorSwatches[_selectedColorName] ?? '#EDE4D5');
-    _season = widget.seasonOptions.contains(orig['season']?.toString())
-        ? orig['season'].toString()
-        : widget.seasonOptions.first;
+            ? orig['color'].toString().trim()
+            : (_colorPaletteNames.isNotEmpty ? _colorPaletteNames.first : '');
+
+    final rawOccasions = attrs?['occasions'] as List<dynamic>?;
+    _selectedOccasions = rawOccasions != null
+        ? rawOccasions
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toSet()
+        : <String>{};
+
+    final rawSeason = orig['season']?.toString() ?? '';
+    _season = widget.seasonOptions.firstWhere(
+      (opt) =>
+          normalizeSeasonForBackend(opt) == normalizeSeasonForBackend(rawSeason),
+      orElse: () => widget.seasonOptions.first,
+    );
     _needsReview = orig['isUncertain'] == true ||
         rawCategory.toLowerCase() == 'uncertain';
 
@@ -972,23 +1031,27 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
 
   void _applyAnalysisSuggestions(WardrobeImageAnalysisResult analysis) {
     setState(() {
-      if (clothingCategories.contains(analysis.category)) {
-        _category = analysis.category;
+      final normalized = normalizeToMvpCategory(analysis.category);
+      if (editableClothingCategories.contains(normalized)) {
+        _category = normalized;
+      }
+      if (analysis.colorPaletteNames.isNotEmpty) {
+        _colorPaletteNames = List<String>.from(analysis.colorPaletteNames);
+      }
+      if (analysis.dominantHexCodes.isNotEmpty) {
+        _dominantHexCodes = List<String>.from(analysis.dominantHexCodes);
       }
       final suggestedColor = analysis.color?.trim() ?? '';
       if (suggestedColor.isNotEmpty) {
         final matchedSwatch = widget.colorSwatches.keys.firstWhere(
           (k) => k.toLowerCase() == suggestedColor.toLowerCase(),
-          orElse: () => _selectedColorName,
+          orElse: () => suggestedColor,
         );
         _selectedColorName = matchedSwatch;
-        if (analysis.dominantHexCodes.isNotEmpty) {
-          _dominantHex = analysis.dominantHexCodes.first;
-        } else if (widget.colorSwatches.containsKey(matchedSwatch)) {
-          _dominantHex = widget.colorSwatches[matchedSwatch]!;
+        if (_dominantHexCodes.isEmpty &&
+            widget.colorSwatches.containsKey(matchedSwatch)) {
+          _dominantHexCodes = [widget.colorSwatches[matchedSwatch]!];
         }
-      } else if (analysis.dominantHexCodes.isNotEmpty) {
-        _dominantHex = analysis.dominantHexCodes.first;
       }
       _needsReview = analysis.isUncertain;
     });
@@ -1174,6 +1237,78 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
     super.dispose();
   }
 
+  Future<void> _runVisionPreview(String encodedBase64) async {
+    final client = widget.apiClient;
+    if (client == null ||
+        (!widget.isAuthenticated && !widget.canUseRemoteVision)) {
+      return;
+    }
+
+    setState(() {
+      _isAnalyzingImage = true;
+      _analysisNote = null;
+    });
+
+    try {
+      final raw = encodedBase64.contains(',')
+          ? encodedBase64.split(',').last
+          : encodedBase64;
+      final Uint8List bytes = base64Decode(raw);
+      final result = await client.analyzeWardrobePreview(bytes);
+      if (!mounted) return;
+
+      final hexes = (result['dominant_hex_codes'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final paletteNames =
+          (result['color_palette_names'] as List<dynamic>? ?? [])
+              .map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList();
+      final primaryColor = result['color']?.toString().trim() ?? '';
+      final predictedCat =
+          (result['predicted_category'] ?? result['category'])?.toString() ??
+              '';
+      final confidence = (result['confidence'] as num?)?.toDouble() ?? 0.0;
+      final isUncertain = result['is_uncertain'] == true;
+
+      setState(() {
+        if (hexes.isNotEmpty) _dominantHexCodes = hexes;
+        if (paletteNames.isNotEmpty) _colorPaletteNames = paletteNames;
+        if (primaryColor.isNotEmpty) {
+          _selectedColorName = primaryColor;
+        } else if (paletteNames.isNotEmpty) {
+          _selectedColorName = paletteNames.first;
+        }
+        if (predictedCat.isNotEmpty && predictedCat != 'uncertain') {
+          final normalized = normalizeToMvpCategory(predictedCat);
+          if (editableClothingCategories.contains(normalized)) {
+            _category = normalized;
+          }
+        }
+        _needsReview = isUncertain;
+        _analysisNote =
+            'AI detected ${categoryDisplayLabel(predictedCat)} (${(confidence * 100).round()}%) and ${hexes.length} dominant color(s).';
+        _isAnalyzingImage = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isAnalyzingImage = false;
+        _analysisNote = 'Auto-detection unavailable offline ($e).';
+      });
+      if (e.isUnauthorized && widget.onSessionExpired != null) {
+        await widget.onSessionExpired!();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isAnalyzingImage = false;
+        _analysisNote = 'Auto-detection unavailable offline ($e).';
+      });
+    }
+  }
   Future<void> _pickImage() async {
     setState(() => _isPickingImage = true);
     final image = await widget.onPickImage();
@@ -1182,6 +1317,9 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
       if (image != null) _imageBase64 = image;
       _isPickingImage = false;
     });
+    if (image != null && image.isNotEmpty) {
+      await _runVisionPreview(image);
+    }
   }
 
   Widget _buildImagePreview() {
@@ -1226,7 +1364,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
               ),
               const SizedBox(height: 2),
               const Text(
-                'Tap to choose from camera or gallery',
+                'Auto-detects garment category & color palette',
                 style: TextStyle(color: AppColors.mutedText, fontSize: 11.5),
               ),
             ],
@@ -1249,6 +1387,11 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final overrideColorOptions = <String>{
+      if (_selectedColorName.isNotEmpty) _selectedColorName,
+      ..._colorPaletteNames,
+      ...widget.colorSwatches.keys,
+    }.toList();
     return Padding(
       padding: EdgeInsets.only(
         left: 20,
@@ -1286,7 +1429,27 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
               const AppStatusBanner(
                 kind: FeedbackKind.warning,
                 message:
-                    'AI attribute prediction is uncertain. Please review and confirm the category and color.',
+                    'AI attribute prediction is uncertain. Please review and confirm the category and palette.',
+              ),
+            ],
+            if (_isAnalyzingImage) ...[
+              const SizedBox(height: 12),
+              const AppStatusBanner(
+                kind: FeedbackKind.info,
+                message: 'Extracting garment category and color palette...',
+              ),
+            ] else if (_analysisNote != null) ...[
+              const SizedBox(height: 12),
+              AppStatusBanner(
+                kind: FeedbackKind.success,
+                message: _analysisNote!,
+              ),
+            ],
+            if (_saveError != null) ...[
+              const SizedBox(height: 12),
+              AppStatusBanner(
+                kind: FeedbackKind.error,
+                message: _saveError!,
               ),
             ],
             const SizedBox(height: 16),
@@ -1313,7 +1476,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
                       decimal: true,
                     ),
                     decoration: const InputDecoration(
-                      labelText: 'Price (₹)',
+                      labelText: 'Price (optional)',
                     ),
                   ),
                 ),
@@ -1349,48 +1512,131 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
               decoration: const InputDecoration(
                 labelText: 'Category',
               ),
-              items: clothingCategories.map((value) {
+              items: editableClothingCategories.map((value) {
                 return DropdownMenuItem(
                   value: value,
-                  child: Text(value),
+                  child: Text(categoryDisplayLabel(value)),
                 );
               }).toList(),
               onChanged: (value) {
                 if (value != null) {
                   setState(() {
                     _category = value;
-                    _needsReview = false;
+                    _needsReview = value == 'uncertain';
                   });
                 }
               },
             ),
             const SizedBox(height: 14),
             const Text(
-              'Primary Color',
+              'Detected Color Palette',
               style: TextStyle(
                 fontWeight: FontWeight.w600,
                 color: AppColors.forestDeep,
                 fontSize: 13,
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
+            if (_dominantHexCodes.isNotEmpty || _colorPaletteNames.isNotEmpty)
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (var i = 0; i < _dominantHexCodes.length; i++)
+                    EditorialPillBadge(
+                      label: i < _colorPaletteNames.length
+                          ? '${_colorPaletteNames[i]} (${_dominantHexCodes[i]})'
+                          : _dominantHexCodes[i],
+                      icon: Icons.circle,
+                      backgroundColor: AppColors.white,
+                      foregroundColor: AppColors.charcoal,
+                      borderColor: colorFromHexSafe(_dominantHexCodes[i]),
+                    ),
+                ],
+              )
+            else
+              Text(
+                'Upload a garment photo to auto-extract dominant colors via OpenCV, or pick an override below.',
+                style: AppTypography.body(
+                  color: AppColors.mutedText,
+                  fontSize: 12,
+                ),
+              ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              initialValue: _selectedColorName.isNotEmpty &&
+                      overrideColorOptions.contains(_selectedColorName)
+                  ? _selectedColorName
+                  : null,
+              decoration: const InputDecoration(
+                labelText: 'Primary Color (auto-detected / optional override)',
+              ),
+              items: overrideColorOptions.map((name) {
+                final hex = widget.colorSwatches[name];
+                return DropdownMenuItem(
+                  value: name,
+                  child: Row(
+                    children: [
+                      if (hex != null) ...[
+                        Container(
+                          width: 12,
+                          height: 12,
+                          decoration: BoxDecoration(
+                            color: colorFromHexSafe(hex),
+                            shape: BoxShape.circle,
+                            border: Border.all(color: AppColors.border),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Text(name),
+                    ],
+                  ),
+                );
+              }).toList(),
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() {
+                    _selectedColorName = value;
+                    final hex = widget.colorSwatches[value];
+                    if (hex != null && _dominantHexCodes.isEmpty) {
+                      _dominantHexCodes = [hex];
+                    }
+                  });
+                }
+              },
+            ),
+            const SizedBox(height: 14),
+            const Text(
+              'Occasions',
+              style: TextStyle(
+                fontWeight: FontWeight.w600,
+                color: AppColors.forestDeep,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 6),
             Wrap(
               spacing: 8,
               runSpacing: 6,
-              children: widget.colorSwatches.entries.map((entry) {
-                final isSelected = _selectedColorName == entry.key;
-                return ChoiceChip(
-                  avatar: CircleAvatar(
-                    backgroundColor: colorFromHexSafe(entry.value),
-                    radius: 8,
-                  ),
-                  label: Text(entry.key),
+              children: wardrobeOccasionOptions.map((occasion) {
+                final normalized = occasion.toLowerCase();
+                final isSelected = _selectedOccasions.any(
+                  (e) => e.toLowerCase() == normalized,
+                );
+                return FilterChip(
+                  label: Text(occasion),
                   selected: isSelected,
-                  selectedColor: AppColors.warmBeige,
-                  onSelected: (_) {
+                  selectedColor: AppColors.sageSoft,
+                  onSelected: (selected) {
                     setState(() {
-                      _selectedColorName = entry.key;
-                      _dominantHex = entry.value;
+                      if (selected) {
+                        _selectedOccasions.add(normalized);
+                      } else {
+                        _selectedOccasions.removeWhere(
+                          (e) => e.toLowerCase() == normalized,
+                        );
+                      }
                     });
                   },
                 );
@@ -1412,7 +1658,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
                 TextField(
                   controller: _subcategoryController,
                   decoration: const InputDecoration(
-                    labelText: 'Subcategory (e.g. T-Shirt, Jeans)',
+                    labelText: 'Subcategory (e.g. Oxford, Denim, Polo)',
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -1480,18 +1726,43 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
                           return;
                         }
 
-                        setState(() => _isSaving = true);
+                        setState(() {
+                          _isSaving = true;
+                          _saveError = null;
+                        });
 
                         final sub = _subcategoryController.text.trim();
                         final brand = _brandController.text.trim();
                         final size = _sizeController.text.trim();
                         final material = _materialController.text.trim();
 
+                        final origAttrs = widget.original['attributes'] is Map
+                            ? Map<String, dynamic>.from(
+                                widget.original['attributes'] as Map,
+                              )
+                            : <String, dynamic>{};
+
+                        final mergedAttrs = <String, dynamic>{
+                          ...origAttrs,
+                          if (_dominantHexCodes.isNotEmpty)
+                            'dominant_hex_codes': _dominantHexCodes,
+                          if (_colorPaletteNames.isNotEmpty)
+                            'color_palette_names': _colorPaletteNames,
+                          'occasions': _selectedOccasions.toList(),
+                          'is_uncertain': _needsReview,
+                        };
+
+                        final primaryHex = _dominantHexCodes.isNotEmpty
+                            ? _dominantHexCodes.first
+                            : (widget.colorSwatches[_selectedColorName] ??
+                                '#EDE4D5');
+
                         final payload = <String, dynamic>{
                           ...widget.original,
                           'name': name,
                           'category': _category,
-                          'color': _selectedColorName,
+                          if (_selectedColorName.isNotEmpty)
+                            'color': _selectedColorName,
                           'season': _season,
                           'subcategory': sub.isEmpty ? null : sub,
                           'brand': brand.isEmpty ? null : brand,
@@ -1503,16 +1774,42 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
                               (widget.original['wearCount'] as num?)?.toInt() ??
                                   0,
                           'imageBase64': _imageBase64,
-                          'dominantHexCode': _dominantHex,
-                          'dominant_hex_codes': [_dominantHex],
+                          'dominantHexCode': primaryHex,
+                          'dominant_hex_codes': _dominantHexCodes.isNotEmpty
+                              ? _dominantHexCodes
+                              : <String>[primaryHex],
                           'isUncertain': _needsReview,
+                          'attributes': mergedAttrs,
                         };
 
-                        Navigator.pop(context);
-                        await widget.onSubmit(payload);
+                        try {
+                          await widget.onSubmit(payload);
+                          if (!context.mounted) return;
+                          Navigator.pop(context);
+                          if (widget.isEdit) {
+                            AppFeedback.showSuccess(
+                              context,
+                              'Clothing details updated.',
+                            );
+                          }
+                        } on ApiException catch (e) {
+                          if (!mounted) return;
+                          setState(() {
+                            _isSaving = false;
+                            _saveError = e.message;
+                          });
+                        } catch (e) {
+                          if (!mounted) return;
+                          setState(() {
+                            _isSaving = false;
+                            _saveError = e.toString();
+                          });
+                        }
                       },
                 child: Text(
-                  widget.isEdit ? 'Save Changes' : 'Save Clothing Item',
+                  _isSaving
+                      ? 'Saving...'
+                      : (widget.isEdit ? 'Save Changes' : 'Save Clothing Item'),
                 ),
               ),
             ),

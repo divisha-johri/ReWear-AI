@@ -25,6 +25,26 @@ router = APIRouter(
 )
 
 
+_TOP_LABELS = frozenset({"shirt", "t-shirt", "t_shirt", "tshirt", "top", "tops", "blouse", "sweater", "polo", "long_sleeve", "activewear", "tee"})
+_BOTTOM_LABELS = frozenset({"jeans", "trousers", "trouser", "pants", "bottom", "bottoms", "skirt", "skirts", "chinos", "slacks", "joggers", "shorts", "denim"})
+_ONE_PIECE_LABELS = frozenset({"dress", "dresses", "jumpsuit", "one_piece"})
+
+
+def _resolve_outfit_slot(item: ClothingItem) -> str | None:
+    """Resolve a clothing item into its structural outfit slot without heavy ML imports."""
+    for raw in (item.subcategory, item.category):
+        token = str(raw or "").strip().lower()
+        if not token:
+            continue
+        if token in _ONE_PIECE_LABELS:
+            return "dress"
+        if token in _TOP_LABELS:
+            return "top"
+        if token in _BOTTOM_LABELS:
+            return "bottom"
+    return None
+
+
 def _validate_owned_clothing_items(
     db: Session,
     *,
@@ -34,18 +54,28 @@ def _validate_owned_clothing_items(
     if not item_ids:
         return
     unique_ids = set(item_ids)
-    owned_ids = set(
+    owned_items = list(
         db.scalars(
-            select(ClothingItem.id).where(
+            select(ClothingItem).where(
                 ClothingItem.user_id == user_id,
                 ClothingItem.id.in_(unique_ids),
             )
         ).all()
     )
-    if owned_ids != unique_ids:
+    if {item.id for item in owned_items} != unique_ids:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="One or more clothing items were not found",
+        )
+
+    slots = {_resolve_outfit_slot(item) for item in owned_items}
+    if "dress" in slots and (slots & {"top", "bottom"}):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Incompatible outfit pairing: a dress cannot be combined with "
+                "tops or bottoms (trousers, jeans, or skirt)."
+            ),
         )
 
 
@@ -124,7 +154,11 @@ def create_outfit(
             )
         )
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return _get_owned_outfit(db, outfit_id=outfit.id, user_id=current_user.id)
 
 
@@ -261,7 +295,11 @@ def update_outfit(
             item_ids=old_item_ids | set(new_item_ids),
         )
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return _get_owned_outfit(db, outfit_id=outfit.id, user_id=current_user.id)
 
 
@@ -327,5 +365,9 @@ def delete_outfit(
         user_id=current_user.id,
         item_ids=affected_item_ids,
     )
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return Response(status_code=status.HTTP_204_NO_CONTENT)

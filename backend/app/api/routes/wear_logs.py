@@ -136,7 +136,11 @@ def create_wear_log(
         item_ids=affected_item_ids,
     )
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(wear_log)
     return wear_log
 
@@ -260,7 +264,11 @@ def update_wear_log(
         item_ids=old_affected_ids | new_affected_ids,
     )
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(wear_log)
     return wear_log
 
@@ -297,5 +305,9 @@ def delete_wear_log(
         user_id=current_user.id,
         item_ids=affected_item_ids,
     )
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return Response(status_code=status.HTTP_204_NO_CONTENT)

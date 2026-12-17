@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import shutil
+import socket
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import httpx2
 from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import Settings, get_settings
@@ -108,6 +112,8 @@ class ImageStorageBackend(ABC):
         *,
         user_id: uuid.UUID,
         item_id: uuid.UUID,
+        allow_remote: bool = False,
+        max_bytes: int = 5 * 1024 * 1024,
     ) -> tuple[bytes, str]:
         """Safely load image bytes and media type for an owned item image reference."""
 
@@ -280,13 +286,64 @@ class LocalPrivateStorage(ImageStorageBackend):
                 exc,
             )
 
+    def _read_remote_image(
+        self,
+        reference: str,
+        *,
+        max_bytes: int,
+    ) -> tuple[bytes, str]:
+        parsed = urlsplit(reference)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        if scheme not in {"http", "https"} or not hostname:
+            raise ValueError("Invalid remote image URL.")
+
+        try:
+            addr_infos = socket.getaddrinfo(hostname, parsed.port or (443 if scheme == "https" else 80))
+        except OSError as exc:
+            raise ValueError(f"Could not resolve remote image host '{hostname}'.") from exc
+
+        for info in addr_infos:
+            raw_ip = info[4][0]
+            ip_obj = ipaddress.ip_address(raw_ip)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_reserved
+                or ip_obj.is_multicast
+            ):
+                raise ValueError("Remote image URL resolves to a restricted network address.")
+
+        try:
+            with httpx2.Client(follow_redirects=False, timeout=10.0) as client:
+                resp = client.get(reference)
+                resp.raise_for_status()
+                data = resp.content
+        except Exception as exc:
+            raise FileNotFoundError(f"Could not fetch remote image: {exc}") from exc
+
+        if not data or len(data) > max_bytes:
+            raise ValueError("Remote image is empty or exceeds maximum allowed size.")
+
+        detected = detect_image_format(data)
+        if detected is None:
+            raise ValueError("Remote resource is not a supported JPEG, PNG, or WebP image.")
+
+        detected_mime, _ext = detected
+        return data, detected_mime
+
     def read_item_image(
         self,
         reference: str | None,
         *,
         user_id: uuid.UUID,
         item_id: uuid.UUID,
+        allow_remote: bool = False,
+        max_bytes: int = 5 * 1024 * 1024,
     ) -> tuple[bytes, str]:
+        if allow_remote and reference and reference.strip().lower().startswith(("http://", "https://")):
+            return self._read_remote_image(reference.strip(), max_bytes=max_bytes)
         return self._read_scoped_image(
             reference,
             expected_prefix=f"users/{user_id}/items/{item_id}/",

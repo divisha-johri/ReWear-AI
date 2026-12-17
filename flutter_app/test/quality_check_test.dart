@@ -12,7 +12,6 @@ import 'package:flutter_app/main.dart';
 import 'package:flutter_app/models/clothing_item.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
-import 'package:flutter_app/sustainability_dashboard_page.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
 
 void main() {
@@ -35,7 +34,6 @@ void main() {
       await tester.tap(find.text('Daily Wear'));
       await tester.pumpAndSettle();
       expect(find.text('Daily Wear Log'), findsOneWidget);
-
       await tester.tap(find.text('Purchase Check'));
       await tester.pumpAndSettle();
       expect(find.text('Should I Buy This?'), findsOneWidget);
@@ -43,7 +41,7 @@ void main() {
       await tester.tap(find.text('Home'));
       await tester.pumpAndSettle();
 
-      // Switch across Wardrobe & Discover tabs
+      // Switch across primary NavigationBar tabs
       await tester.tap(find.text('Wardrobe'));
       await tester.pumpAndSettle();
       expect(find.text('0 Clothing Items'), findsOneWidget);
@@ -108,7 +106,7 @@ void main() {
         'Khaki Chinos',
       );
       await tester.enterText(
-        find.widgetWithText(TextField, 'Price (₹)'),
+        find.widgetWithText(TextField, 'Price (optional)'),
         '1800',
       );
       final saveBtn = find.widgetWithText(ElevatedButton, 'Save Clothing Item');
@@ -192,8 +190,16 @@ void main() {
       await tester.tap(continueBtn);
       await tester.pumpAndSettle();
 
+      final discoverScroll = find.descendant(
+        of: find.byType(DiscoverPage),
+        matching: find.byType(Scrollable),
+      ).first;
       final favBtn = find.byIcon(Icons.favorite_border).first;
-      await tester.ensureVisible(favBtn);
+      await tester.scrollUntilVisible(
+        favBtn,
+        300,
+        scrollable: discoverScroll,
+      );
       await tester.tap(favBtn);
       await tester.pumpAndSettle();
       expect(await LocalWardrobeStorage.loadFavoriteOutfits(), isNotEmpty);
@@ -257,7 +263,7 @@ void main() {
       expect(find.textContaining('Unworn Scarf'), findsWidgets);
     });
 
-    testWidgets('Purchase Check and Virtual Try-On handle missing backend gracefully', (tester) async {
+    testWidgets('Purchase Check surfaces real API errors without mock scores and Virtual Try-On keeps validation guard', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -268,7 +274,7 @@ void main() {
           {
             'id': 'pc-1',
             'name': 'Cotton Shirt',
-            'category': 'Tops',
+            'category': 'shirt',
             'price': 1000,
             'wearCount': 2,
           },
@@ -278,7 +284,13 @@ void main() {
       final api = ApiClient(
         useMock: false,
         authToken: 'tok',
-        client: MockClient((_) async => http.Response('{}', 501)),
+        purchaseCheckEndpoint: '/purchase-checks',
+        client: MockClient(
+          (_) async => http.Response(
+            jsonEncode({'detail': 'Purchase-check ML service unavailable'}),
+            503,
+          ),
+        ),
       );
       addTearDown(api.dispose);
 
@@ -302,8 +314,8 @@ void main() {
       await tester.tap(analyseBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Your Purchase Analysis'), findsOneWidget);
-      expect(find.textContaining('Local Wardrobe Fallback'), findsOneWidget);
+      expect(find.text('Your Purchase Analysis'), findsNothing);
+      expect(find.textContaining('Purchase-check ML service unavailable'), findsWidgets);
 
       // Dismiss SnackBar before switching screens.
       await tester.pumpWidget(const SizedBox.shrink());

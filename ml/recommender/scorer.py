@@ -86,20 +86,28 @@ OCCASION_TARGET_FORMALITY: dict[str, tuple[int, ...]] = {
     "athletic": (0, 1),
     "lounging": (0, 1),
     "casual": (1, 2),
+    "college": (1, 2),
     "social": (1, 2),
     "smart_casual": (2, 1),
+    "date": (2, 1),
     "work": (2, 3),
+    "party": (2, 3),
     "formal": (3, 2),
+    "ethnic": (3, 2),
 }
 
 OCCASION_TAG_SYNONYMS: dict[str, frozenset[str]] = {
     "athletic": frozenset({"athletic", "gym", "workout"}),
     "lounging": frozenset({"casual", "lounging", "athletic"}),
-    "casual": frozenset({"casual", "social"}),
-    "social": frozenset({"social", "casual", "work"}),
-    "smart_casual": frozenset({"work", "social", "casual", "smart_casual"}),
+    "casual": frozenset({"casual", "college", "social"}),
+    "college": frozenset({"college", "casual", "smart_casual"}),
+    "social": frozenset({"social", "casual", "party", "date", "work"}),
+    "smart_casual": frozenset({"work", "social", "casual", "college", "date", "smart_casual"}),
+    "date": frozenset({"date", "social", "party", "smart_casual", "formal"}),
     "work": frozenset({"work", "formal", "smart_casual"}),
-    "formal": frozenset({"formal", "work", "social"}),
+    "party": frozenset({"party", "social", "date", "formal", "smart_casual"}),
+    "formal": frozenset({"formal", "work", "party", "ethnic", "social"}),
+    "ethnic": frozenset({"ethnic", "formal", "party", "social"}),
 }
 
 ADJACENT_SEASONS = frozenset(
@@ -150,6 +158,22 @@ def _parse_iso_datetime(value: str | datetime | None) -> datetime | None:
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
     dt = datetime.fromisoformat(value)
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _safe_str_set(raw: Any) -> set[str]:
+    """Safely convert a nullable list/tuple/set of tags into lowercase strings."""
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return set()
+    return {
+        str(val).strip().lower()
+        for val in raw
+        if val is not None and str(val).strip()
+    }
+
+
+def _normalize_season_label(raw: Any) -> str:
+    cleaned = str(raw or "all_season").strip().lower().replace("-", "_").replace(" ", "_")
+    return cleaned or "all_season"
 
 
 def _infer_formality(item: dict[str, Any]) -> str:
@@ -241,8 +265,8 @@ def score_occasion(candidate: dict[str, Any], occasion: str | None = None) -> fl
 
     item_scores: list[float] = []
     for item in items:
-        attrs = item.get("attributes") or {}
-        item_occasions = {str(tag).strip().lower() for tag in attrs.get("occasions", [])}
+        attrs = item.get("attributes") if isinstance(item.get("attributes"), Mapping) else {}
+        item_occasions = _safe_str_set(attrs.get("occasions"))
         formality_level = FORMALITY_LEVEL[_infer_formality(item)]
 
         if req_occasion in item_occasions:
@@ -283,18 +307,20 @@ def score_weather_season(
     if not items:
         return 0.0
 
-    req_season = season.strip().lower() if season else None
+    req_season = _normalize_season_label(season) if season else None
     req_weather = weather_condition.strip().lower() if weather_condition else None
 
     season_scores: list[float] = []
     for item in items:
-        item_season = str(item.get("season") or "all_season").strip().lower()
+        item_season = _normalize_season_label(item.get("season"))
         if not req_season or item_season == "all_season" or req_season == "all_season":
             season_scores.append(1.0 if item_season == req_season else 0.90)
         elif item_season == req_season:
             season_scores.append(1.0)
         elif frozenset({item_season, req_season}) in ADJACENT_SEASONS:
             season_scores.append(0.65)
+        elif req_season == "rainy" and item_season in {"spring", "fall", "winter"}:
+            season_scores.append(0.70)
         else:
             season_scores.append(0.15)
 
@@ -309,11 +335,12 @@ def score_weather_season(
     layer_adj = 0.0
     is_cold = (
         (temperature_c is not None and temperature_c <= 14.0)
-        or req_weather == "cool"
+        or req_weather in {"cool", "cold"}
         or req_season == "winter"
     )
     is_warm = (
         (temperature_c is not None and temperature_c >= 23.0)
+        or req_weather in {"hot", "warm"}
         or req_season == "summer"
     )
 
@@ -331,7 +358,7 @@ def score_weather_season(
         if materials & WARM_MATERIALS:
             layer_adj -= 0.18
 
-    if req_weather == "rainy":
+    if req_weather == "rainy" or req_season == "rainy":
         if has_outerwear and (materials & RAIN_FRIENDLY_MATERIALS or "raincoat" in subcategories):
             layer_adj += 0.12
         elif not has_outerwear:
@@ -411,10 +438,11 @@ def score_personal_preference(
     if not items:
         return 0.0
 
-    prefs = (user or {}).get("style_preferences") or {}
-    preferred_colors = {str(c).strip().lower() for c in prefs.get("preferred_colors", [])}
-    preferred_occasions = {str(o).strip().lower() for o in prefs.get("primary_occasions", [])}
-    aesthetics = {str(a).strip().lower() for a in prefs.get("aesthetics", [])}
+    raw_prefs = (user or {}).get("style_preferences")
+    prefs = raw_prefs if isinstance(raw_prefs, Mapping) else {}
+    preferred_colors = _safe_str_set(prefs.get("preferred_colors"))
+    preferred_occasions = _safe_str_set(prefs.get("primary_occasions"))
+    aesthetics = _safe_str_set(prefs.get("aesthetics"))
     req_occasion = occasion.strip().lower() if occasion else None
 
     total_past_logs = len(past_wear_logs)
@@ -434,9 +462,9 @@ def score_personal_preference(
         item_id = str(item["id"])
         color = str(item.get("color") or "").strip().lower()
         formality = _infer_formality(item)
-        item_occasions = {
-            str(tag).strip().lower() for tag in (item.get("attributes") or {}).get("occasions", [])
-        }
+        raw_attrs = item.get("attributes")
+        attrs = raw_attrs if isinstance(raw_attrs, Mapping) else {}
+        item_occasions = _safe_str_set(attrs.get("occasions"))
 
         # 1. Explicit onboarding profile preferences
         color_pref = 0.90 if color in preferred_colors else 0.50
