@@ -1,6 +1,8 @@
 import 'dart:convert';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -18,6 +20,7 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
   });
 
   group('DailyWearPage integration', () {
@@ -483,6 +486,313 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Your Fashion Footprint'), findsOneWidget);
+    });
+
+    testWidgets('DiscoverPage loads, generates, and saves backend AI recommendations', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 915));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final calls = <String>[];
+      final mockHttp = MockClient((request) async {
+        calls.add('${request.method} ${request.url.path}');
+        if (request.method == 'GET' && request.url.path == '/outfits') {
+          return http.Response('[]', 200);
+        }
+        if (request.method == 'GET' && request.url.path == '/recommendations') {
+          return http.Response(
+            jsonEncode({
+              'total': 0,
+              'skip': 0,
+              'limit': 20,
+              'items': [],
+            }),
+            200,
+          );
+        }
+        if (request.method == 'POST' &&
+            request.url.path == '/recommendations/outfits') {
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'detail': null,
+              'generated_count': 1,
+              'recommendations': [
+                {
+                  'id': 'rec-live-1',
+                  'user_id': 'u-1',
+                  'recommendation_type': 'outfit',
+                  'title': 'Casual Outfit #1',
+                  'rationale': 'Matched Crisp Shirt and Dark Jeans for casual wear.',
+                  'context': {'occasion': 'casual'},
+                  'suggested_item_ids': ['uuid-top-1', 'uuid-bottom-1'],
+                  'confidence_score': 0.89,
+                  'status': 'pending',
+                  'items': [],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.method == 'POST' &&
+            request.url.path == '/recommendations/rec-live-1/save-outfit') {
+          return http.Response(
+            jsonEncode({
+              'id': 'saved-outfit-99',
+              'user_id': 'u-1',
+              'name': 'Casual Outfit #1',
+              'occasion': 'casual',
+              'is_favorite': false,
+              'items': [
+                {'id': 'oi-1', 'clothing_item_id': 'uuid-top-1', 'sort_order': 0},
+              ],
+            }),
+            201,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(useMock: false, authToken: 'tok', client: mockHttp);
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiscoverPage(
+              clothes: const [
+                {
+                  'id': 'uuid-top-1',
+                  'name': 'Crisp Shirt',
+                  'category': 'Tops',
+                  'wearCount': 1,
+                },
+                {
+                  'id': 'uuid-bottom-1',
+                  'name': 'Dark Jeans',
+                  'category': 'Bottoms',
+                  'wearCount': 2,
+                },
+              ],
+              apiClient: api,
+              isAuthenticated: true,
+              onReused: (_, {occasion, weatherCondition}) async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('AI Outfit Recommendations'), findsOneWidget);
+      await tester.tap(find.text('Generate AI Looks'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Casual Outfit #1'), findsOneWidget);
+      expect(find.text('89%'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Save Outfit'));
+      await tester.tap(find.text('Save Outfit'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Saved'), findsOneWidget);
+      expect(calls, [
+        'GET /outfits',
+        'GET /recommendations',
+        'POST /recommendations/outfits',
+        'POST /recommendations/rec-live-1/save-outfit',
+      ]);
+    });
+
+    testWidgets('SustainabilityDashboardPage handles paginated predictions and 503 errors without mock fallback', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 915));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/analytics/overview') {
+          return http.Response(
+            jsonEncode({
+              'total_wardrobe_items': 2,
+              'total_outfits': 1,
+              'total_wear_logs': 4,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/analytics/wardrobe-utilization') {
+          return http.Response(
+            jsonEncode({
+              'total_items': 2,
+              'worn_items': 1,
+              'unworn_items': 1,
+              'utilization_percentage': 50.0,
+            }),
+            200,
+          );
+        }
+        if (request.method == 'GET' && request.url.path == '/usage-predictions') {
+          return http.Response(
+            jsonEncode({
+              'detail': 'ML features are disabled. Set ML_ENABLED=true to enable ML inference.',
+            }),
+            503,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(useMock: false, authToken: 'tok', client: mockHttp);
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SustainabilityDashboardPage(
+            apiClient: api,
+            isAuthenticated: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final scrollable = find.byType(Scrollable).first;
+      await tester.scrollUntilVisible(
+        find.textContaining('ML_ENABLED=true'),
+        200,
+        scrollable: scrollable,
+      );
+      expect(find.textContaining('ML_ENABLED=true'), findsOneWidget);
+    });
+
+    testWidgets('PurchaseCheckPage loads history, views detail with private image, deletes, and surfaces 503 cleanly', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 915));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final valid1x1Png = <int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ];
+      final calls = <String>[];
+
+      final mockHttp = MockClient((request) async {
+        calls.add('${request.method} ${request.url.path}');
+        if (request.method == 'GET' && request.url.path == '/purchase-checks') {
+          return http.Response(
+            jsonEncode({
+              'total': 1,
+              'skip': 0,
+              'limit': 10,
+              'items': [
+                {
+                  'id': 'pc-saved-1',
+                  'user_id': 'u-1',
+                  'item_name': 'Canvas Tote',
+                  'category': 'Accessories',
+                  'verdict': 'unique',
+                  'redundancy_score': 0.15,
+                  'compatibility_score': null,
+                  'image_url': 'local://users/u-1/purchase_checks/pc-saved-1/tote.png',
+                  'matching_item_ids': [],
+                  'matching_items': [],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.method == 'GET' && request.url.path == '/purchase-checks/pc-saved-1') {
+          return http.Response(
+            jsonEncode({
+              'id': 'pc-saved-1',
+              'user_id': 'u-1',
+              'item_name': 'Canvas Tote',
+              'category': 'Accessories',
+              'verdict': 'unique',
+              'redundancy_score': 0.15,
+              'compatibility_score': null,
+              'analysis_summary': 'Unique accessory with low visual overlap.',
+              'image_url': 'local://users/u-1/purchase_checks/pc-saved-1/tote.png',
+              'matching_item_ids': [],
+              'matching_items': [],
+            }),
+            200,
+          );
+        }
+        if (request.method == 'GET' &&
+            request.url.path == '/purchase-checks/pc-saved-1/image') {
+          expect(request.headers['Authorization'], 'Bearer pc-tok');
+          return http.Response.bytes(
+            valid1x1Png,
+            200,
+            headers: {'content-type': 'image/png'},
+          );
+        }
+        if (request.method == 'DELETE' && request.url.path == '/purchase-checks/pc-saved-1') {
+          return http.Response('', 204);
+        }
+        if (request.method == 'POST' && request.url.path == '/purchase-checks') {
+          return http.Response(
+            jsonEncode({
+              'detail': 'Vision features are disabled. Set VISION_ENABLED=true.',
+            }),
+            503,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(useMock: false, authToken: 'pc-tok', client: mockHttp);
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PurchaseCheckPage(apiClient: api, isAuthenticated: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('Recent Purchase Checks'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('Canvas Tote'), findsOneWidget);
+
+      await tester.tap(find.text('Canvas Tote'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Unique accessory with low visual overlap.'), findsOneWidget);
+      expect(find.text('N/A'), findsOneWidget);
+
+      await tester.ensureVisible(find.byIcon(Icons.delete_outline).first);
+      await tester.tap(find.byIcon(Icons.delete_outline).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Canvas Tote'), findsNothing);
+
+      // Submitting when live backend returns 503 surfaces real error instead of mock fallback.
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Item name (optional)'),
+        'Denim Overshirt',
+      );
+      final analyseBtn = find.text('Analyse Purchase');
+      await tester.ensureVisible(analyseBtn);
+      await tester.tap(analyseBtn);
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('VISION_ENABLED=true'), findsWidgets);
+      expect(find.textContaining('Local Wardrobe Fallback'), findsNothing);
+      expect(calls, containsAll([
+        'GET /purchase-checks',
+        'GET /purchase-checks/pc-saved-1',
+        'GET /purchase-checks/pc-saved-1/image',
+        'DELETE /purchase-checks/pc-saved-1',
+        'POST /purchase-checks',
+      ]));
     });
   });
 }

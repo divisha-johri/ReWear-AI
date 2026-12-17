@@ -1,3 +1,4 @@
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import 'models/analytics_models.dart';
@@ -46,6 +47,9 @@ class _SustainabilityDashboardPageState
   AnalyticsOverview? _remoteOverview;
   WardrobeUtilization? _remoteUtilization;
   UsagePrediction? _usagePrediction;
+  List<UsagePrediction> _remotePredictions = const [];
+  String? _forecastError;
+  bool _generatingForecast = false;
 
   @override
   void initState() {
@@ -68,29 +72,50 @@ class _SustainabilityDashboardPageState
       AnalyticsOverview? overview;
       WardrobeUtilization? utilization;
       UsagePrediction? prediction;
+      var remotePredictions = const <UsagePrediction>[];
+      String? forecastError;
+
+      final hasLiveApi =
+          widget.isAuthenticated &&
+          widget.apiClient != null &&
+          !widget.apiClient!.useMock;
 
       if (widget.isAuthenticated && widget.apiClient != null) {
         try {
-          final results = await Future.wait([
+          final analyticsResults = await Future.wait([
             widget.apiClient!.getAnalyticsOverview(),
             widget.apiClient!.getWardrobeUtilization(),
-            widget.apiClient!.getUsagePrediction(),
           ]);
-          overview = results[0] as AnalyticsOverview;
-          utilization = results[1] as WardrobeUtilization;
-          prediction = results[2] as UsagePrediction;
+          overview = analyticsResults[0] as AnalyticsOverview;
+          utilization = analyticsResults[1] as WardrobeUtilization;
         } catch (e) {
           debugPrint('Remote analytics unavailable, using local data: $e');
         }
-      } else if (widget.apiClient != null) {
+
+        try {
+          final (summary, items) =
+              await widget.apiClient!.getUsagePredictionWithItems(
+            latestOnly: true,
+          );
+          prediction = summary;
+          if (!widget.apiClient!.useMock) {
+            remotePredictions = items;
+          }
+        } catch (e) {
+          if (hasLiveApi) {
+            forecastError = e is ApiException ? e.message : e.toString();
+          }
+          debugPrint('Remote usage prediction unavailable: $e');
+        }
+      } else if (widget.apiClient != null && widget.apiClient!.useMock) {
         try {
           prediction = await widget.apiClient!.getUsagePrediction();
         } catch (_) {
-          // Ignore optional forecast error when offline.
+          // Ignore optional mock forecast error.
         }
       }
 
-      if (prediction == null && wardrobe.isNotEmpty) {
+      if (!hasLiveApi && prediction == null && wardrobe.isNotEmpty) {
         final lifetimeWears = wardrobe.fold<int>(
           0,
           (total, item) =>
@@ -128,6 +153,8 @@ class _SustainabilityDashboardPageState
         _remoteOverview = overview;
         _remoteUtilization = utilization;
         _usagePrediction = prediction;
+        _remotePredictions = remotePredictions;
+        _forecastError = forecastError;
         _isLoading = false;
         _error = null;
       });
@@ -142,6 +169,42 @@ class _SustainabilityDashboardPageState
         _error = e.toString();
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _generateRemoteForecast() async {
+    if (widget.apiClient == null || _generatingForecast) return;
+    setState(() {
+      _generatingForecast = true;
+      _forecastError = null;
+    });
+    try {
+      final generated = await widget.apiClient!.generateUsagePredictions();
+      if (!mounted) return;
+      setState(() {
+        _usagePrediction = generated.toSummaryPrediction();
+        _remotePredictions = generated.predictions;
+        _generatingForecast = false;
+      });
+      if (generated.isOk) {
+        AppFeedback.showSuccess(
+          context,
+          'Generated ${generated.forecastedCount} usage forecast(s).',
+        );
+      } else {
+        AppFeedback.showInfo(
+          context,
+          generated.detail ?? 'Not enough wear history to forecast yet.',
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is ApiException ? e.message : e.toString();
+      setState(() {
+        _forecastError = message;
+        _generatingForecast = false;
+      });
+      AppFeedback.showError(context, message);
     }
   }
 
@@ -382,14 +445,20 @@ class _SustainabilityDashboardPageState
               ),
               const SizedBox(height: 12),
               _buildSmartInsights(),
-              if (_usagePrediction != null) ...[
+              if (_usagePrediction != null || _forecastError != null) ...[
                 const SizedBox(height: 24),
                 const AppSectionHeader(
                   title: '30-Day Usage Forecast',
                   subtitle: 'Projected wear and cost-per-wear trajectory',
                 ),
                 const SizedBox(height: 12),
-                _buildForecastCard(_usagePrediction!),
+                if (_forecastError != null && _usagePrediction == null)
+                  AppStatusBanner(
+                    kind: FeedbackKind.warning,
+                    message: _forecastError!,
+                  )
+                else if (_usagePrediction != null)
+                  _buildForecastCard(_usagePrediction!),
               ],
               const SizedBox(height: 24),
               const AppSectionHeader(
@@ -894,6 +963,69 @@ class _SustainabilityDashboardPageState
             '₹${prediction.currentCostPerWear.toStringAsFixed(0)} → '
                 '₹${prediction.predictedCostPerWear30Days.toStringAsFixed(0)}',
           ),
+          if (_remotePredictions.isNotEmpty) ...[
+            const Divider(),
+            Text(
+              'Tracked items (${_remotePredictions.length})',
+              style: const TextStyle(
+                color: forest,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            ..._remotePredictions.take(3).map((itemPred) {
+              final itemName = itemPred.clothingItem?.name ?? 'Wardrobe Item';
+              final tier = itemPred.utilizationTier;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        tier != null && tier.isNotEmpty
+                            ? '$itemName • $tier'
+                            : itemName,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.mutedText,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '${itemPred.predictedWearsExact.toStringAsFixed(1)} wears',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: forest,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
+          if (widget.isAuthenticated && widget.apiClient != null) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: _generatingForecast ? null : _generateRemoteForecast,
+                icon: _generatingForecast
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: forest,
+                        ),
+                      )
+                    : const Icon(Icons.auto_graph, size: 17),
+                label: const Text('Refresh Forecast'),
+              ),
+            ),
+          ],
         ],
       ),
     );

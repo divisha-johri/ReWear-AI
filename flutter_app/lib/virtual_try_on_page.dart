@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 
 import 'core/api_config.dart';
+import 'services/api_client.dart';
 import 'services/local_wardrobe_storage.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
@@ -15,11 +17,13 @@ import 'widgets/ui_feedback.dart';
 class VirtualTryOnPage extends StatefulWidget {
   final http.Client? httpClient;
   final String? tryOnEndpoint;
+  final ApiClient? apiClient;
 
   const VirtualTryOnPage({
     super.key,
     this.httpClient,
     this.tryOnEndpoint,
+    this.apiClient,
   });
 
   @override
@@ -393,7 +397,11 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                           borderRadius: BorderRadius.circular(14),
                           border: Border.all(color: AppColors.border),
                         ),
-                        child: ListView.separated(
+                        child: Material(
+                          type: MaterialType.transparency,
+                          borderRadius: BorderRadius.circular(14),
+                          clipBehavior: Clip.antiAlias,
+                          child: ListView.separated(
                           shrinkWrap: true,
                           itemCount: wardrobeItems.length,
                           separatorBuilder: (_, _) => const Divider(),
@@ -410,8 +418,12 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                               value: isSelected,
                               activeColor: forest,
                               secondary: GarmentImage(
+                                itemId: id,
+                                apiClient: widget.apiClient,
                                 imageBase64: imageBase64,
-                                imageUrl: item['imageUrl']?.toString() ?? '',
+                                imageUrl: item['imageUrl']?.toString() ??
+                                    item['image_url']?.toString() ??
+                                    '',
                                 width: 46,
                                 height: 46,
                                 borderRadius: 10,
@@ -439,8 +451,9 @@ class _VirtualTryOnPageState extends State<VirtualTryOnPage> {
                                         errorMessage = null;
                                       });
                                     },
-                            );
-                          },
+                              );
+                            },
+                          ),
                         ),
                       ),
                     const SizedBox(height: 12),

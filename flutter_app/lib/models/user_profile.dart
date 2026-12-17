@@ -82,3 +82,93 @@ class AuthToken {
     );
   }
 }
+
+/// Request payload for `PATCH /auth/me` (`UserProfileUpdate`).
+class UserProfileUpdateRequest {
+  final String? email;
+  final String? fullName;
+  final bool includeFullName;
+  final String? climateZone;
+  final bool includeClimateZone;
+  final Map<String, dynamic>? stylePreferences;
+  final bool includeStylePreferences;
+
+  const UserProfileUpdateRequest({
+    this.email,
+    this.fullName,
+    this.includeFullName = false,
+    this.climateZone,
+    this.includeClimateZone = false,
+    this.stylePreferences,
+    this.includeStylePreferences = false,
+  });
+
+  Map<String, dynamic> toJson() {
+    final map = <String, dynamic>{};
+    if (email != null && email!.trim().isNotEmpty) {
+      map['email'] = email!.trim().toLowerCase();
+    }
+    if (includeFullName || fullName != null) {
+      final trimmed = fullName?.trim();
+      map['full_name'] = (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    }
+    if (includeClimateZone || climateZone != null) {
+      final trimmed = climateZone?.trim();
+      map['climate_zone'] =
+          (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    }
+    if (includeStylePreferences || stylePreferences != null) {
+      map['style_preferences'] = stylePreferences;
+    }
+    return map;
+  }
+}
+
+/// Request payload for `POST /auth/change-password`.
+class ChangePasswordRequest {
+  final String currentPassword;
+  final String newPassword;
+
+  const ChangePasswordRequest({
+    required this.currentPassword,
+    required this.newPassword,
+  });
+
+  Map<String, dynamic> toJson() {
+    return {
+      'current_password': currentPassword,
+      'new_password': newPassword,
+    };
+  }
+}
+
+/// Response returned by `POST /auth/change-password`.
+class PasswordChangeResponse {
+  final String message;
+
+  const PasswordChangeResponse({required this.message});
+
+  factory PasswordChangeResponse.fromJson(Map<String, dynamic> json) {
+    return PasswordChangeResponse(
+      message: (json['message'] ?? 'Password updated successfully').toString(),
+    );
+  }
+}
+
+/// Request payload for `DELETE /auth/me`.
+class AccountDeleteRequest {
+  final String password;
+  final bool confirm;
+
+  const AccountDeleteRequest({
+    required this.password,
+    this.confirm = true,
+  });
+
+  Map<String, dynamic> toJson() {
+    return {
+      'password': password,
+      'confirm': confirm,
+    };
+  }
+}

@@ -28,6 +28,10 @@ class LocalWardrobeStorage {
   static const String favoriteOutfitsKey = 'favorite_outfits';
   static const String plannedOutfitsKey = 'planned_outfits';
   static const String wornItemsPrefix = 'worn_items_';
+  static const String offlineSyncQueueKey = 'offline_sync_queue_v1';
+  static const String offlineSyncIdMapKey = 'offline_sync_id_map_v1';
+  static const String offlineSyncConflictsKey = 'offline_sync_conflicts_v1';
+  static const String offlineSyncSeqKey = 'offline_sync_seq_v1';
 
   /// Formats a [DateTime] into the daily storage key `worn_items_YYYY-MM-DD`.
   static String dailyWearKey([DateTime? date]) {
@@ -193,5 +197,125 @@ class LocalWardrobeStorage {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(plannedOutfitsKey, jsonEncode(outfits));
+  }
+
+  /// Replaces a temporary local wardrobe item ID with its server-assigned UUID
+  /// across cached wardrobe items, planned outfits, and daily wear logs.
+  static Future<void> replaceWardrobeItemId(
+    String oldId,
+    String newId, {
+    Map<String, dynamic>? syncedItemFields,
+  }) async {
+    if (oldId.isEmpty || newId.isEmpty || oldId == newId) return;
+    final prefs = await SharedPreferences.getInstance();
+
+    final wardrobe = await loadWardrobe();
+    var wardrobeChanged = false;
+    for (var i = 0; i < wardrobe.length; i++) {
+      if (wardrobe[i]['id']?.toString() == oldId) {
+        final existing = wardrobe[i];
+        final preservedImageBase64 = existing['imageBase64']?.toString() ?? '';
+        final merged = <String, dynamic>{
+          ...existing,
+          ...?syncedItemFields,
+          'id': newId,
+        };
+        if ((merged['imageBase64']?.toString() ?? '').isEmpty &&
+            preservedImageBase64.isNotEmpty) {
+          merged['imageBase64'] = preservedImageBase64;
+        }
+        wardrobe[i] = merged;
+        wardrobeChanged = true;
+      }
+    }
+    if (wardrobeChanged) {
+      await prefs.setString(wardrobeKey, jsonEncode(wardrobe));
+    }
+
+    final planned = await loadPlannedOutfits();
+    var plannedChanged = false;
+    for (var i = 0; i < planned.length; i++) {
+      final updatedEntry = Map<String, dynamic>.from(planned[i]);
+      var entryChanged = false;
+      for (final fieldKey in const ['itemIds', 'clothingIds']) {
+        final rawIds = updatedEntry[fieldKey];
+        if (rawIds is List) {
+          final updatedIds = rawIds.map((entry) {
+            final value = entry.toString();
+            return value == oldId ? newId : value;
+          }).toList();
+          if (updatedIds.toString() != rawIds.toString()) {
+            updatedEntry[fieldKey] = updatedIds;
+            entryChanged = true;
+          }
+        }
+      }
+      if (entryChanged) {
+        planned[i] = updatedEntry;
+        plannedChanged = true;
+      }
+    }
+    if (plannedChanged) {
+      await prefs.setString(plannedOutfitsKey, jsonEncode(planned));
+    }
+
+    final wearKeys =
+        prefs.getKeys().where((k) => k.startsWith(wornItemsPrefix)).toList();
+    for (final key in wearKeys) {
+      final savedIds = prefs.getStringList(key);
+      if (savedIds == null || !savedIds.contains(oldId)) continue;
+      final replaced = <String>[];
+      for (final id in savedIds) {
+        final nextId = id == oldId ? newId : id;
+        if (!replaced.contains(nextId)) {
+          replaced.add(nextId);
+        }
+      }
+      await prefs.setStringList(key, replaced);
+    }
+  }
+
+  /// Replaces a temporary local outfit ID with its server-assigned UUID
+  /// inside cached planned outfits.
+  static Future<void> replaceOutfitId(
+    String oldId,
+    String newId, {
+    Map<String, dynamic>? syncedOutfitFields,
+  }) async {
+    if (oldId.isEmpty || newId.isEmpty || oldId == newId) return;
+    final planned = await loadPlannedOutfits();
+    var changed = false;
+    for (var i = 0; i < planned.length; i++) {
+      if (planned[i]['id']?.toString() == oldId) {
+        planned[i] = {
+          ...planned[i],
+          ...?syncedOutfitFields,
+          'id': newId,
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      await savePlannedOutfits(planned);
+    }
+  }
+
+  /// Removes all locally cached wardrobe, outfit, daily wear log, and
+  /// offline synchronization queue data belonging to the signed-in session.
+  static Future<void> clearAllLocalData() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(wardrobeKey);
+    await prefs.remove(reusedItemsKey);
+    await prefs.remove(favoriteOutfitsKey);
+    await prefs.remove(plannedOutfitsKey);
+    await prefs.remove(offlineSyncQueueKey);
+    await prefs.remove(offlineSyncIdMapKey);
+    await prefs.remove(offlineSyncConflictsKey);
+    await prefs.remove(offlineSyncSeqKey);
+    final wearKeys =
+        prefs.getKeys().where((k) => k.startsWith(wornItemsPrefix)).toList();
+    for (final key in wearKeys) {
+      await prefs.remove(key);
+    }
   }
 }

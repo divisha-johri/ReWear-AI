@@ -1,3 +1,5 @@
+import '../services/private_image_cache.dart';
+
 /// Wardrobe item model compatible with both FastAPI (`ClothingItemRead`)
 /// and local `SharedPreferences` storage.
 class ClothingItem {
@@ -129,7 +131,7 @@ class ClothingItem {
   /// Payload for `POST /wardrobe/items` (`ClothingItemCreateRequest`).
   Map<String, dynamic> toCreateJson() {
     final mergedAttributes = <String, dynamic>{
-      if (attributes != null) ...attributes!,
+      ...?attributes,
       if (dominantHexCodes.isNotEmpty) 'dominant_hex_codes': dominantHexCodes,
       if (isUncertain) 'is_uncertain': true,
     };
@@ -145,7 +147,8 @@ class ClothingItem {
       if (size != null && size!.isNotEmpty) 'size': size,
       if (season != null && season!.isNotEmpty) 'season': season,
       if (material != null && material!.isNotEmpty) 'material': material,
-      if (imageUrl.isNotEmpty) 'image_url': imageUrl,
+      if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://'))
+        'image_url': imageUrl,
       'purchase_price': roundedPrice,
       if (purchaseDate != null)
         'purchase_date': purchaseDate!.toIso8601String().split('T').first,
@@ -169,6 +172,10 @@ class ClothingItem {
 
   /// Converts to the local `SharedPreferences` map shape used by UI widgets.
   Map<String, dynamic> toLocalMap() {
+    final safeImageUrl = PrivateImageCache.sanitizePrivateReference(
+      itemId: id,
+      reference: imageUrl,
+    );
     return {
       'id': id,
       'name': name,
@@ -183,8 +190,8 @@ class ClothingItem {
       'purchase_price': purchasePrice,
       'wearCount': wearCount,
       'wear_count': wearCount,
-      'imageUrl': imageUrl,
-      'image_url': imageUrl,
+      'imageUrl': safeImageUrl,
+      'image_url': safeImageUrl,
       'imageBase64': imageBase64,
       'dominantHexCode':
           dominantHexCodes.isNotEmpty ? dominantHexCodes.first : '#E9DFCF',

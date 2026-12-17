@@ -1,7 +1,9 @@
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import 'services/api_client.dart';
 import 'services/local_wardrobe_storage.dart';
+import 'services/offline_sync_service.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
 import 'widgets/garment_image.dart';
@@ -53,6 +55,14 @@ class _DailyWearPageState extends State<DailyWearPage> {
   // Load the same wardrobe saved by main.dart plus daily history.
   Future<void> _loadWardrobeAndTodayLog() async {
     try {
+      if (widget.isAuthenticated && widget.apiClient != null) {
+        try {
+          await OfflineSyncService.instance.syncAll(widget.apiClient!);
+        } catch (e) {
+          debugPrint('DailyWearPage sync skipped while offline: $e');
+        }
+      }
+
       final items = await LocalWardrobeStorage.loadWardrobe();
       final savedToday = await LocalWardrobeStorage.loadWornIdsForDate();
       final allLogs = await LocalWardrobeStorage.loadAllDailyLogs();
@@ -108,12 +118,23 @@ class _DailyWearPageState extends State<DailyWearPage> {
 
       if (widget.isAuthenticated &&
           widget.apiClient != null &&
-          !itemId.startsWith('wardrobe_')) {
+          !OfflineSyncService.isTemporaryLocalId(itemId)) {
         try {
           await widget.apiClient!.createWearLog(clothingItemId: itemId);
         } catch (e) {
-          debugPrint('Backend wear log failed, kept local entry: $e');
+          debugPrint('Backend wear log failed, queueing offline: $e');
+          if (OfflineSyncService.isTransientFailure(e) ||
+              (e is ApiException && e.isUnauthorized) ||
+              e is! ApiException) {
+            await OfflineSyncService.instance.enqueueWearLogCreate(
+              clothingItemId: itemId,
+            );
+          }
         }
+      } else {
+        await OfflineSyncService.instance.enqueueWearLogCreate(
+          clothingItemId: itemId,
+        );
       }
 
       final allLogs = await LocalWardrobeStorage.loadAllDailyLogs();
@@ -538,6 +559,8 @@ class _DailyWearPageState extends State<DailyWearPage> {
       child: Row(
         children: [
           GarmentImage(
+            itemId: itemId,
+            apiClient: widget.apiClient,
             imageBase64: imageBase64,
             imageUrl: imageUrl,
             width: 58,

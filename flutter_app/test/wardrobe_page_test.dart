@@ -1,7 +1,13 @@
+import 'dart:convert';
+
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:flutter_app/main.dart';
+import 'package:flutter_app/services/api_client.dart';
 
 void main() {
   group('WardrobePage search, filters, and attribute review', () {
@@ -130,6 +136,137 @@ void main() {
       expect(updatedIndex, 1);
       expect(updatedPayload?['color'], 'Olive');
       expect(updatedPayload?['dominantHexCode'], '#4F6D4A');
+    });
+
+    testWidgets('displays embedding status, runs Analyze action, and surfaces 503/401 errors', (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      var analyzeStatusCode = 200;
+      var sessionExpiredCalled = false;
+
+      final mockHttp = MockClient((request) async {
+        if (request.method == 'GET' &&
+            request.url.path == '/wardrobe/items/item-1/embedding') {
+          return http.Response(
+            jsonEncode({
+              'item_id': 'item-1',
+              'exists': false,
+              'model_version': 'resnet50-imagenet-v1',
+              'embedding_dim': null,
+              'extracted_at': null,
+            }),
+            200,
+          );
+        }
+        if (request.method == 'POST' &&
+            request.url.path == '/wardrobe/items/item-1/analyze') {
+          if (analyzeStatusCode != 200) {
+            return http.Response(
+              jsonEncode({
+                'detail': analyzeStatusCode == 503
+                    ? 'Vision features are disabled. Set VISION_ENABLED=true.'
+                    : 'Not authenticated',
+              }),
+              analyzeStatusCode,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'item_id': 'item-1',
+              'category': 'Tops',
+              'predicted_category': 'linen shirt',
+              'confidence': 0.92,
+              'is_uncertain': false,
+              'backbone': 'resnet50',
+              'has_trained_head': true,
+              'top_predictions': [
+                {'category': 'linen shirt', 'confidence': 0.92},
+              ],
+              'color': 'Olive',
+              'color_palette_names': ['olive', 'beige'],
+              'dominant_hex_codes': ['#4F6D4A', '#E9DFCF'],
+              'applied': false,
+              'embedding_persisted': true,
+              'embedding_record': {
+                'id': 'emb-99',
+                'user_id': 'u-1',
+                'clothing_item_id': 'item-1',
+                'model_name': 'resnet50',
+                'model_version': 'resnet50-imagenet-v1',
+                'embedding_dim': 2048,
+                'extracted_at': '2026-12-13T10:00:00Z',
+                'created_at': '2026-12-13T10:00:00Z',
+                'updated_at': '2026-12-13T10:00:00Z',
+              },
+              'item': {
+                'id': 'item-1',
+                'user_id': 'u-1',
+                'name': 'Linen Shirt',
+                'category': 'Tops',
+                'wear_count': 3,
+                'purchase_price': '1499.00',
+              },
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(
+        useMock: false,
+        authToken: 'wardrobe-tok',
+        client: mockHttp,
+      );
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: WardrobePage(
+              clothes: [sampleClothes.first],
+              apiClient: api,
+              isAuthenticated: true,
+              onSessionExpired: () async {
+                sessionExpiredCalled = true;
+              },
+              onAdd: (_) async {},
+              onDelete: (_) async {},
+              onUpdate: (_, _) async {},
+              onLogWear: (_) async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Card shows Analyze icon button -> tapping opens sheet and triggers Analyze.
+      final analyzeCardBtn = find.byTooltip('Analyze clothing item').first;
+      await tester.tap(analyzeCardBtn);
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Embedding ready'), findsOneWidget);
+      expect(find.textContaining('2048d'), findsOneWidget);
+      expect(find.textContaining('AI Analysis: Tops (linen shirt) • 92%'), findsOneWidget);
+      expect(find.text('olive'), findsOneWidget);
+
+      // Simulate 503 error when clicking Analyze Image again.
+      analyzeStatusCode = 503;
+      await tester.ensureVisible(find.text('Analyze Image'));
+      await tester.tap(find.text('Analyze Image'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('VISION_ENABLED=true'), findsOneWidget);
+      expect(sessionExpiredCalled, isFalse);
+
+      // Simulate 401 expired session triggers onSessionExpired.
+      analyzeStatusCode = 401;
+      await tester.ensureVisible(find.text('Analyze Image'));
+      await tester.tap(find.text('Analyze Image'));
+      await tester.pumpAndSettle();
+      expect(sessionExpiredCalled, isTrue);
     });
   });
 }

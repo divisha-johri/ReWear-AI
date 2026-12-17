@@ -1,17 +1,38 @@
-# flutter_app
+# ReWear AI Flutter Frontend
 
-A new Flutter project.
+Mobile & desktop client for **ReWear AI**, connected to the FastAPI backend.
 
-## Getting Started
+## Prerequisites
 
-This project is a starting point for a Flutter application.
+- Flutter SDK (tested with Flutter 3.50.1 / Dart 3.14.0)
+- Running ReWear AI FastAPI backend (`backend/`)
+- On Windows desktop builds using Flutter plugins (`flutter_secure_storage`, `image_picker`), enable Windows Developer Mode (`start ms-settings:developers`) for plugin symlinks.
 
-A few resources to get you started if this is your first Flutter project:
+## Backend Configuration
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+Configure the backend base URL and optional mock mode via `--dart-define`:
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+- Android Emulator: `http://10.0.2.2:8000` (default on Android)
+- Desktop / Chrome: `http://127.0.0.1:8000` (default on non-Android targets)
+- Custom server or mock mode:
+
+```bash
+flutter run --dart-define=API_BASE_URL=http://127.0.0.1:8000
+flutter run --dart-define=USE_MOCK_API=true
+```
+
+## Authentication & Token Security
+
+- JWT access tokens (`auth_access_token`) are persisted using `flutter_secure_storage` (platform Keychain / Android Keystore / Windows Credential Store) via `AuthSessionService` (`lib/services/auth_session_service.dart`), never in plaintext `SharedPreferences`.
+- Legacy plaintext `SharedPreferences` sessions (`auth_access_token`) are automatically migrated into `FlutterSecureStorage` on first load/restore and the plaintext entry is removed without logging or exposing the token.
+- Sign-out (`AuthSessionService.logout`), permanent account deletion (`DELETE /auth/me`), and expired/rejected sessions (`401`/`403`) purge the stored JWT token, in-memory private image cache (`PrivateImageCache`), and locally cached user/wardrobe data.
+
+## Verification
+
+Run static analysis and the complete test suite from `flutter_app/`:
+
+```bash
+flutter pub get
+flutter analyze
+flutter test
+```

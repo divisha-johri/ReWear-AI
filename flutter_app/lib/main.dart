@@ -1,4 +1,5 @@
 import 'dart:convert';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'auth_page.dart';
@@ -6,9 +7,13 @@ import 'virtual_try_on_page.dart';
 import 'services/api_client.dart';
 import 'services/auth_session_service.dart';
 import 'services/local_wardrobe_storage.dart';
+import 'services/offline_sync_service.dart';
+import 'services/private_image_cache.dart';
 import 'models/clothing_item.dart';
+import 'models/outfit_recommendation.dart';
 import 'models/purchase_check_result.dart';
 import 'models/user_profile.dart';
+import 'models/wardrobe_vision_models.dart';
 import 'daily_wear_page.dart';
 import 'sustainability_dashboard_page.dart';
 import 'theme/app_colors.dart';
@@ -61,7 +66,7 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen> {
+class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   final ApiClient _apiClient = ApiClient();
 
   int selectedIndex = 0;
@@ -75,37 +80,66 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     loadWardrobe();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _apiClient.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && currentUser != null) {
+      _syncPendingOperationsAndRefresh();
+    }
+  }
+
+  Future<void> _syncPendingOperationsAndRefresh() async {
+    if (currentUser == null) return;
+    final report = await OfflineSyncService.instance.syncAll(
+      _apiClient,
+      onUnauthorized: _handleSessionExpired,
+    );
+    if (report.syncedCount > 0 || report.resolvedIds.isNotEmpty) {
+      await loadWardrobe();
+    }
   }
 
   Future<void> loadWardrobe() async {
     try {
       currentUser = await AuthSessionService.restoreSession(_apiClient);
-      final localClothes = await LocalWardrobeStorage.loadWardrobe();
+      var localClothes = await LocalWardrobeStorage.loadWardrobe();
       clothes = localClothes;
 
       if (currentUser != null) {
-        try {
-          final remoteItems = await _apiClient.getWardrobe();
-          final localImageById = <String, String>{
-            for (final item in localClothes)
-              if ((item['id']?.toString() ?? '').isNotEmpty &&
-                  (item['imageBase64']?.toString() ?? '').isNotEmpty)
-                item['id'].toString(): item['imageBase64'].toString(),
-          };
-          clothes = remoteItems.map((item) {
-            final cachedBase64 = localImageById[item.id] ?? '';
-            return item.copyWith(imageBase64: cachedBase64).toLocalMap();
-          }).toList();
-          await LocalWardrobeStorage.saveWardrobe(clothes);
-        } catch (e) {
-          debugPrint('Falling back to cached wardrobe: $e');
+        final syncReport = await OfflineSyncService.instance.syncAll(
+          _apiClient,
+          onUnauthorized: _handleSessionExpired,
+        );
+        localClothes = await LocalWardrobeStorage.loadWardrobe();
+        clothes = localClothes;
+
+        if (!syncReport.pausedDueToAuth && currentUser != null) {
+          try {
+            final remoteItems = await _apiClient.getWardrobe();
+            clothes = await OfflineSyncService.instance.mergeRemoteWardrobe(
+              remoteItems,
+              localClothes,
+            );
+            await LocalWardrobeStorage.saveWardrobe(clothes);
+          } on ApiException catch (e) {
+            if (e.isUnauthorized) {
+              await _handleSessionExpired();
+            } else {
+              debugPrint('Falling back to cached wardrobe: $e');
+            }
+          } catch (e) {
+            debugPrint('Falling back to cached wardrobe: $e');
+          }
         }
       }
 
@@ -146,8 +180,61 @@ class _MainScreenState extends State<MainScreen> {
     if (!mounted) return;
     setState(() {
       currentUser = null;
+      clothes = [];
+      todayWearIds = [];
+      reusedItems = 0;
     });
-    AppFeedback.showInfo(context, 'Signed out. Switched to offline mode.');
+    AppFeedback.showInfo(context, 'Signed out and cleared local account data.');
+  }
+
+  void _handleProfileUpdated(UserProfile updated) {
+    if (!mounted) return;
+    setState(() {
+      currentUser = updated;
+    });
+  }
+
+  Future<void> _handleAccountDeleted() async {
+    if (!mounted) return;
+    setState(() {
+      currentUser = null;
+      clothes = [];
+      todayWearIds = [];
+      reusedItems = 0;
+      selectedIndex = 0;
+    });
+    AppFeedback.showInfo(context, 'Your account and local data have been deleted.');
+  }
+
+  Future<void> _handleSessionExpired() async {
+    final pendingCount = await OfflineSyncService.instance.pendingCount();
+    if (pendingCount > 0) {
+      _apiClient.setAuthToken(null);
+      PrivateImageCache.instance.clear();
+      await AuthSessionService.clearSession();
+      if (!mounted) return;
+      setState(() {
+        currentUser = null;
+      });
+      AppFeedback.showWarning(
+        context,
+        'Session expired. $pendingCount offline change(s) preserved until you sign in again.',
+      );
+      return;
+    }
+
+    await AuthSessionService.logout(_apiClient);
+    if (!mounted) return;
+    setState(() {
+      currentUser = null;
+      clothes = [];
+      todayWearIds = [];
+      reusedItems = 0;
+    });
+    AppFeedback.showWarning(
+      context,
+      'Your session has expired. Please sign in again.',
+    );
   }
 
   Future<void> saveWardrobe() async {
@@ -160,10 +247,16 @@ class _MainScreenState extends State<MainScreen> {
   Future<void> addClothing(Map<String, dynamic> item) async {
     var newItem = Map<String, dynamic>.from(item);
     final imageBase64 = newItem['imageBase64']?.toString() ?? '';
+    final localTempId = (newItem['id']?.toString().isNotEmpty ?? false)
+        ? newItem['id'].toString()
+        : 'wardrobe_${DateTime.now().microsecondsSinceEpoch}_${clothes.length}';
+    newItem['id'] = localTempId;
 
+    var queuedOffline = false;
     if (currentUser != null) {
+      ClothingItem? created;
       try {
-        var created = await _apiClient.addClothing(
+        created = await _apiClient.addClothing(
           ClothingItem.fromJson(newItem),
         );
         if (imageBase64.isNotEmpty) {
@@ -172,19 +265,50 @@ class _MainScreenState extends State<MainScreen> {
         }
         newItem = created.copyWith(imageBase64: imageBase64).toLocalMap();
       } catch (e) {
-        debugPrint('Backend addClothing failed, saving locally: $e');
-        if (mounted) {
+        debugPrint('Backend addClothing failed, queueing for offline sync: $e');
+        if (created != null) {
+          newItem = created.copyWith(imageBase64: imageBase64).toLocalMap();
+          if (imageBase64.isNotEmpty &&
+              (OfflineSyncService.isTransientFailure(e) ||
+                  (e is ApiException && e.isUnauthorized))) {
+            await OfflineSyncService.instance.enqueueWardrobeUpdate(
+              created.id,
+              const <String, dynamic>{},
+              imageBase64: imageBase64,
+              alreadyUpdatedFieldsOnServer: true,
+            );
+            queuedOffline = true;
+          }
+        } else if (OfflineSyncService.isTransientFailure(e) ||
+            (e is ApiException && e.isUnauthorized) ||
+            e is! ApiException) {
+          await OfflineSyncService.instance.enqueueWardrobeCreate(
+            ClothingItem.fromJson(newItem),
+          );
+          queuedOffline = true;
+        } else if (mounted) {
+          AppFeedback.showError(context, (e).message);
+          return;
+        }
+        if (e is ApiException && e.isUnauthorized) {
+          await _handleSessionExpired();
+        } else if (queuedOffline && mounted) {
           AppFeedback.showWarning(
             context,
-            'Saved locally (server unavailable).',
+            'Saved offline. Will sync automatically when online.',
           );
         }
       }
+    } else {
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem.fromJson(newItem),
+      );
+      queuedOffline = true;
     }
 
-    newItem['id'] = (newItem['id']?.toString().isNotEmpty ?? false)
-        ? newItem['id']
-        : 'wardrobe_${DateTime.now().microsecondsSinceEpoch}_${clothes.length}';
+    if (queuedOffline) {
+      newItem['pendingSync'] = true;
+    }
     setState(() => clothes.add(newItem));
     await saveWardrobe();
     if (mounted) {
@@ -205,12 +329,23 @@ class _MainScreenState extends State<MainScreen> {
 
     if (currentUser != null &&
         id.isNotEmpty &&
-        !id.startsWith('wardrobe_')) {
+        !OfflineSyncService.isTemporaryLocalId(id)) {
       try {
         await _apiClient.deleteClothing(id);
       } catch (e) {
-        debugPrint('Backend deleteClothing failed: $e');
+        debugPrint('Backend deleteClothing failed, queueing: $e');
+        if (OfflineSyncService.isTransientFailure(e) ||
+            (e is ApiException && e.isUnauthorized)) {
+          await OfflineSyncService.instance.enqueueWardrobeDelete(id);
+          if (e is ApiException && e.isUnauthorized) {
+            await _handleSessionExpired();
+          }
+        } else if (e is ApiException && !e.isNotFound) {
+          await OfflineSyncService.instance.enqueueWardrobeDelete(id);
+        }
       }
+    } else if (id.isNotEmpty) {
+      await OfflineSyncService.instance.enqueueWardrobeDelete(id);
     }
 
     if (mounted) {
@@ -236,26 +371,52 @@ class _MainScreenState extends State<MainScreen> {
     final id = merged['id']?.toString() ?? '';
     final newImage = merged['imageBase64']?.toString() ?? '';
     final oldImage = previous['imageBase64']?.toString() ?? '';
+    final model = ClothingItem.fromJson(merged);
+    final updatePayload = model.toCreateJson();
+    final changedImageBase64 =
+        (newImage.isNotEmpty && newImage != oldImage) ? newImage : null;
 
     if (currentUser != null &&
         id.isNotEmpty &&
-        !id.startsWith('wardrobe_')) {
+        !OfflineSyncService.isTemporaryLocalId(id)) {
+      var patchSucceeded = false;
       try {
-        final model = ClothingItem.fromJson(merged);
         var updatedRemote = await _apiClient.updateClothing(
           id,
-          model.toCreateJson(),
+          updatePayload,
         );
-        if (newImage.isNotEmpty && newImage != oldImage) {
+        patchSucceeded = true;
+        if (changedImageBase64 != null) {
           updatedRemote = await _apiClient.uploadClothingImage(
             id,
-            base64Decode(newImage),
+            base64Decode(changedImageBase64),
           );
         }
         merged = updatedRemote.copyWith(imageBase64: newImage).toLocalMap();
       } catch (e) {
-        debugPrint('Backend updateClothing failed, saved locally: $e');
+        debugPrint('Backend updateClothing failed, queueing: $e');
+        if (OfflineSyncService.isTransientFailure(e) ||
+            (e is ApiException && e.isUnauthorized) ||
+            e is! ApiException) {
+          await OfflineSyncService.instance.enqueueWardrobeUpdate(
+            id,
+            updatePayload,
+            imageBase64: changedImageBase64,
+            alreadyUpdatedFieldsOnServer: patchSucceeded,
+          );
+          merged['pendingSync'] = true;
+          if (e is ApiException && e.isUnauthorized) {
+            await _handleSessionExpired();
+          }
+        }
       }
+    } else if (id.isNotEmpty) {
+      await OfflineSyncService.instance.enqueueWardrobeUpdate(
+        id,
+        updatePayload,
+        imageBase64: changedImageBase64,
+      );
+      merged['pendingSync'] = true;
     }
 
     setState(() {
@@ -264,7 +425,7 @@ class _MainScreenState extends State<MainScreen> {
 
     await saveWardrobe();
   }
- 
+
 Future<void> logWear(int index) async {
   if (index < 0 || index >= clothes.length) return;
 
@@ -290,12 +451,26 @@ Future<void> logWear(int index) async {
 
   AppFeedback.showSuccess(context, '$loggedName marked as worn today.');
 
-  if (currentUser != null && !id.startsWith('wardrobe_')) {
+  if (currentUser != null && !OfflineSyncService.isTemporaryLocalId(id)) {
     try {
       await _apiClient.createWearLog(clothingItemId: id);
     } catch (e) {
-      debugPrint('Backend wear log failed, kept local log: $e');
+      debugPrint('Backend wear log failed, queueing offline sync: $e');
+      if (OfflineSyncService.isTransientFailure(e) ||
+          (e is ApiException && e.isUnauthorized) ||
+          e is! ApiException) {
+        await OfflineSyncService.instance.enqueueWearLogCreate(
+          clothingItemId: id,
+        );
+        if (e is ApiException && e.isUnauthorized) {
+          await _handleSessionExpired();
+        }
+      }
     }
+  } else {
+    await OfflineSyncService.instance.enqueueWearLogCreate(
+      clothingItemId: id,
+    );
   }
 }
 
@@ -323,6 +498,9 @@ Future<void> logWear(int index) async {
     setState(() {
       _apiClient.setUseMock(value);
     });
+    if (!value && currentUser != null) {
+      _syncPendingOperationsAndRefresh();
+    }
   }
 
   Future<void> markOutfitReused(
@@ -341,21 +519,40 @@ Future<void> logWear(int index) async {
       });
     }
 
-    if (currentUser != null) {
-      for (final id in result.newlyLoggedIds) {
-        if (id.startsWith('wardrobe_')) continue;
+    final normalizedWeather =
+        weatherCondition == 'Any weather' ? null : weatherCondition;
+    for (final id in result.newlyLoggedIds) {
+      if (currentUser != null && !OfflineSyncService.isTemporaryLocalId(id)) {
         try {
           await _apiClient.createWearLog(
             clothingItemId: id,
             occasion: occasion,
-            weatherCondition: weatherCondition == 'Any weather'
-                ? null
-                : weatherCondition,
+            weatherCondition: normalizedWeather,
           );
+          continue;
         } catch (e) {
-          debugPrint('Backend outfit wear log failed for $id: $e');
+          debugPrint('Backend outfit wear log failed for $id, queueing: $e');
+          if (!OfflineSyncService.isTransientFailure(e) &&
+              !(e is ApiException && e.isUnauthorized) &&
+              e is ApiException) {
+            continue;
+          }
+          if (e is ApiException && e.isUnauthorized) {
+            await OfflineSyncService.instance.enqueueWearLogCreate(
+              clothingItemId: id,
+              occasion: occasion,
+              weatherCondition: normalizedWeather,
+            );
+            await _handleSessionExpired();
+            break;
+          }
         }
       }
+      await OfflineSyncService.instance.enqueueWearLogCreate(
+        clothingItemId: id,
+        occasion: occasion,
+        weatherCondition: normalizedWeather,
+      );
     }
   }
 
@@ -376,6 +573,9 @@ Future<void> logWear(int index) async {
       ),
       WardrobePage(
         clothes: clothes,
+        apiClient: _apiClient,
+        isAuthenticated: currentUser != null,
+        onSessionExpired: _handleSessionExpired,
         onAdd: addClothing,
         onDelete: deleteClothing,
         onUpdate: updateClothing,
@@ -398,6 +598,9 @@ Future<void> logWear(int index) async {
         onSignIn: () => openAuthPage(),
         onCreateAccount: () => openAuthPage(initialIsSignUp: true),
         onLogout: logout,
+        onProfileUpdated: _handleProfileUpdated,
+        onAccountDeleted: _handleAccountDeleted,
+        onSessionExpired: _handleSessionExpired,
       ),
     ];
 
@@ -541,7 +744,7 @@ class _HomePageState extends State<HomePage> {
     Navigator.push<void>(
       context,
       AppPageRoute<void>(
-        builder: (_) => const VirtualTryOnPage(),
+        builder: (_) => VirtualTryOnPage(apiClient: widget.apiClient),
       ),
     );
   }
@@ -972,6 +1175,8 @@ class _HomePageState extends State<HomePage> {
                     child: Row(
                       children: [
                         GarmentImage(
+                          itemId: item['id']?.toString(),
+                          apiClient: widget.apiClient,
                           imageBase64: item['imageBase64']?.toString() ?? '',
                           imageUrl: item['imageUrl']?.toString() ??
                               item['image_url']?.toString() ??
@@ -1161,19 +1366,25 @@ class _HomePageState extends State<HomePage> {
 
 class WardrobePage extends StatefulWidget {
   final List<Map<String, dynamic>> clothes;
- final Future<void> Function(Map<String, dynamic>) onAdd;
-final Future<void> Function(int) onDelete;
-final Future<void> Function(int, Map<String, dynamic>) onUpdate;
-final Future<void> Function(int) onLogWear;
+  final ApiClient? apiClient;
+  final bool isAuthenticated;
+  final Future<void> Function()? onSessionExpired;
+  final Future<void> Function(Map<String, dynamic>) onAdd;
+  final Future<void> Function(int) onDelete;
+  final Future<void> Function(int, Map<String, dynamic>) onUpdate;
+  final Future<void> Function(int) onLogWear;
 
   const WardrobePage({
-  super.key,
-  required this.clothes,
-  required this.onAdd,
-  required this.onDelete,
-  required this.onUpdate, // ADD THIS LINE
-  required this.onLogWear,
-});
+    super.key,
+    required this.clothes,
+    this.apiClient,
+    this.isAuthenticated = false,
+    this.onSessionExpired,
+    required this.onAdd,
+    required this.onDelete,
+    required this.onUpdate,
+    required this.onLogWear,
+  });
 
   @override
   State<WardrobePage> createState() => _WardrobePageState();
@@ -1220,11 +1431,19 @@ class _WardrobePageState extends State<WardrobePage> {
     return pickGarmentImageBase64(context, _picker);
   }
 
+  bool get _canUseRemoteVision {
+    final client = widget.apiClient;
+    if (client == null) return false;
+    return widget.isAuthenticated ||
+        (client.authToken?.isNotEmpty ?? false) ||
+        client.useMock;
+  }
+
   Future<void> showAddSheet() => _openClothingForm();
 
   Future<void> _editClothing(int index) => _openClothingForm(editIndex: index);
 
-  Future<void> _openClothingForm({int? editIndex}) async {
+  Future<void> _openClothingForm({int? editIndex, bool autoAnalyze = false}) async {
     final isEdit = editIndex != null;
     if (isEdit && (editIndex < 0 || editIndex >= widget.clothes.length)) {
       return;
@@ -1244,6 +1463,10 @@ class _WardrobePageState extends State<WardrobePage> {
       builder: (_) => _ClothingFormSheet(
         isEdit: isEdit,
         original: original,
+        apiClient: widget.apiClient,
+        canUseRemoteVision: _canUseRemoteVision,
+        autoAnalyzeOnOpen: autoAnalyze,
+        onSessionExpired: widget.onSessionExpired,
         colorSwatches: _colorSwatches,
         seasonOptions: _seasonOptions,
         onPickImage: _pickImage,
@@ -1609,6 +1832,7 @@ class _WardrobePageState extends State<WardrobePage> {
                     final price = (item['price'] as num?)?.toDouble() ?? 0;
                     final cpw = wearCount == 0 ? price : price / wearCount;
                     final image = item['imageBase64']?.toString() ?? '';
+                    final itemId = item['id']?.toString() ?? '';
                     final needsReview = item['isUncertain'] == true ||
                         (item['category']?.toString().toLowerCase() ?? '') ==
                             'uncertain';
@@ -1649,6 +1873,8 @@ class _WardrobePageState extends State<WardrobePage> {
                                         borderRadius: BorderRadius.circular(14),
                                       ),
                                       child: GarmentImage(
+                                        itemId: item['id']?.toString(),
+                                        apiClient: widget.apiClient,
                                         imageBase64: image,
                                         imageUrl: item['imageUrl']?.toString() ??
                                             item['image_url']?.toString() ??
@@ -1678,6 +1904,37 @@ class _WardrobePageState extends State<WardrobePage> {
                                               color: Colors.white,
                                               fontSize: 10,
                                               fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    if (_canUseRemoteVision &&
+                                        itemId.isNotEmpty &&
+                                        !itemId.startsWith('wardrobe_'))
+                                      Positioned(
+                                        top: 6,
+                                        right: 6,
+                                        child: Material(
+                                          color: Colors.black
+                                              .withValues(alpha: 0.58),
+                                          shape: const CircleBorder(),
+                                          child: IconButton(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            constraints: const BoxConstraints(
+                                              minWidth: 30,
+                                              minHeight: 30,
+                                            ),
+                                            padding: EdgeInsets.zero,
+                                            tooltip: 'Analyze clothing item',
+                                            onPressed: () => _openClothingForm(
+                                              editIndex: originalIndex,
+                                              autoAnalyze: true,
+                                            ),
+                                            icon: const Icon(
+                                              Icons.auto_awesome,
+                                              color: Colors.white,
+                                              size: 16,
                                             ),
                                           ),
                                         ),
@@ -1882,7 +2139,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   final Set<String> _favourites = {};
   List<Map<String, dynamic>> _plannedOutfits = [];
+  List<OutfitRecommendation> _remoteRecommendations = [];
   bool _loadingFavourites = true;
+  bool _loadingRecommendations = false;
+  bool _generatingRecommendations = false;
+  String? _recommendationsError;
 
   @override
   void initState() {
@@ -1919,23 +2180,18 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
       if (widget.isAuthenticated && widget.apiClient != null) {
         try {
+          await OfflineSyncService.instance.syncAll(widget.apiClient!);
+          planned = await LocalWardrobeStorage.loadPlannedOutfits();
           final remoteOutfits = await widget.apiClient!.getOutfits();
-          if (remoteOutfits.isNotEmpty) {
-            planned = remoteOutfits.map((o) {
-              return <String, dynamic>{
-                'id': o.id,
-                'title': o.name,
-                'occasion': o.occasion ?? 'Casual',
-                'season': o.season ?? 'All-Season',
-                'isFavorite': o.isFavorite,
-                'itemIds': o.clothingItemIds,
-              };
-            }).toList();
-            await LocalWardrobeStorage.savePlannedOutfits(planned);
-          }
+          planned = await OfflineSyncService.instance.mergeRemoteOutfits(
+            remoteOutfits,
+            planned,
+          );
+          await LocalWardrobeStorage.savePlannedOutfits(planned);
         } catch (e) {
           debugPrint('Remote outfits load failed, using local cache: $e');
         }
+        await _loadRemoteRecommendations();
       }
 
       if (!mounted) return;
@@ -1954,6 +2210,173 @@ class _DiscoverPageState extends State<DiscoverPage> {
         });
       }
     }
+  }
+
+  Future<void> _loadRemoteRecommendations() async {
+    if (!widget.isAuthenticated || widget.apiClient == null) return;
+    if (mounted) {
+      setState(() {
+        _loadingRecommendations = true;
+        _recommendationsError = null;
+      });
+    }
+    try {
+      final page = await widget.apiClient!.getRecommendationsPage(limit: 20);
+      if (!mounted) return;
+      setState(() {
+        _remoteRecommendations =
+            page.items.where((rec) => !rec.isDismissed).toList();
+        _loadingRecommendations = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingRecommendations = false;
+        _recommendationsError = e.statusCode == 404 ? null : e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingRecommendations = false;
+        _recommendationsError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _generateRemoteRecommendations() async {
+    if (!widget.isAuthenticated ||
+        widget.apiClient == null ||
+        _generatingRecommendations) {
+      return;
+    }
+
+    setState(() {
+      _generatingRecommendations = true;
+      _recommendationsError = null;
+    });
+
+    try {
+      final weatherParam = selectedWeather == 'Any weather'
+          ? null
+          : selectedWeather.toLowerCase();
+      final response = await widget.apiClient!.generateOutfitRecommendations(
+        occasion: selectedOccasion.toLowerCase(),
+        weatherCondition: weatherParam,
+        topK: 3,
+      );
+      if (!mounted) return;
+      setState(() {
+        if (response.recommendations.isNotEmpty) {
+          final existingIds =
+              response.recommendations.map((rec) => rec.id).toSet();
+          _remoteRecommendations = [
+            ...response.recommendations,
+            ..._remoteRecommendations.where((r) => !existingIds.contains(r.id)),
+          ];
+        }
+        _generatingRecommendations = false;
+      });
+
+      if (response.isOk && response.recommendations.isNotEmpty) {
+        AppFeedback.showSuccess(
+          context,
+          'Generated ${response.generatedCount} AI outfit recommendation(s).',
+        );
+      } else {
+        AppFeedback.showInfo(
+          context,
+          response.detail ??
+              'Add more compatible wardrobe pieces to generate AI outfits.',
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is ApiException ? e.message : e.toString();
+      setState(() {
+        _generatingRecommendations = false;
+        _recommendationsError = message;
+      });
+      AppFeedback.showError(context, message);
+    }
+  }
+
+  Future<void> _saveRecommendationAsOutfit(OutfitRecommendation rec) async {
+    if (widget.apiClient == null) return;
+    try {
+      final saved = await widget.apiClient!.saveRecommendationAsOutfit(rec.id);
+      if (!mounted) return;
+      final savedMap = <String, dynamic>{
+        'id': saved.id,
+        'title': saved.name,
+        'occasion': saved.occasion ?? 'Casual',
+        'season': saved.season ?? 'All-Season',
+        'isFavorite': saved.isFavorite,
+        'itemIds': saved.clothingItemIds,
+      };
+      final updatedPlanned = [
+        savedMap,
+        ..._plannedOutfits.where((o) => o['id']?.toString() != saved.id),
+      ];
+      await LocalWardrobeStorage.savePlannedOutfits(updatedPlanned);
+      if (!mounted) return;
+      setState(() {
+        _plannedOutfits = updatedPlanned;
+        _remoteRecommendations = _remoteRecommendations.map((entry) {
+          if (entry.id != rec.id) return entry;
+          return OutfitRecommendation(
+            id: entry.id,
+            userId: entry.userId,
+            outfitId: saved.id,
+            recommendationType: entry.recommendationType,
+            title: entry.title,
+            rationale: entry.rationale,
+            context: entry.context,
+            occasion: entry.occasion,
+            description: entry.description,
+            clothingItemIds: entry.clothingItemIds,
+            confidenceScore: entry.confidenceScore,
+            compatibilityScore: entry.compatibilityScore,
+            status: 'saved',
+            items: entry.items,
+            imageUrl: entry.imageUrl,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+          );
+        }).toList();
+      });
+      AppFeedback.showSuccess(context, 'Saved "${saved.name}" to Planned Outfits.');
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is ApiException ? e.message : 'Could not save outfit.';
+      AppFeedback.showError(context, msg);
+    }
+  }
+
+  Future<void> _dismissRecommendation(OutfitRecommendation rec) async {
+    if (widget.apiClient == null) return;
+    try {
+      await widget.apiClient!.updateRecommendationStatus(rec.id, 'dismissed');
+      if (!mounted) return;
+      setState(() {
+        _remoteRecommendations.removeWhere((entry) => entry.id == rec.id);
+      });
+      AppFeedback.showInfo(context, 'Dismissed recommendation.');
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is ApiException ? e.message : 'Could not dismiss recommendation.';
+      AppFeedback.showError(context, msg);
+    }
+  }
+
+  List<Map<String, dynamic>> _resolveItemsForRecommendation(
+    OutfitRecommendation rec,
+  ) {
+    if (rec.items.isNotEmpty) {
+      return rec.items.map((item) => item.toLocalMap()).toList();
+    }
+    return widget.clothes
+        .where((c) => rec.clothingItemIds.contains(c['id']?.toString()))
+        .toList();
   }
 
   // Save or remove a favourite.
@@ -1978,23 +2401,84 @@ class _DiscoverPageState extends State<DiscoverPage> {
         _favourites.toList(),
       );
 
+      if (plannedOutfitId != null) {
+        final idx = _plannedOutfits.indexWhere(
+          (entry) => entry['id']?.toString() == plannedOutfitId,
+        );
+        if (idx != -1) {
+          _plannedOutfits[idx] = {
+            ..._plannedOutfits[idx],
+            'isFavorite': willBeFavourite,
+          };
+          await LocalWardrobeStorage.savePlannedOutfits(_plannedOutfits);
+        }
+      }
+
       if (widget.isAuthenticated && widget.apiClient != null) {
-        final itemIds = items
+        final allItemIds = items
             .map((e) => e['id']?.toString() ?? '')
-            .where((id) => id.isNotEmpty && !id.startsWith('wardrobe_'))
+            .where((id) => id.isNotEmpty)
             .toList();
-        if (plannedOutfitId != null && !plannedOutfitId.startsWith('local_')) {
-          await widget.apiClient!.updateOutfit(
+        final serverItemIds = allItemIds
+            .where((id) => !OfflineSyncService.isTemporaryLocalId(id))
+            .toList();
+        if (plannedOutfitId != null &&
+            !OfflineSyncService.isTemporaryLocalId(plannedOutfitId)) {
+          try {
+            await widget.apiClient!.updateOutfit(
+              plannedOutfitId,
+              isFavorite: willBeFavourite,
+            );
+          } catch (e) {
+            if (OfflineSyncService.isTransientFailure(e) ||
+                (e is ApiException && e.isUnauthorized) ||
+                e is! ApiException) {
+              await OfflineSyncService.instance.enqueueOutfitUpdate(
+                plannedOutfitId,
+                {'is_favorite': willBeFavourite},
+              );
+            } else {
+              rethrow;
+            }
+          }
+        } else if (plannedOutfitId != null) {
+          await OfflineSyncService.instance.enqueueOutfitUpdate(
             plannedOutfitId,
-            isFavorite: willBeFavourite,
+            {'is_favorite': willBeFavourite},
           );
-        } else if (willBeFavourite && itemIds.isNotEmpty) {
-          await widget.apiClient!.createOutfit(
-            name: title ?? '$selectedOccasion Look',
-            occasion: selectedOccasion,
-            isFavorite: true,
-            clothingItemIds: itemIds,
-          );
+        } else if (willBeFavourite && allItemIds.isNotEmpty) {
+          if (serverItemIds.length == allItemIds.length) {
+            try {
+              await widget.apiClient!.createOutfit(
+                name: title ?? '$selectedOccasion Look',
+                occasion: selectedOccasion,
+                isFavorite: true,
+                clothingItemIds: serverItemIds,
+              );
+            } catch (e) {
+              if (OfflineSyncService.isTransientFailure(e) ||
+                  (e is ApiException && e.isUnauthorized) ||
+                  e is! ApiException) {
+                await OfflineSyncService.instance.enqueueOutfitCreate(
+                  localId: 'local_fav_${DateTime.now().microsecondsSinceEpoch}',
+                  name: title ?? '$selectedOccasion Look',
+                  occasion: selectedOccasion,
+                  isFavorite: true,
+                  clothingItemIds: allItemIds,
+                );
+              } else {
+                rethrow;
+              }
+            }
+          } else {
+            await OfflineSyncService.instance.enqueueOutfitCreate(
+              localId: 'local_fav_${DateTime.now().microsecondsSinceEpoch}',
+              name: title ?? '$selectedOccasion Look',
+              occasion: selectedOccasion,
+              isFavorite: true,
+              clothingItemIds: allItemIds,
+            );
+          }
         }
       }
 
@@ -2150,11 +2634,12 @@ class _DiscoverPageState extends State<DiscoverPage> {
             'itemIds': selectedIds,
           };
 
+          var syncedRemotely = false;
           if (widget.isAuthenticated && widget.apiClient != null) {
             final remoteIds = selectedIds
-                .where((id) => !id.startsWith('wardrobe_'))
+                .where((id) => !OfflineSyncService.isTemporaryLocalId(id))
                 .toList();
-            if (remoteIds.isNotEmpty) {
+            if (remoteIds.isNotEmpty && remoteIds.length == selectedIds.length) {
               try {
                 final created = await widget.apiClient!.createOutfit(
                   name: title,
@@ -2163,10 +2648,22 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   clothingItemIds: remoteIds,
                 );
                 savedEntry['id'] = created.id;
+                syncedRemotely = true;
               } catch (e) {
-                debugPrint('Backend outfit create failed, saved locally: $e');
+                debugPrint('Backend outfit create failed, queueing offline: $e');
               }
             }
+          }
+
+          if (!syncedRemotely) {
+            await OfflineSyncService.instance.enqueueOutfitCreate(
+              localId: savedEntry['id'].toString(),
+              name: title,
+              occasion: occasion,
+              season: season,
+              clothingItemIds: selectedIds,
+            );
+            savedEntry['pendingSync'] = true;
           }
 
           final updated = [savedEntry, ..._plannedOutfits];
@@ -2201,12 +2698,20 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (widget.isAuthenticated &&
         widget.apiClient != null &&
         id.isNotEmpty &&
-        !id.startsWith('local_')) {
+        !OfflineSyncService.isTemporaryLocalId(id)) {
       try {
         await widget.apiClient!.deleteOutfit(id);
       } catch (e) {
-        debugPrint('Backend outfit delete failed: $e');
+        debugPrint('Backend outfit delete failed, queueing offline: $e');
+        if (OfflineSyncService.isTransientFailure(e) ||
+            (e is ApiException && e.isUnauthorized) ||
+            (e is ApiException && !e.isNotFound) ||
+            e is! ApiException) {
+          await OfflineSyncService.instance.enqueueOutfitDelete(id);
+        }
       }
+    } else if (id.isNotEmpty) {
+      await OfflineSyncService.instance.enqueueOutfitDelete(id);
     }
 
     if (mounted) {
@@ -2422,6 +2927,133 @@ class _DiscoverPageState extends State<DiscoverPage> {
             ),
             const SizedBox(height: 22),
 
+            if (widget.isAuthenticated && widget.apiClient != null) ...[
+              AppSectionHeader(
+                title: 'AI Outfit Recommendations',
+                subtitle: 'Synced with ReWear backend recommender',
+                trailing: TextButton.icon(
+                  onPressed: _generatingRecommendations
+                      ? null
+                      : _generateRemoteRecommendations,
+                  icon: _generatingRecommendations
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: forest,
+                          ),
+                        )
+                      : const Icon(Icons.auto_awesome, size: 17),
+                  label: const Text('Generate AI Looks'),
+                ),
+              ),
+              const SizedBox(height: 10),
+              if (_loadingRecommendations)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Center(child: CircularProgressIndicator(color: forest)),
+                )
+              else if (_recommendationsError != null &&
+                  _remoteRecommendations.isEmpty)
+                AppStatusBanner(
+                  kind: FeedbackKind.warning,
+                  message: _recommendationsError!,
+                )
+              else if (_remoteRecommendations.isEmpty)
+                const AppStatusBanner(
+                  kind: FeedbackKind.info,
+                  message:
+                      'Tap "Generate AI Looks" to get personalized recommendations from the backend.',
+                )
+              else
+                ..._remoteRecommendations.map((rec) {
+                  final resolvedItems = _resolveItemsForRecommendation(rec);
+                  return EditorialCard(
+                    margin: const EdgeInsets.only(bottom: 14),
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                rec.title,
+                                style: const TextStyle(
+                                  color: forest,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 16,
+                                ),
+                              ),
+                            ),
+                            if (rec.confidenceScore != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.sand,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  '${(rec.confidenceScore! * 100).round()}%',
+                                  style: const TextStyle(
+                                    color: forest,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        ...resolvedItems.map(_buildClothingRow),
+                        if (rec.description.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          AppStatusBanner(
+                            kind: FeedbackKind.info,
+                            message: rec.description,
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: rec.isSaved
+                                    ? null
+                                    : () => _saveRecommendationAsOutfit(rec),
+                                icon: Icon(
+                                  rec.isSaved
+                                      ? Icons.bookmark_added
+                                      : Icons.bookmark_add_outlined,
+                                  size: 18,
+                                ),
+                                label: Text(
+                                  rec.isSaved ? 'Saved' : 'Save Outfit',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            IconButton(
+                              onPressed: () => _dismissRecommendation(rec),
+                              tooltip: 'Dismiss recommendation',
+                              icon: const Icon(
+                                Icons.close,
+                                color: AppColors.mutedText,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              const SizedBox(height: 22),
+            ],
+
             AppSectionHeader(
               title: 'Rule-Based Smart Rewear',
               subtitle: 'Ranks valid outfits by lowest total wear count',
@@ -2497,7 +3129,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   Navigator.push(
                     context,
                     AppPageRoute<void>(
-                      builder: (context) => const VirtualTryOnPage(),
+                      builder: (context) =>
+                          VirtualTryOnPage(apiClient: widget.apiClient),
                     ),
                   );
                 },
@@ -2673,6 +3306,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
         item['imageUrl']?.toString() ?? item['image_url']?.toString() ?? '';
 
     return GarmentImage(
+      itemId: item['id']?.toString(),
+      apiClient: widget.apiClient,
       imageBase64: image,
       imageUrl: imageUrl,
       width: 55,
@@ -2809,6 +3444,9 @@ class ProfilePage extends StatelessWidget {
   final VoidCallback? onSignIn;
   final VoidCallback? onCreateAccount;
   final Future<void> Function()? onLogout;
+  final ValueChanged<UserProfile>? onProfileUpdated;
+  final Future<void> Function()? onAccountDeleted;
+  final Future<void> Function()? onSessionExpired;
 
   const ProfilePage({
     super.key,
@@ -2822,6 +3460,9 @@ class ProfilePage extends StatelessWidget {
     this.onSignIn,
     this.onCreateAccount,
     this.onLogout,
+    this.onProfileUpdated,
+    this.onAccountDeleted,
+    this.onSessionExpired,
   });
 
   Future<void> _confirmSignOut(BuildContext context) async {
@@ -2830,7 +3471,7 @@ class ProfilePage extends StatelessWidget {
       context,
       title: 'Sign out of ReWear AI?',
       message:
-          'You will switch to local offline mode. Your locally cached wardrobe will stay on this device.',
+          'You will be signed out and local cached session, private images, and account wardrobe data will be cleared from this device.',
       confirmLabel: 'Sign Out',
       isDestructive: true,
       icon: Icons.logout_rounded,
@@ -2838,6 +3479,78 @@ class ProfilePage extends StatelessWidget {
     if (confirmed) {
       await onLogout!();
     }
+  }
+
+  Future<void> _openEditProfile(BuildContext context, UserProfile user) async {
+    if (apiClient == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: cream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _EditProfileSheet(
+        user: user,
+        apiClient: apiClient!,
+        onUpdated: (updated) {
+          onProfileUpdated?.call(updated);
+          if (context.mounted) {
+            AppFeedback.showSuccess(context, 'Profile updated successfully.');
+          }
+        },
+        onSessionExpired: () async {
+          if (onSessionExpired != null) {
+            await onSessionExpired!();
+          }
+        },
+      ),
+    );
+  }
+
+  Future<void> _openChangePassword(BuildContext context) async {
+    if (apiClient == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: cream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _ChangePasswordSheet(
+        apiClient: apiClient!,
+        onPasswordChanged: (message) {
+          if (context.mounted) {
+            AppFeedback.showSuccess(context, message);
+          }
+        },
+        onSessionExpired: () async {
+          if (onSessionExpired != null) {
+            await onSessionExpired!();
+          }
+        },
+      ),
+    );
+  }
+
+  Future<void> _openDeleteAccount(BuildContext context) async {
+    if (apiClient == null) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _DeleteAccountDialog(
+        apiClient: apiClient!,
+        onDeleted: () async {
+          if (onAccountDeleted != null) {
+            await onAccountDeleted!();
+          }
+        },
+        onSessionExpired: () async {
+          if (onSessionExpired != null) {
+            await onSessionExpired!();
+          }
+        },
+      ),
+    );
   }
 
   @override
@@ -3077,7 +3790,8 @@ class ProfilePage extends StatelessWidget {
                             Navigator.push(
                               context,
                               AppPageRoute<void>(
-                                builder: (_) => const VirtualTryOnPage(),
+                                builder: (_) =>
+                                    VirtualTryOnPage(apiClient: apiClient),
                               ),
                             );
                           },
@@ -3093,6 +3807,67 @@ class ProfilePage extends StatelessWidget {
                 ],
               ),
             ),
+
+            if (user != null && apiClient != null) ...[
+              const SizedBox(height: 20),
+              const AppSectionHeader(
+                title: 'Account & Security',
+                subtitle: 'Manage your profile details and account credentials',
+              ),
+              const SizedBox(height: 12),
+              EditorialCard(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (user.climateZone != null &&
+                        user.climateZone!.trim().isNotEmpty) ...[
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.thermostat_outlined,
+                            color: forest,
+                            size: 18,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Climate zone: ${user.climateZone}',
+                              style: const TextStyle(
+                                color: AppColors.mutedText,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    OutlinedButton.icon(
+                      onPressed: () => _openEditProfile(context, user),
+                      icon: const Icon(Icons.edit_outlined),
+                      label: const Text('Edit Profile'),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: () => _openChangePassword(context),
+                      icon: const Icon(Icons.lock_reset_outlined),
+                      label: const Text('Change Password'),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: () => _openDeleteAccount(context),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.danger,
+                        side: const BorderSide(color: AppColors.danger),
+                      ),
+                      icon: const Icon(Icons.delete_forever_outlined),
+                      label: const Text('Delete Account'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             if (onToggleMockApi != null) ...[
               const SizedBox(height: 16),
@@ -3224,6 +3999,8 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
   PurchaseCheckResult? result;
   String? errorMessage;
   bool usedLocalFallback = false;
+  List<PurchaseCheckResult> _savedChecks = [];
+  bool _loadingHistory = false;
 
   @override
   void initState() {
@@ -3237,6 +4014,63 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
     } else {
       _apiClient = ApiClient(useMock: true);
       _ownsApiClient = true;
+    }
+    if (widget.isAuthenticated && !_apiClient.useMock) {
+      _loadSavedChecks();
+    }
+  }
+
+  Future<void> _loadSavedChecks() async {
+    setState(() => _loadingHistory = true);
+    try {
+      final list = await _apiClient.getPurchaseChecks(limit: 10);
+      if (!mounted) return;
+      setState(() {
+        _savedChecks = list.items;
+        _loadingHistory = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingHistory = false);
+    }
+  }
+
+  Future<void> _openSavedCheck(PurchaseCheckResult summary) async {
+    final checkId = summary.id;
+    if (checkId == null || checkId.isEmpty) return;
+    try {
+      final detail = await _apiClient.getPurchaseCheck(checkId);
+      if (!mounted) return;
+      setState(() {
+        result = detail;
+        imageBase64 = null;
+        errorMessage = null;
+        usedLocalFallback = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is ApiException ? e.message : 'Could not load check detail.';
+      AppFeedback.showError(context, msg);
+    }
+  }
+
+  Future<void> _deleteSavedCheck(PurchaseCheckResult chk) async {
+    final checkId = chk.id;
+    if (checkId == null || checkId.isEmpty) return;
+    try {
+      await _apiClient.deletePurchaseCheck(checkId);
+      if (!mounted) return;
+      setState(() {
+        _savedChecks.removeWhere((entry) => entry.id == checkId);
+        if (result?.id == checkId) {
+          result = null;
+        }
+      });
+      AppFeedback.showSuccess(context, 'Deleted purchase check.');
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is ApiException ? e.message : 'Could not delete purchase check.';
+      AppFeedback.showError(context, msg);
     }
   }
 
@@ -3344,22 +4178,65 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
         return;
       }
 
-      final response = await _apiClient.checkPurchase(
-        name: itemName.isEmpty ? null : itemName,
-        category: selectedCategory,
-        price: parsedPrice,
-        imageBase64: imageBase64 ?? '',
-        fallbackOnMissingRoute: false,
-      );
+      final PurchaseCheckResult response;
+      if (imageBase64 != null && imageBase64!.isNotEmpty) {
+        final raw = imageBase64!.contains(',')
+            ? imageBase64!.split(',').last
+            : imageBase64!;
+        response = await _apiClient.analyzePurchase(
+          imageBytes: base64Decode(raw),
+          itemName: itemName.isEmpty ? null : itemName,
+          category: selectedCategory,
+          price: parsedPrice,
+        );
+      } else {
+        response = await _apiClient.checkPurchase(
+          name: itemName.isEmpty ? null : itemName,
+          category: selectedCategory,
+          price: parsedPrice,
+          fallbackOnMissingRoute: false,
+        );
+      }
 
       if (!mounted) return;
 
       setState(() {
         result = response;
+        if (response.id != null && response.id!.isNotEmpty) {
+          _savedChecks = [
+            response,
+            ..._savedChecks.where((entry) => entry.id != response.id),
+          ];
+        }
         usedLocalFallback = false;
         isLoading = false;
       });
       AppFeedback.showSuccess(context, 'Purchase analysis complete.');
+    } on ApiException catch (e) {
+      if (e.statusCode == 501 || e.isNetworkError) {
+        final fallback = await _buildLocalFallbackResult(
+          itemName: itemName,
+          category: selectedCategory,
+          price: parsedPrice,
+        );
+        if (!mounted) return;
+        setState(() {
+          result = fallback;
+          usedLocalFallback = true;
+          isLoading = false;
+        });
+        AppFeedback.showInfo(
+          context,
+          'Generated local wardrobe compatibility comparison.',
+        );
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        errorMessage = e.message;
+        isLoading = false;
+      });
+      AppFeedback.showError(context, e.message);
     } catch (_) {
       final fallback = await _buildLocalFallbackResult(
         itemName: itemName,
@@ -3497,10 +4374,16 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
 
         scoreCard(
           'Compatibility Score',
-          '${data.compatibilityScore.toStringAsFixed(0)}%',
-          'How well this item matches your existing wardrobe.',
+          data.id != null && !data.hasCompatibilityScore
+              ? 'N/A'
+              : '${data.compatibilityScore.toStringAsFixed(0)}%',
+          data.id != null && !data.hasCompatibilityScore
+              ? 'Outfit compatibility scoring skipped while ML service is disabled.'
+              : 'How well this item matches your existing wardrobe.',
           Icons.checkroom,
-          progress: data.compatibilityScore / 100.0,
+          progress: data.id != null && !data.hasCompatibilityScore
+              ? null
+              : data.compatibilityScore / 100.0,
         ),
 
         scoreCard(
@@ -3535,7 +4418,43 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
           ),
         ],
 
-        if (data.similarItems.isNotEmpty) ...[
+        if (data.matchingItems.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          const AppSectionHeader(
+            title: 'Similar Items in Your Wardrobe',
+            subtitle: 'Already in your closet',
+          ),
+          const SizedBox(height: 10),
+          ...data.matchingItems.map(
+            (item) => EditorialCard(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  GarmentImage(
+                    itemId: item.id,
+                    apiClient: _apiClient,
+                    imageUrl: item.imageUrl,
+                    width: 44,
+                    height: 44,
+                    borderRadius: 10,
+                    iconSize: 20,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '${item.name} (${item.category})',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.ink,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ] else if (data.similarItems.isNotEmpty) ...[
           const SizedBox(height: 18),
           const AppSectionHeader(
             title: 'Similar Items in Your Wardrobe',
@@ -3648,7 +4567,9 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                       width: 1.3,
                     ),
                   ),
-                  child: imageBase64 == null
+                  child: imageBase64 == null &&
+                          !(result?.id != null &&
+                              (result?.imageUrl?.isNotEmpty ?? false))
                       ? const Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
@@ -3680,10 +4601,21 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                           children: [
                             ClipRRect(
                               borderRadius: BorderRadius.circular(19),
-                              child: Image.memory(
-                                base64Decode(imageBase64!),
-                                fit: BoxFit.contain,
-                              ),
+                              child: imageBase64 != null
+                                  ? Image.memory(
+                                      base64Decode(imageBase64!),
+                                      fit: BoxFit.contain,
+                                    )
+                                  : GarmentImage(
+                                      purchaseCheckId: result!.id,
+                                      apiClient: _apiClient,
+                                      imageUrl: result!.imageUrl!,
+                                      width: double.infinity,
+                                      height: 220,
+                                      borderRadius: 19,
+                                      fit: BoxFit.contain,
+                                      iconSize: 44,
+                                    ),
                             ),
                             Positioned(
                               bottom: 10,
@@ -3796,6 +4728,76 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
               const SizedBox(height: 22),
 
               buildResults(),
+
+              if (widget.isAuthenticated &&
+                  !_apiClient.useMock &&
+                  (_loadingHistory || _savedChecks.isNotEmpty)) ...[
+                const SizedBox(height: 24),
+                const AppSectionHeader(
+                  title: 'Recent Purchase Checks',
+                  subtitle: 'Saved analyses from your account',
+                ),
+                const SizedBox(height: 10),
+                if (_loadingHistory)
+                  const Center(child: CircularProgressIndicator(color: forest))
+                else
+                  ..._savedChecks.map((chk) {
+                    return EditorialCard(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      child: Row(
+                        children: [
+                          GarmentImage(
+                            purchaseCheckId: chk.id,
+                            apiClient: _apiClient,
+                            imageUrl: chk.imageUrl ?? '',
+                            width: 48,
+                            height: 48,
+                            borderRadius: 10,
+                            iconSize: 22,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: InkWell(
+                              onTap: () => _openSavedCheck(chk),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    chk.itemName ?? 'Prospective Item',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: forest,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${chk.verdict} • ${chk.redundancyScore.toStringAsFixed(0)}% redundancy',
+                                    style: const TextStyle(
+                                      color: AppColors.mutedText,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () => _deleteSavedCheck(chk),
+                            tooltip: 'Delete purchase check',
+                            icon: const Icon(
+                              Icons.delete_outline,
+                              color: AppColors.danger,
+                              size: 20,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+              ],
             ],
           ),
         ),
@@ -4030,6 +5032,10 @@ class _OutfitPlannerSheetState extends State<_OutfitPlannerSheet> {
 class _ClothingFormSheet extends StatefulWidget {
   final bool isEdit;
   final Map<String, dynamic> original;
+  final ApiClient? apiClient;
+  final bool canUseRemoteVision;
+  final bool autoAnalyzeOnOpen;
+  final Future<void> Function()? onSessionExpired;
   final Map<String, String> colorSwatches;
   final List<String> seasonOptions;
   final Future<String?> Function() onPickImage;
@@ -4039,6 +5045,10 @@ class _ClothingFormSheet extends StatefulWidget {
   const _ClothingFormSheet({
     required this.isEdit,
     required this.original,
+    this.apiClient,
+    this.canUseRemoteVision = false,
+    this.autoAnalyzeOnOpen = false,
+    this.onSessionExpired,
     required this.colorSwatches,
     required this.seasonOptions,
     required this.onPickImage,
@@ -4066,6 +5076,21 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
   late bool _needsReview;
   bool _isPickingImage = false;
   bool _isSaving = false;
+
+  ClothingItemEmbeddingStatus? _embeddingStatus;
+  bool _loadingEmbeddingStatus = false;
+  bool _isAnalyzing = false;
+  WardrobeImageAnalysisResult? _analysisResult;
+  String? _visionError;
+
+  String get _itemId => widget.original['id']?.toString() ?? '';
+
+  bool get _hasRemoteItem =>
+      widget.isEdit &&
+      widget.canUseRemoteVision &&
+      widget.apiClient != null &&
+      _itemId.isNotEmpty &&
+      !_itemId.startsWith('wardrobe_');
 
   @override
   void initState() {
@@ -4107,6 +5132,300 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
         : widget.seasonOptions.first;
     _needsReview = orig['isUncertain'] == true ||
         rawCategory.toLowerCase() == 'uncertain';
+
+    if (_hasRemoteItem) {
+      _loadEmbeddingStatus();
+      if (widget.autoAnalyzeOnOpen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _analyzeStoredImage();
+        });
+      }
+    }
+  }
+
+  String _formatVisionError(Object error) {
+    if (error is ApiException) {
+      switch (error.statusCode) {
+        case 401:
+        case 403:
+          return 'Session expired or unauthorized (${error.statusCode}): ${error.message}';
+        case 404:
+          return '${error.message}. Upload a garment photo before analyzing.';
+        case 422:
+          return 'Invalid analysis options: ${error.message}';
+        case 429:
+          return 'Rate limit exceeded: ${error.message}';
+        case 503:
+          return 'Vision service unavailable: ${error.message}';
+        default:
+          return error.message;
+      }
+    }
+    return error.toString();
+  }
+
+  Future<void> _loadEmbeddingStatus() async {
+    final client = widget.apiClient;
+    if (client == null || !_hasRemoteItem) return;
+
+    setState(() {
+      _loadingEmbeddingStatus = true;
+    });
+    try {
+      final status = await client.getWardrobeItemEmbeddingStatus(_itemId);
+      if (!mounted) return;
+      setState(() {
+        _embeddingStatus = status;
+        _loadingEmbeddingStatus = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingEmbeddingStatus = false;
+        _visionError = _formatVisionError(e);
+      });
+      if (e.isUnauthorized && widget.onSessionExpired != null) {
+        await widget.onSessionExpired!();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingEmbeddingStatus = false;
+        _visionError = _formatVisionError(e);
+      });
+    }
+  }
+
+  Future<void> _analyzeStoredImage() async {
+    final client = widget.apiClient;
+    if (client == null || !_hasRemoteItem || _isAnalyzing) return;
+
+    setState(() {
+      _isAnalyzing = true;
+      _visionError = null;
+    });
+
+    try {
+      final analysis = await client.analyzeWardrobeItem(
+        _itemId,
+        options: const WardrobeImageAnalyzeRequest(
+          applySuggestions: false,
+          includeEmbedding: true,
+        ),
+      );
+      if (!mounted) return;
+      setState(() {
+        _analysisResult = analysis;
+        if (analysis.embeddingPersisted && analysis.embeddingRecord != null) {
+          _embeddingStatus = ClothingItemEmbeddingStatus(
+            itemId: _itemId,
+            exists: true,
+            modelVersion: analysis.embeddingRecord!.modelVersion,
+            embeddingDim: analysis.embeddingRecord!.embeddingDim,
+            extractedAt: analysis.embeddingRecord!.extractedAt,
+          );
+        }
+        _isAnalyzing = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isAnalyzing = false;
+        _visionError = _formatVisionError(e);
+      });
+      if (e.isUnauthorized && widget.onSessionExpired != null) {
+        await widget.onSessionExpired!();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isAnalyzing = false;
+        _visionError = _formatVisionError(e);
+      });
+    }
+  }
+
+  void _applyAnalysisSuggestions(WardrobeImageAnalysisResult analysis) {
+    setState(() {
+      if (clothingCategories.contains(analysis.category)) {
+        _category = analysis.category;
+      }
+      final suggestedColor = analysis.color?.trim() ?? '';
+      if (suggestedColor.isNotEmpty) {
+        final matchedSwatch = widget.colorSwatches.keys.firstWhere(
+          (k) => k.toLowerCase() == suggestedColor.toLowerCase(),
+          orElse: () => _selectedColorName,
+        );
+        _selectedColorName = matchedSwatch;
+        if (analysis.dominantHexCodes.isNotEmpty) {
+          _dominantHex = analysis.dominantHexCodes.first;
+        } else if (widget.colorSwatches.containsKey(matchedSwatch)) {
+          _dominantHex = widget.colorSwatches[matchedSwatch]!;
+        }
+      } else if (analysis.dominantHexCodes.isNotEmpty) {
+        _dominantHex = analysis.dominantHexCodes.first;
+      }
+      _needsReview = analysis.isUncertain;
+    });
+    AppFeedback.showSuccess(
+      context,
+      'Applied AI category & color suggestions. Save changes to persist.',
+    );
+  }
+
+  Widget _buildVisionAndEmbeddingSection() {
+    if (!widget.isEdit) return const SizedBox.shrink();
+
+    final status = _embeddingStatus;
+    final statusLabel = _loadingEmbeddingStatus
+        ? 'Checking visual embedding...'
+        : (!_hasRemoteItem
+            ? 'Save & sync item while signed in to analyze image and store embedding.'
+            : (status == null
+                ? 'Embedding status unavailable'
+                : (status.exists
+                    ? 'Embedding ready • ${status.modelVersion} (${status.embeddingDim ?? 2048}d)'
+                    : 'No embedding stored (${status.modelVersion})')));
+
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                status?.exists == true
+                    ? Icons.verified_outlined
+                    : Icons.hub_outlined,
+                size: 18,
+                color: status?.exists == true ? forest : AppColors.mutedText,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  statusLabel,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: status?.exists == true ? forest : AppColors.ink,
+                  ),
+                ),
+              ),
+              if (_hasRemoteItem)
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Refresh embedding status',
+                  onPressed: _loadingEmbeddingStatus ? null : _loadEmbeddingStatus,
+                  icon: const Icon(Icons.refresh, size: 18, color: forest),
+                ),
+            ],
+          ),
+          if (_hasRemoteItem) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _isAnalyzing ? null : _analyzeStoredImage,
+              icon: _isAnalyzing
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: forest,
+                      ),
+                    )
+                  : const Icon(Icons.auto_awesome, size: 17),
+              label: Text(_isAnalyzing ? 'Analyzing Image...' : 'Analyze Image'),
+            ),
+          ],
+          if (_visionError != null) ...[
+            const SizedBox(height: 8),
+            AppStatusBanner(
+              kind: FeedbackKind.error,
+              message: _visionError!,
+            ),
+          ],
+          if (_analysisResult != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: lightGreen.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'AI Analysis: ${_analysisResult!.category}'
+                    '${_analysisResult!.predictedCategory.isNotEmpty && _analysisResult!.predictedCategory != _analysisResult!.category ? ' (${_analysisResult!.predictedCategory})' : ''}'
+                    ' • ${(_analysisResult!.confidence * 100).round()}%',
+                    style: const TextStyle(
+                      color: forest,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Backbone: ${_analysisResult!.backbone} • '
+                    '${_analysisResult!.embeddingPersisted ? 'Embedding saved' : 'Preview only'}',
+                    style: const TextStyle(
+                      color: AppColors.mutedText,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                  if (_analysisResult!.colorPaletteNames.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: _analysisResult!.colorPaletteNames
+                          .map(
+                            (colorName) => Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: AppColors.border),
+                              ),
+                              child: Text(
+                                colorName,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: AppColors.ink,
+                                ),
+                              ),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      onPressed: () =>
+                          _applyAnalysisSuggestions(_analysisResult!),
+                      child: const Text('Apply Suggestions'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
@@ -4131,9 +5450,17 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
   }
 
   Widget _buildImagePreview() {
-    final Widget content = _imageBase64.isNotEmpty
+    final existingImageUrl =
+        widget.original['imageUrl']?.toString() ??
+        widget.original['image_url']?.toString() ??
+        '';
+    final hasImage = _imageBase64.isNotEmpty || existingImageUrl.isNotEmpty;
+    final Widget content = hasImage
         ? GarmentImage(
+            itemId: widget.original['id']?.toString(),
+            apiClient: widget.apiClient,
             imageBase64: _imageBase64,
+            imageUrl: existingImageUrl,
             width: double.infinity,
             height: 150,
             borderRadius: 16,
@@ -4204,6 +5531,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
               onTap: _isPickingImage ? null : _pickImage,
               child: _buildImagePreview(),
             ),
+            _buildVisionAndEmbeddingSection(),
             const SizedBox(height: 14),
             TextField(
               controller: _nameController,
@@ -4441,6 +5769,560 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _EditProfileSheet extends StatefulWidget {
+  final UserProfile user;
+  final ApiClient apiClient;
+  final ValueChanged<UserProfile> onUpdated;
+  final Future<void> Function() onSessionExpired;
+
+  const _EditProfileSheet({
+    required this.user,
+    required this.apiClient,
+    required this.onUpdated,
+    required this.onSessionExpired,
+  });
+
+  @override
+  State<_EditProfileSheet> createState() => _EditProfileSheetState();
+}
+
+class _EditProfileSheetState extends State<_EditProfileSheet> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _fullNameController;
+  late final TextEditingController _emailController;
+  late final TextEditingController _climateZoneController;
+  late final TextEditingController _stylesController;
+
+  bool _isSaving = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _fullNameController = TextEditingController(
+      text: widget.user.fullName ?? '',
+    );
+    _emailController = TextEditingController(text: widget.user.email);
+    _climateZoneController = TextEditingController(
+      text: widget.user.climateZone ?? '',
+    );
+    final rawStyles = widget.user.stylePreferences?['styles'];
+    final styleText = rawStyles is List
+        ? rawStyles.map((e) => e.toString()).join(', ')
+        : (widget.user.stylePreferences?['preferred_style']?.toString() ?? '');
+    _stylesController = TextEditingController(text: styleText);
+  }
+
+  @override
+  void dispose() {
+    _fullNameController.dispose();
+    _emailController.dispose();
+    _climateZoneController.dispose();
+    _stylesController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_formKey.currentState!.validate() || _isSaving) return;
+
+    setState(() {
+      _isSaving = true;
+      _errorMessage = null;
+    });
+
+    final styleTokens = _stylesController.text
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
+    Map<String, dynamic>? updatedPrefs;
+    if (styleTokens.isNotEmpty) {
+      updatedPrefs = {
+        ...?widget.user.stylePreferences,
+        'styles': styleTokens,
+      };
+    } else if (widget.user.stylePreferences != null) {
+      updatedPrefs = Map<String, dynamic>.from(widget.user.stylePreferences!)
+        ..remove('styles')
+        ..remove('preferred_style');
+      if (updatedPrefs.isEmpty) updatedPrefs = null;
+    }
+
+    final req = UserProfileUpdateRequest(
+      email: _emailController.text.trim().toLowerCase(),
+      fullName: _fullNameController.text.trim(),
+      includeFullName: true,
+      climateZone: _climateZoneController.text.trim(),
+      includeClimateZone: true,
+      stylePreferences: updatedPrefs,
+      includeStylePreferences:
+          updatedPrefs != null || widget.user.stylePreferences != null,
+    );
+
+    try {
+      final updated = await AuthSessionService.updateProfile(
+        apiClient: widget.apiClient,
+        update: req,
+      );
+      if (!mounted) return;
+      Navigator.pop(context);
+      widget.onUpdated(updated);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.isUnauthorized) {
+        Navigator.pop(context);
+        await widget.onSessionExpired();
+        return;
+      }
+      setState(() {
+        _isSaving = false;
+        _errorMessage = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSaving = false;
+        _errorMessage = e.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 20,
+        right: 20,
+        top: 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Edit Profile',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: forest,
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (_errorMessage != null) ...[
+                AppStatusBanner(
+                  kind: FeedbackKind.error,
+                  message: _errorMessage!,
+                ),
+                const SizedBox(height: 12),
+              ],
+              TextFormField(
+                controller: _fullNameController,
+                enabled: !_isSaving,
+                decoration: const InputDecoration(
+                  labelText: 'Full Name',
+                  prefixIcon: Icon(Icons.person_outline),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _emailController,
+                enabled: !_isSaving,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                  labelText: 'Email Address',
+                  prefixIcon: Icon(Icons.email_outlined),
+                ),
+                validator: (value) {
+                  final trimmed = value?.trim() ?? '';
+                  if (trimmed.isEmpty ||
+                      !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(trimmed)) {
+                    return 'Enter a valid email address.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _climateZoneController,
+                enabled: !_isSaving,
+                decoration: const InputDecoration(
+                  labelText: 'Climate Zone (optional)',
+                  hintText: 'e.g. Tropical, Temperate, Cold',
+                  prefixIcon: Icon(Icons.thermostat_outlined),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _stylesController,
+                enabled: !_isSaving,
+                decoration: const InputDecoration(
+                  labelText: 'Style Preferences (comma-separated)',
+                  hintText: 'e.g. Minimal, Casual, Classic',
+                  prefixIcon: Icon(Icons.style_outlined),
+                ),
+              ),
+              const SizedBox(height: 18),
+              ElevatedButton(
+                onPressed: _isSaving ? null : _submit,
+                child: Text(_isSaving ? 'Saving...' : 'Save Profile'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChangePasswordSheet extends StatefulWidget {
+  final ApiClient apiClient;
+  final ValueChanged<String> onPasswordChanged;
+  final Future<void> Function() onSessionExpired;
+
+  const _ChangePasswordSheet({
+    required this.apiClient,
+    required this.onPasswordChanged,
+    required this.onSessionExpired,
+  });
+
+  @override
+  State<_ChangePasswordSheet> createState() => _ChangePasswordSheetState();
+}
+
+class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
+  final _formKey = GlobalKey<FormState>();
+  final _currentController = TextEditingController();
+  final _newController = TextEditingController();
+  final _confirmController = TextEditingController();
+
+  bool _obscureCurrent = true;
+  bool _obscureNew = true;
+  bool _obscureConfirm = true;
+  bool _isSaving = false;
+  String? _errorMessage;
+
+  @override
+  void dispose() {
+    _currentController.dispose();
+    _newController.dispose();
+    _confirmController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_formKey.currentState!.validate() || _isSaving) return;
+
+    setState(() {
+      _isSaving = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final res = await AuthSessionService.changePassword(
+        apiClient: widget.apiClient,
+        currentPassword: _currentController.text,
+        newPassword: _newController.text,
+      );
+      if (!mounted) return;
+      Navigator.pop(context);
+      widget.onPasswordChanged(res.message);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.isUnauthorized) {
+        Navigator.pop(context);
+        await widget.onSessionExpired();
+        return;
+      }
+      setState(() {
+        _isSaving = false;
+        _errorMessage = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSaving = false;
+        _errorMessage = e.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 20,
+        right: 20,
+        top: 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Change Password',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: forest,
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (_errorMessage != null) ...[
+                AppStatusBanner(
+                  kind: FeedbackKind.error,
+                  message: _errorMessage!,
+                ),
+                const SizedBox(height: 12),
+              ],
+              TextFormField(
+                controller: _currentController,
+                enabled: !_isSaving,
+                obscureText: _obscureCurrent,
+                decoration: InputDecoration(
+                  labelText: 'Current Password',
+                  prefixIcon: const Icon(Icons.lock_outline),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureCurrent
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                    ),
+                    onPressed: () =>
+                        setState(() => _obscureCurrent = !_obscureCurrent),
+                  ),
+                ),
+                validator: (value) {
+                  if (value == null || value.isEmpty) {
+                    return 'Enter your current password.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _newController,
+                enabled: !_isSaving,
+                obscureText: _obscureNew,
+                decoration: InputDecoration(
+                  labelText: 'New Password',
+                  prefixIcon: const Icon(Icons.lock_reset_outlined),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureNew
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                    ),
+                    onPressed: () => setState(() => _obscureNew = !_obscureNew),
+                  ),
+                ),
+                validator: (value) {
+                  if (value == null || value.length < 8) {
+                    return 'Password must be at least 8 characters.';
+                  }
+                  if (value == _currentController.text) {
+                    return 'New password must differ from current password.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _confirmController,
+                enabled: !_isSaving,
+                obscureText: _obscureConfirm,
+                decoration: InputDecoration(
+                  labelText: 'Confirm New Password',
+                  prefixIcon: const Icon(Icons.check_circle_outline),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureConfirm
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                    ),
+                    onPressed: () =>
+                        setState(() => _obscureConfirm = !_obscureConfirm),
+                  ),
+                ),
+                validator: (value) {
+                  if (value != _newController.text) {
+                    return 'Passwords do not match.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 18),
+              ElevatedButton(
+                onPressed: _isSaving ? null : _submit,
+                child: Text(_isSaving ? 'Updating...' : 'Update Password'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DeleteAccountDialog extends StatefulWidget {
+  final ApiClient apiClient;
+  final Future<void> Function() onDeleted;
+  final Future<void> Function() onSessionExpired;
+
+  const _DeleteAccountDialog({
+    required this.apiClient,
+    required this.onDeleted,
+    required this.onSessionExpired,
+  });
+
+  @override
+  State<_DeleteAccountDialog> createState() => _DeleteAccountDialogState();
+}
+
+class _DeleteAccountDialogState extends State<_DeleteAccountDialog> {
+  final _passwordController = TextEditingController();
+  bool _confirmed = false;
+  bool _obscurePassword = true;
+  bool _isDeleting = false;
+  String? _errorMessage;
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final password = _passwordController.text;
+    if (password.isEmpty || !_confirmed || _isDeleting) return;
+
+    setState(() {
+      _isDeleting = true;
+      _errorMessage = null;
+    });
+
+    try {
+      await AuthSessionService.deleteAccount(
+        apiClient: widget.apiClient,
+        password: password,
+      );
+      if (!mounted) return;
+      Navigator.pop(context);
+      await widget.onDeleted();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.isUnauthorized) {
+        Navigator.pop(context);
+        await widget.onSessionExpired();
+        return;
+      }
+      setState(() {
+        _isDeleting = false;
+        _errorMessage = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isDeleting = false;
+        _errorMessage = e.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Text(
+        'Delete Account?',
+        style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.bold),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'This will permanently delete your account, wardrobe items, outfits, wear logs, purchase checks, and cached data.',
+              style: TextStyle(color: AppColors.ink, fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            if (_errorMessage != null) ...[
+              AppStatusBanner(
+                kind: FeedbackKind.error,
+                message: _errorMessage!,
+              ),
+              const SizedBox(height: 10),
+            ],
+            TextField(
+              controller: _passwordController,
+              enabled: !_isDeleting,
+              obscureText: _obscurePassword,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Confirm Password',
+                prefixIcon: const Icon(Icons.lock_outline),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassword
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  onPressed: () =>
+                      setState(() => _obscurePassword = !_obscurePassword),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Material(
+              type: MaterialType.transparency,
+              child: CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                activeColor: AppColors.danger,
+                value: _confirmed,
+                onChanged: _isDeleting
+                    ? null
+                    : (val) => setState(() => _confirmed = val == true),
+                title: const Text(
+                  'I understand this action cannot be undone.',
+                  style: TextStyle(fontSize: 12.5, color: AppColors.ink),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: _isDeleting ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: (_isDeleting ||
+                  !_confirmed ||
+                  _passwordController.text.isEmpty)
+              ? null
+              : _submit,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.danger,
+            foregroundColor: Colors.white,
+          ),
+          child: Text(_isDeleting ? 'Deleting...' : 'Confirm Delete'),
+        ),
+      ],
     );
   }
 }
