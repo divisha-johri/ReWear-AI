@@ -17,7 +17,7 @@ from ml.similarity import WardrobeEmbeddings, WardrobeSimilarityEngine
 
 @lru_cache(maxsize=4)
 def get_classifier(
-    backbone: str = "mobilenet_v3_large",
+    backbone: str = "resnet50",
     checkpoint_path: str | None = None,
     pretrained: bool = True,
 ) -> GarmentClassifier:
@@ -54,7 +54,7 @@ def extract_garment_colors(image: ImageInput, *, k: int = 3) -> dict[str, Any]:
 def classify_garment(
     image: ImageInput,
     *,
-    backbone: str = "mobilenet_v3_large",
+    backbone: str = "resnet50",
     checkpoint_path: str | None = None,
     pretrained: bool = True,
 ) -> dict[str, Any]:
@@ -80,7 +80,7 @@ def extract_garment_embedding(
 def analyze_wardrobe_item(
     image: ImageInput,
     *,
-    backbone: str = "mobilenet_v3_large",
+    backbone: str = "resnet50",
     checkpoint_path: str | None = None,
     include_embedding: bool = True,
     color_clusters: int = 3,
@@ -126,7 +126,7 @@ def evaluate_purchase_candidate(
     brand: str | None = None,
     price: Decimal | float | None = None,
     image_url: str | None = None,
-    backbone: str = "mobilenet_v3_large",
+    backbone: str = "resnet50",
     checkpoint_path: str | None = None,
     similarity_threshold: float = SIMILARITY_THRESHOLD,
     color_clusters: int = 3,

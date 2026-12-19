@@ -24,6 +24,11 @@ from ml.recommender.scorer import (  # noqa: E402
     _color_pair_score,
     _infer_formality,
     score_compatibility,
+    score_occasion,
+)
+from ml.usage_predictor.ml_predictor import (  # noqa: E402
+    CATEGORY_INDEX,
+    build_item_features_at_cutoff,
 )
 from ml.service import (  # noqa: E402
     _normalize_color,
@@ -536,6 +541,267 @@ def test_score_purchase_compatibility() -> str:
     )
 
 
+def test_live_mvp_category_encoding_in_ml_predictor() -> str:
+    """Case 9: Verify all 9 live MVP categories, synthetic roles, and unknown categories encode accurately."""
+    expected_live = {
+        "shirt": 0.0,
+        "T-shirt": 0.0,
+        "jeans": 1.0,
+        "trousers": 1.0,
+        "skirt": 1.0,
+        "jacket": 2.0,
+        "shoes": 3.0,
+        "accessories": 4.0,
+        "dress": 5.0,
+    }
+    expected_synthetic = {
+        "tops": 0.0,
+        "bottoms": 1.0,
+        "outerwear": 2.0,
+        "shoes": 3.0,
+        "accessories": 4.0,
+        "dresses": 5.0,
+    }
+    unknowns = ["uncertain", "cape", ""]
+
+    items = []
+    for idx, cat in enumerate([*expected_live.keys(), *expected_synthetic.keys(), *unknowns]):
+        items.append(
+            {
+                "id": f"cat-item-{idx}-{cat or 'empty'}",
+                "name": f"Item {cat}",
+                "category": cat,
+                "season": "all_season",
+                "purchase_price": 1000.0,
+                "is_synthetic": True,
+            }
+        )
+
+    rows, _, _, _ = build_item_features_at_cutoff(
+        items,
+        [],
+        cutoff_time="2026-12-07T00:00:00+00:00",
+    )
+    cat_id_by_name = {row["item"]["name"]: row["features"][7] for row in rows}
+
+    for cat, expected_val in expected_live.items():
+        assert cat_id_by_name[f"Item {cat}"] == expected_val, (
+            f"Live MVP category {cat!r} encoded as {cat_id_by_name[f'Item {cat}']}, expected {expected_val}"
+        )
+    for cat, expected_val in expected_synthetic.items():
+        assert cat_id_by_name[f"Item {cat}"] == expected_val
+    for cat in unknowns:
+        assert cat_id_by_name[f"Item {cat}"] == -1.0
+
+    # End-to-end ML prediction on live MVP categories should succeed cleanly without -1 fallback
+    uid = uuid.uuid4()
+    live_items = [
+        {"id": str(uuid.uuid4()), "user_id": str(uid), "name": "Live Shirt", "category": "shirt"},
+        {"id": str(uuid.uuid4()), "user_id": str(uid), "name": "Live Jeans", "category": "jeans"},
+    ]
+    base_dt = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
+    live_logs = [
+        {
+            "id": f"log-{i}",
+            "user_id": str(uid),
+            "clothing_item_id": live_items[i % 2]["id"],
+            "worn_at": (base_dt + timedelta(days=i * 2)).isoformat(),
+        }
+        for i in range(12)
+    ]
+    pred_out = predict_usage_from_records(
+        uid,
+        live_items,
+        live_logs,
+        mode="ml",
+        cutoff_time="2026-12-07T00:00:00+00:00",
+    )
+    assert pred_out["summary"]["forecasted_items"] == 2
+    assert CATEGORY_INDEX["tops"] == 0 and CATEGORY_INDEX["dresses"] == 5
+    return f"all 9 MVP categories mapped ({len(expected_live)}), 6 synthetic preserved, 3 unknown=-1.0"
+
+
+def test_nested_vision_metadata_normalization_and_precedence() -> str:
+    """Case 10: Verify attributes['vision_analysis'] support and strict top-level precedence."""
+    # 1. Nested vision_analysis fallback when category is uncertain and color is absent
+    nested_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Nested Vision Shirt",
+            "category": "uncertain",
+            "color": None,
+            "attributes": {
+                "vision_analysis": {
+                    "predicted_category": "shirt",
+                    "color_palette_names": ["off-white", "navy"],
+                }
+            },
+        },
+        fallback_uncertain_to_predicted=True,
+    )
+    assert nested_item is not None
+    assert nested_item["category"] == "shirt"
+    assert nested_item["color"] == "ivory"
+
+    # 2. Missing vision_analysis fields fail gracefully without errors
+    missing_fields_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Missing Vision Fields",
+            "category": "uncertain",
+            "attributes": {"vision_analysis": {}},
+        },
+        fallback_uncertain_to_predicted=True,
+    )
+    assert missing_fields_item is not None
+    assert missing_fields_item["category"] == "uncertain"
+    assert missing_fields_item["color"] is None
+
+    # 3. Conflicting metadata: explicit manual category & color are never overwritten
+    manual_conflict_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Manual Override Garment",
+            "category": "jeans",
+            "color": "charcoal",
+            "attributes": {
+                "predicted_category": "skirt",
+                "vision_analysis": {
+                    "predicted_category": "dress",
+                    "color_palette_names": ["pink"],
+                },
+            },
+        },
+        fallback_uncertain_to_predicted=True,
+    )
+    assert manual_conflict_item is not None
+    assert manual_conflict_item["category"] == "jeans"
+    assert manual_conflict_item["color"] == "charcoal"
+
+    # 4. Precedence when category IS uncertain: top-level > attributes > attributes.vision_analysis
+    top_precedence_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Top-Level Wins",
+            "category": "uncertain",
+            "predicted_category": "T-shirt",
+            "color_palette_names": ["maroon"],
+            "attributes": {
+                "predicted_category": "jacket",
+                "color_palette_names": ["green"],
+                "vision_analysis": {
+                    "predicted_category": "dress",
+                    "color_palette_names": ["pink"],
+                },
+            },
+        },
+        fallback_uncertain_to_predicted=True,
+    )
+    assert top_precedence_item is not None
+    assert top_precedence_item["category"] == "T-shirt"
+    assert top_precedence_item["color"] == "burgundy"
+
+    attr_precedence_item = normalize_clothing_item(
+        {
+            "id": uuid.uuid4(),
+            "name": "Attr Level Wins Over Nested",
+            "category": "uncertain",
+            "attributes": {
+                "predicted_category": "jacket",
+                "color_palette_names": ["light gray"],
+                "vision_analysis": {
+                    "predicted_category": "dress",
+                    "color_palette_names": ["pink"],
+                },
+            },
+        },
+        fallback_uncertain_to_predicted=True,
+    )
+    assert attr_precedence_item is not None
+    assert attr_precedence_item["category"] == "jacket"
+    assert attr_precedence_item["color"] == "gray"
+    return "nested vision_analysis fallback, missing fields, conflict & precedence verified"
+
+
+def test_traditional_streetwear_western_occasion_scoring() -> str:
+    """Case 11: Verify Traditional, Streetwear, and Western occasion targets and tag synonyms."""
+    traditional_cand = {
+        "items": [
+            {"id": "t1", "category": "shirt", "attributes": {"formality": "formal", "occasions": ["ethnic"]}},
+            {"id": "t2", "category": "trousers", "attributes": {"formality": "formal", "occasions": ["traditional"]}},
+        ]
+    }
+    streetwear_cand = {
+        "items": [
+            {"id": "s1", "category": "T-shirt", "attributes": {"formality": "casual", "occasions": ["streetwear"]}},
+            {"id": "s2", "category": "shoes", "attributes": {"formality": "athletic", "occasions": ["casual"]}},
+        ]
+    }
+    western_cand = {
+        "items": [
+            {"id": "w1", "category": "shirt", "attributes": {"formality": "smart_casual", "occasions": ["western"]}},
+            {"id": "w2", "category": "jeans", "attributes": {"formality": "smart_casual", "occasions": ["date"]}},
+        ]
+    }
+
+    trad_match = score_occasion(traditional_cand, occasion="Traditional")
+    trad_mismatch = score_occasion(streetwear_cand, occasion="Traditional")
+    assert trad_match > trad_mismatch and trad_match >= 0.90
+
+    street_match = score_occasion(streetwear_cand, occasion="Streetwear")
+    street_mismatch = score_occasion(traditional_cand, occasion="Streetwear")
+    assert street_match > street_mismatch and street_match >= 0.85
+
+    west_match = score_occasion(western_cand, occasion="Western")
+    west_mismatch = score_occasion(
+        {"items": [{"id": "a1", "category": "T-shirt", "attributes": {"formality": "athletic", "occasions": ["gym"]}}]},
+        occasion="Western",
+    )
+    assert west_match > west_mismatch and west_match >= 0.85
+
+    # Ensure deterministic ranking prefers matching outfit in end-to-end recommendation call
+    uid = uuid.uuid4()
+    wardrobe = [
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": str(uid),
+            "name": "Embroidered Formal Kurta",
+            "category": "shirt",
+            "color": "ivory",
+            "attributes": {"formality": "formal", "occasions": ["traditional", "ethnic"]},
+        },
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": str(uid),
+            "name": "Oversized Street Tee",
+            "category": "T-shirt",
+            "color": "black",
+            "attributes": {"formality": "casual", "occasions": ["streetwear"]},
+        },
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": str(uid),
+            "name": "Tailored Silk Trousers",
+            "category": "trousers",
+            "color": "navy",
+            "attributes": {"formality": "formal", "occasions": ["traditional"]},
+        },
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": str(uid),
+            "name": "Relaxed Cargo Jeans",
+            "category": "jeans",
+            "color": "indigo",
+            "attributes": {"formality": "casual", "occasions": ["streetwear"]},
+        },
+    ]
+    trad_top = recommend_outfits_from_records(wardrobe, [], occasion="Traditional", top_k=1)[0]
+    street_top = recommend_outfits_from_records(wardrobe, [], occasion="Streetwear", top_k=1)[0]
+    assert "Embroidered Formal Kurta" in [it["name"] for it in trad_top["items"]]
+    assert "Oversized Street Tee" in [it["name"] for it in street_top["items"]]
+    return f"traditional={trad_match:.4f}, streetwear={street_match:.4f}, western={west_match:.4f}"
+
+
 def run_all_tests() -> int:
     """Run all adapter tests and print PASS/FAIL summary."""
     _ensure_synthetic_dataset()
@@ -548,6 +814,9 @@ def run_all_tests() -> int:
         ("6. Member 3 color normalization & scorer alignment", test_member3_color_normalization_and_scorer_alignment),
         ("7. Uncertain category & missing-subcategory formality", test_uncertain_category_and_missing_subcategory_formality),
         ("8. score_purchase_compatibility", test_score_purchase_compatibility),
+        ("9. Live MVP category encoding in ml_predictor", test_live_mvp_category_encoding_in_ml_predictor),
+        ("10. Nested vision_analysis metadata normalization & precedence", test_nested_vision_metadata_normalization_and_precedence),
+        ("11. Traditional, Streetwear & Western occasion scoring", test_traditional_streetwear_western_occasion_scoring),
     ]
 
     passed = 0

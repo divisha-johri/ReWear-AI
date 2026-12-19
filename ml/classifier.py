@@ -131,7 +131,7 @@ class GarmentClassifier:
         self.model = build_classifier_model(
             self.backbone,
             num_classes=len(self.categories),
-            pretrained=pretrained,
+            pretrained=pretrained and checkpoint_path is None,
             freeze_backbone=freeze_backbone,
         ).to(self.device)
         self.has_trained_head = False
@@ -142,12 +142,37 @@ class GarmentClassifier:
         self.model.eval()
 
     def load_checkpoint(self, checkpoint_path: str | Path) -> None:
-        """Load trained classifier weights from disk."""
+        """Load trained classifier weights from disk and validate checkpoint metadata."""
+        self.has_trained_head = False
         path = Path(checkpoint_path)
         if not path.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {path}")
+        if path.stat().st_size == 0:
+            raise ValueError(f"Checkpoint file is empty: {path}")
+
         state = torch.load(path, map_location=self.device, weights_only=True)
-        state_dict = state["state_dict"] if isinstance(state, dict) and "state_dict" in state else state
+        if isinstance(state, dict) and "state_dict" in state:
+            ckpt_backbone = state.get("backbone")
+            if ckpt_backbone is not None:
+                normalized_ckpt_backbone = _normalize_backbone_name(str(ckpt_backbone))
+                if normalized_ckpt_backbone != self.backbone:
+                    raise ValueError(
+                        f"Checkpoint backbone mismatch: expected '{self.backbone}', "
+                        f"found '{normalized_ckpt_backbone}' in {path}."
+                    )
+            ckpt_categories = state.get("categories")
+            if ckpt_categories is not None and list(ckpt_categories) != list(self.categories):
+                raise ValueError(
+                    f"Checkpoint categories mismatch in {path}: "
+                    f"expected {list(self.categories)!r}, found {list(ckpt_categories)!r}."
+                )
+            state_dict = state["state_dict"]
+        else:
+            state_dict = state
+
+        if not isinstance(state_dict, dict) or not state_dict:
+            raise ValueError(f"Invalid classifier state_dict in checkpoint: {path}")
+
         self.model.load_state_dict(state_dict)
         self.model.eval()
         self.has_trained_head = True

@@ -25,7 +25,12 @@ from ml.classifier import (
 from ml.config import MVP_CATEGORIES, UNCERTAINTY_THRESHOLD
 from ml.train import DEFAULT_WEIGHTS_DIR, GarmentFolderDataset, load_dataset_splits
 
-DEFAULT_RESULTS_PATH = Path("ml/experiment1_results.json")
+HISTORICAL_EXPERIMENT1_RESULTS_PATH = (
+    Path(__file__).resolve().parent / "experiment1_results.json"
+)
+DEFAULT_RESULTS_PATH = Path(
+    "ml/evaluation/output/recovered_experiment1_results.json"
+)
 
 
 def _measure_single_image_latency_ms(
@@ -221,8 +226,24 @@ def evaluate_all(
     seed: int = 42,
     num_workers: int = 0,
     split_manifest_path: str | Path | None = None,
+    strict_manifest: bool = False,
+    validate_dataset: bool = True,
+    allow_overwrite: bool = False,
 ) -> dict[str, Any]:
     """Evaluate all saved checkpoints on the held-out 15% test split and write JSON."""
+    out_file = Path(output_path)
+    if not allow_overwrite:
+        if out_file.resolve() == HISTORICAL_EXPERIMENT1_RESULTS_PATH.resolve():
+            raise FileExistsError(
+                f"Refusing to overwrite historical Experiment 1 results at {out_file}. "
+                "Choose a different --output path or pass --allow-overwrite explicitly."
+            )
+        if out_file.exists():
+            raise FileExistsError(
+                f"Evaluation output file already exists: {out_file}. "
+                "Pass --allow-overwrite to replace it."
+            )
+
     manifest = (
         Path(split_manifest_path)
         if split_manifest_path is not None
@@ -231,7 +252,10 @@ def evaluate_all(
     splits = load_dataset_splits(
         data_dir,
         seed=seed,
-        split_manifest_path=manifest if manifest.is_file() else None,
+        split_manifest_path=manifest if (manifest.is_file() or strict_manifest) else None,
+        validate=validate_dataset,
+        check_images=validate_dataset,
+        strict_manifest=strict_manifest,
     )
     test_samples = splits["test"]
     if not test_samples:
@@ -259,7 +283,6 @@ def evaluate_all(
         "models": models_results,
     }
 
-    out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results
@@ -278,7 +301,7 @@ def main() -> None:
     parser.add_argument(
         "--output",
         default=str(DEFAULT_RESULTS_PATH),
-        help="Destination JSON path for Experiment 1 metrics.",
+        help="Destination JSON path for evaluation metrics (protected against accidental overwrite).",
     )
     parser.add_argument(
         "--backbones",
@@ -295,6 +318,16 @@ def main() -> None:
         default=None,
         help="Optional split manifest JSON produced by ml/train.py.",
     )
+    parser.add_argument(
+        "--strict-manifest",
+        action="store_true",
+        help="Require an existing manifest matching the original 1,350 (944/203/203) 9-class split.",
+    )
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Explicitly allow overwriting an existing evaluation output file.",
+    )
     args = parser.parse_args()
 
     results = evaluate_all(
@@ -306,6 +339,8 @@ def main() -> None:
         seed=args.seed,
         num_workers=args.num_workers,
         split_manifest_path=args.split_manifest,
+        strict_manifest=args.strict_manifest,
+        allow_overwrite=args.allow_overwrite,
     )
     print(json.dumps(results, indent=2))
 

@@ -213,12 +213,15 @@ def normalize_clothing_item(
 
     attrs = raw.get("attributes")
     attributes = dict(attrs) if isinstance(attrs, Mapping) else {}
+    raw_vision = attributes.get("vision_analysis")
+    vision_analysis = dict(raw_vision) if isinstance(raw_vision, Mapping) else {}
 
     if category.lower() == "uncertain":
         if fallback_uncertain_to_predicted:
             predicted_cat = str(
                 raw.get("predicted_category")
                 or attributes.get("predicted_category")
+                or vision_analysis.get("predicted_category")
                 or ""
             ).strip()
             if predicted_cat and predicted_cat.lower() != "uncertain":
@@ -239,11 +242,12 @@ def normalize_clothing_item(
     price_inr = purchase_price if purchase_price is not None else 0.0
 
     raw_color = raw.get("color") if raw.get("color") is not None else raw.get("primary_color")
-    palette_names = (
-        raw.get("color_palette_names")
-        if raw.get("color_palette_names") is not None
-        else attributes.get("color_palette_names")
-    )
+    if raw.get("color_palette_names") is not None:
+        palette_names = raw.get("color_palette_names")
+    elif attributes.get("color_palette_names") is not None:
+        palette_names = attributes.get("color_palette_names")
+    else:
+        palette_names = vision_analysis.get("color_palette_names")
 
     return {
         "id": item_id,

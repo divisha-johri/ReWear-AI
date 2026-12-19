@@ -88,12 +88,15 @@ OCCASION_TARGET_FORMALITY: dict[str, tuple[int, ...]] = {
     "casual": (1, 2),
     "college": (1, 2),
     "social": (1, 2),
+    "streetwear": (1, 0),
     "smart_casual": (2, 1),
+    "western": (2, 1),
     "date": (2, 1),
     "work": (2, 3),
     "party": (2, 3),
     "formal": (3, 2),
     "ethnic": (3, 2),
+    "traditional": (3, 2),
 }
 
 OCCASION_TAG_SYNONYMS: dict[str, frozenset[str]] = {
@@ -102,12 +105,15 @@ OCCASION_TAG_SYNONYMS: dict[str, frozenset[str]] = {
     "casual": frozenset({"casual", "college", "social"}),
     "college": frozenset({"college", "casual", "smart_casual"}),
     "social": frozenset({"social", "casual", "party", "date", "work"}),
+    "streetwear": frozenset({"streetwear", "casual", "college", "social", "athletic"}),
     "smart_casual": frozenset({"work", "social", "casual", "college", "date", "smart_casual"}),
+    "western": frozenset({"western", "smart_casual", "casual", "social", "date", "party"}),
     "date": frozenset({"date", "social", "party", "smart_casual", "formal"}),
     "work": frozenset({"work", "formal", "smart_casual"}),
     "party": frozenset({"party", "social", "date", "formal", "smart_casual"}),
-    "formal": frozenset({"formal", "work", "party", "ethnic", "social"}),
-    "ethnic": frozenset({"ethnic", "formal", "party", "social"}),
+    "formal": frozenset({"formal", "work", "party", "ethnic", "traditional", "social"}),
+    "ethnic": frozenset({"ethnic", "traditional", "formal", "party", "social"}),
+    "traditional": frozenset({"traditional", "ethnic", "formal", "party", "social"}),
 }
 
 ADJACENT_SEASONS = frozenset(

@@ -70,6 +70,26 @@ CATEGORY_INDEX: dict[str, int] = {
     "dresses": 5,
 }
 
+LIVE_MVP_TO_ROLE_CATEGORY: dict[str, str] = {
+    "shirt": "tops",
+    "t-shirt": "tops",
+    "jeans": "bottoms",
+    "trousers": "bottoms",
+    "skirt": "bottoms",
+    "jacket": "outerwear",
+    "dress": "dresses",
+    "shoes": "shoes",
+    "accessories": "accessories",
+}
+
+
+def normalize_category_for_index(raw_category: Any) -> str:
+    """Map live MVP garment categories into the synthetic role vocabulary."""
+    cleaned = str(raw_category or "").strip().lower()
+    if cleaned in CATEGORY_INDEX:
+        return cleaned
+    return LIVE_MVP_TO_ROLE_CATEGORY.get(cleaned, cleaned)
+
 SEASON_INDEX: dict[str, int] = {
     "all_season": 0,
     "spring": 1,
@@ -361,7 +381,7 @@ def build_item_features_at_cutoff(
         else:
             days_owned = 90.0
 
-        category = str(item.get("category") or "").strip().lower()
+        category = normalize_category_for_index(item.get("category"))
         season = str(item.get("season") or "all_season").strip().lower()
         price_inr = float(item.get("purchase_price") or 0.0)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -60,6 +61,13 @@ def _iter_wardrobe_embeddings(
     return [(str(item_id), emb) for item_id, emb in wardrobe_embeddings]
 
 
+def has_cached_resnet50_weights() -> bool:
+    """Return True if ImageNet ResNet50 weights exist in the local Torch Hub cache."""
+    weight_filename = Path(models.ResNet50_Weights.DEFAULT.url).name
+    hub_dir = Path(torch.hub.get_dir())
+    return (hub_dir / "checkpoints" / weight_filename).is_file()
+
+
 class WardrobeSimilarityEngine:
     """Extracts ResNet50 penultimate embeddings and flags redundant purchases."""
 
@@ -73,6 +81,7 @@ class WardrobeSimilarityEngine:
         if not 0.0 <= similarity_threshold <= 1.0:
             raise ValueError("similarity_threshold must be between 0.0 and 1.0.")
         self.similarity_threshold = similarity_threshold
+        self.has_pretrained_weights: bool = bool(pretrained)
         self.device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
