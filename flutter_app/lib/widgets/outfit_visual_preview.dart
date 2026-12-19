@@ -1,34 +1,95 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../services/api_client.dart';
 import '../services/outfit_recommendation_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 import 'garment_image.dart';
 
 /// Editorial visual preview for a recommended outfit: renders real wardrobe
-/// photos when matched items have uploaded images, backend image URLs when
-/// available, or curated studio fashion photography assets offline.
+/// photos when matched items have uploaded images (including authenticated
+/// `local://` private images), backend image URLs when available, or curated
+/// editorial fallback visuals offline.
 class OutfitVisualPreview extends StatelessWidget {
   final CuratedOutfitLook look;
   final double height;
+  final ApiClient? apiClient;
 
   const OutfitVisualPreview({
     super.key,
     required this.look,
     this.height = 178,
+    this.apiClient,
   });
+
+  bool get _hasAuthenticatedClient =>
+      apiClient != null && (apiClient!.authToken?.trim().isNotEmpty ?? false);
+
+  bool _isPrivateImageRef(String url) {
+    final trimmed = url.trim();
+    return trimmed.startsWith('local://') ||
+        trimmed.startsWith('/wardrobe/items/') ||
+        trimmed.contains('/wardrobe/items/');
+  }
+
+  bool _canRenderWardrobeItemPhoto(Map<String, dynamic> item) {
+    final b64 = item['imageBase64']?.toString().trim() ?? '';
+    if (b64.isNotEmpty) return true;
+    final url =
+        (item['imageUrl']?.toString() ?? item['image_url']?.toString() ?? '')
+            .trim();
+    if (url.isEmpty) return false;
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      return !_isPrivateImageRef(url) || _hasAuthenticatedClient;
+    }
+    if (_isPrivateImageRef(url)) {
+      final itemId = item['id']?.toString().trim() ?? '';
+      return _hasAuthenticatedClient &&
+          itemId.isNotEmpty &&
+          !itemId.startsWith('wardrobe_');
+    }
+    return false;
+  }
+
+  Widget _itemErrorFallback(Map<String, dynamic> item) {
+    return Container(
+      decoration: BoxDecoration(
+        color: AppColors.warmBeige,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.checkroom_outlined,
+              color: AppColors.deepForest,
+              size: 26,
+            ),
+            const SizedBox(height: 4),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                item['name']?.toString() ?? 'Item',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppTypography.label(
+                  color: AppColors.charcoal,
+                  fontSize: 10,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final matchedWithPhotos = look.matchedWardrobeItems.where((item) {
-      final b64 = item['imageBase64']?.toString() ?? '';
-      final url =
-          item['imageUrl']?.toString() ?? item['image_url']?.toString() ?? '';
-      return b64.isNotEmpty ||
-          url.startsWith('http://') ||
-          url.startsWith('https://');
-    }).toList();
+    final matchedWithPhotos =
+        look.matchedWardrobeItems.where(_canRenderWardrobeItemPhoto).toList();
 
     if (matchedWithPhotos.isNotEmpty) {
       final items = matchedWithPhotos.take(3).toList();
@@ -38,6 +99,11 @@ class OutfitVisualPreview extends StatelessWidget {
           children: items.asMap().entries.map((entry) {
             final idx = entry.key;
             final item = entry.value;
+            final itemId = item['id']?.toString() ?? '';
+            final b64 = item['imageBase64']?.toString() ?? '';
+            final url = item['imageUrl']?.toString() ??
+                item['image_url']?.toString() ??
+                '';
             return Expanded(
               child: Padding(
                 padding: EdgeInsets.only(right: idx < items.length - 1 ? 8 : 0),
@@ -45,13 +111,15 @@ class OutfitVisualPreview extends StatelessWidget {
                   fit: StackFit.expand,
                   children: [
                     GarmentImage(
-                      imageBase64: item['imageBase64']?.toString() ?? '',
-                      imageUrl: item['imageUrl']?.toString() ??
-                          item['image_url']?.toString() ??
-                          '',
+                      itemId: itemId,
+                      apiClient: apiClient,
+                      imageBase64: b64,
+                      imageUrl: url,
                       height: 128,
                       borderRadius: 16,
                       iconSize: 28,
+                      emptyFallback: _itemErrorFallback(item),
+                      errorFallback: _itemErrorFallback(item),
                     ),
                     Positioned(
                       left: 6,
@@ -87,14 +155,28 @@ class OutfitVisualPreview extends StatelessWidget {
       );
     }
 
-    if (look.remoteImageUrl != null &&
-        (look.remoteImageUrl!.startsWith('http://') ||
-            look.remoteImageUrl!.startsWith('https://'))) {
+    final remoteUrl = look.remoteImageUrl?.trim() ?? '';
+    final primaryItemId = look.matchedWardrobeItems.isNotEmpty
+        ? look.matchedWardrobeItems.first['id']?.toString() ?? ''
+        : '';
+    final canRenderRemote = remoteUrl.isNotEmpty &&
+        ((!_isPrivateImageRef(remoteUrl) &&
+                (remoteUrl.startsWith('http://') ||
+                    remoteUrl.startsWith('https://'))) ||
+            (_isPrivateImageRef(remoteUrl) &&
+                _hasAuthenticatedClient &&
+                primaryItemId.isNotEmpty &&
+                !primaryItemId.startsWith('wardrobe_')));
+    if (canRenderRemote) {
       return GarmentImage(
-        imageUrl: look.remoteImageUrl!,
+        itemId: primaryItemId.isNotEmpty ? primaryItemId : null,
+        apiClient: apiClient,
+        imageUrl: remoteUrl,
         height: height,
         width: double.infinity,
         borderRadius: 16,
+        emptyFallback: _paletteFallback(),
+        errorFallback: _paletteFallback(),
       );
     }
 

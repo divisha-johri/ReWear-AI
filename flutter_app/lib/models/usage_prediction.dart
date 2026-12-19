@@ -397,8 +397,38 @@ class UsagePredictionGenerationResponse {
   bool get isOk => status == 'ok';
   bool get isInsufficientData => status == 'insufficient_data';
 
+  List<ItemUsageForecast> _buildItemForecasts() {
+    return [
+      ...predictions.map(
+        (pred) => ItemUsageForecast(
+          clothingItemId: pred.clothingItemId ?? '',
+          itemName: pred.clothingItem?.name ?? 'Wardrobe Item',
+          category: pred.clothingItem?.category,
+          predictedWears: pred.predictedWearsExact,
+          utilizationTier: pred.utilizationTier,
+          confidenceScore: pred.confidenceScore,
+          status: pred.hasEnoughData ? 'ok' : 'not_enough_data',
+          message: pred.message,
+          currentWearCount: pred.totalWears,
+        ),
+      ),
+      ...insufficientDataItems.map(
+        (item) => ItemUsageForecast(
+          clothingItemId: item.clothingItemId,
+          itemName: item.name.isNotEmpty ? item.name : 'Wardrobe Item',
+          category: item.category,
+          predictedWears: null,
+          status: 'not_enough_data',
+          message: item.message,
+          currentWearCount: item.observedLogs,
+        ),
+      ),
+    ];
+  }
+
   /// Aggregates item-level predictions into a wardrobe-level summary card.
   UsagePrediction toSummaryPrediction() {
+    final allForecasts = _buildItemForecasts();
     if (predictions.isEmpty || isInsufficientData) {
       final fallbackMsg = (detail != null && detail!.trim().isNotEmpty)
           ? detail!
@@ -410,12 +440,16 @@ class UsagePredictionGenerationResponse {
         totalWears: userTotalLogs,
         predictedWears: 0,
         message: fallbackMsg,
+        itemForecasts: allForecasts,
+        insufficientDataCount: notEnoughDataCount,
       );
     }
 
     return _summarizeUsagePredictions(
       predictions,
       userTotalLogs: userTotalLogs,
+      itemForecasts: allForecasts,
+      insufficientDataCount: notEnoughDataCount,
       summaryMessage: detail?.trim().isNotEmpty == true
           ? detail!
           : (predictions.length == 1 && predictions.first.message.isNotEmpty
@@ -541,6 +575,8 @@ class UsagePredictionListResponse {
 UsagePrediction _summarizeUsagePredictions(
   List<UsagePrediction> predictions, {
   int? userTotalLogs,
+  List<ItemUsageForecast> itemForecasts = const [],
+  int insufficientDataCount = 0,
   required String summaryMessage,
 }) {
   if (predictions.length == 1) {
@@ -566,6 +602,10 @@ UsagePrediction _summarizeUsagePredictions(
       predictedAt: only.predictedAt,
       createdAt: only.createdAt,
       updatedAt: only.updatedAt,
+      itemForecasts: itemForecasts.isNotEmpty ? itemForecasts : only.itemForecasts,
+      insufficientDataCount: insufficientDataCount > 0
+          ? insufficientDataCount
+          : only.insufficientDataCount,
     );
   }
 
@@ -602,5 +642,7 @@ UsagePrediction _summarizeUsagePredictions(
     predictedWears: totalPredictedWearsExact.round(),
     predictedWearsExact: totalPredictedWearsExact,
     message: summaryMessage,
+    itemForecasts: itemForecasts,
+    insufficientDataCount: insufficientDataCount,
   );
 }

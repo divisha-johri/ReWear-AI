@@ -64,9 +64,7 @@ class _WardrobePageState extends State<WardrobePage> {
   bool get _canUseRemoteVision {
     final client = widget.apiClient;
     if (client == null) return false;
-    return widget.isAuthenticated ||
-        (client.authToken?.isNotEmpty ?? false) ||
-        client.useMock;
+    return widget.isAuthenticated || (client.authToken?.isNotEmpty ?? false);
   }
 
   Future<void> showAddSheet() => _openClothingForm();
@@ -829,6 +827,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
   bool _isAnalyzingImage = false;
   bool _isSaving = false;
   String? _analysisNote;
+  FeedbackKind _analysisNoteKind = FeedbackKind.success;
   String? _saveError;
 
   ClothingItemEmbeddingStatus? _embeddingStatus;
@@ -1247,6 +1246,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
     setState(() {
       _isAnalyzingImage = true;
       _analysisNote = null;
+      _analysisNoteKind = FeedbackKind.success;
     });
 
     try {
@@ -1288,15 +1288,22 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
           }
         }
         _needsReview = isUncertain;
+        _analysisNoteKind = FeedbackKind.success;
         _analysisNote =
             'AI detected ${categoryDisplayLabel(predictedCat)} (${(confidence * 100).round()}%) and ${hexes.length} dominant color(s).';
         _isAnalyzingImage = false;
       });
     } on ApiException catch (e) {
       if (!mounted) return;
+      final isTransientOrDisabled =
+          e.isNetworkError || e.isTimeout || e.statusCode == 503;
       setState(() {
         _isAnalyzingImage = false;
-        _analysisNote = 'Auto-detection unavailable offline ($e).';
+        _analysisNoteKind =
+            isTransientOrDisabled ? FeedbackKind.warning : FeedbackKind.error;
+        _analysisNote = e.isNetworkError
+            ? 'Network unavailable: ${e.message}'
+            : _formatVisionError(e);
       });
       if (e.isUnauthorized && widget.onSessionExpired != null) {
         await widget.onSessionExpired!();
@@ -1305,7 +1312,8 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
       if (!mounted) return;
       setState(() {
         _isAnalyzingImage = false;
-        _analysisNote = 'Auto-detection unavailable offline ($e).';
+        _analysisNoteKind = FeedbackKind.error;
+        _analysisNote = _formatVisionError(e);
       });
     }
   }
@@ -1441,7 +1449,7 @@ class _ClothingFormSheetState extends State<_ClothingFormSheet> {
             ] else if (_analysisNote != null) ...[
               const SizedBox(height: 12),
               AppStatusBanner(
-                kind: FeedbackKind.success,
+                kind: _analysisNoteKind,
                 message: _analysisNote!,
               ),
             ],

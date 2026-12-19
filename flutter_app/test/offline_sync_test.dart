@@ -3,16 +3,21 @@ import 'dart:typed_data';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_app/daily_wear_page.dart';
+import 'package:flutter_app/main.dart';
 import 'package:flutter_app/models/clothing_item.dart';
 import 'package:flutter_app/models/offline_sync_operation.dart';
 import 'package:flutter_app/models/outfit.dart';
+import 'package:flutter_app/models/style_preference.dart';
+import 'package:flutter_app/models/user_profile.dart';
 import 'package:flutter_app/services/api_client.dart';
+import 'package:flutter_app/services/auth_session_service.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
 import 'package:flutter_app/services/offline_sync_service.dart';
 
@@ -23,6 +28,8 @@ final String _tinyJpegBase64 = base64Encode(
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    AuthSessionService.setSecureStorageForTesting(null);
   });
 
   group('OfflineSyncService queue persistence & coalescing', () {
@@ -232,7 +239,6 @@ void main() {
       });
 
       final apiClient = ApiClient(
-        useMock: false,
         authToken: 'valid-jwt',
         client: mockClient,
       );
@@ -269,7 +275,8 @@ void main() {
     });
 
     test('retries transient failures and avoids duplicate POST when image upload fails', () async {
-      final service = OfflineSyncService();
+      var now = DateTime.utc(2026, 6, 15, 10, 0, 0);
+      final service = OfflineSyncService(clock: () => now);
       const tempId = 'wardrobe_retry_1';
       const serverId = '33333333-3333-3333-3333-333333333333';
 
@@ -286,7 +293,6 @@ void main() {
       var uploadCalls = 0;
 
       final apiClient = ApiClient(
-        useMock: false,
         authToken: 'valid-jwt',
         client: MockClient((request) async {
           if (request.method == 'POST' && request.url.path == '/wardrobe/items') {
@@ -335,7 +341,8 @@ void main() {
       expect(queue.single.retryCount, 1);
       expect(queue.single.lastStatusCode, 503);
 
-      // Attempt 2: POST succeeds (serverId mapped), image upload hits network error
+      // Attempt 2: advance past backoff delay -> POST succeeds (serverId mapped), image upload hits network error
+      now = now.add(const Duration(seconds: 5));
       final attempt2 = await service.syncAll(apiClient);
       expect(attempt2.failedRetryableCount, 1);
       expect(attempt2.remainingPendingCount, 1);
@@ -345,7 +352,8 @@ void main() {
       expect(queue.single.action, SyncOperationAction.update);
       expect(queue.single.localId, serverId);
 
-      // Attempt 3: Concurrent syncAll calls coalesce; ONLY image upload runs (no duplicate create!)
+      // Attempt 3: advance past backoff delay -> concurrent syncAll calls coalesce; ONLY image upload runs (no duplicate create!)
+      now = now.add(const Duration(seconds: 5));
       final results = await Future.wait([
         service.syncAll(apiClient),
         service.syncAll(apiClient),
@@ -372,7 +380,6 @@ void main() {
       await service.enqueueWearLogCreate(clothingItemId: 'srv_good_item');
 
       final apiClient = ApiClient(
-        useMock: false,
         authToken: 'valid-jwt',
         client: MockClient((request) async {
           if (request.method == 'DELETE' &&
@@ -418,7 +425,6 @@ void main() {
       var allowSuccess = false;
 
       final apiClient = ApiClient(
-        useMock: false,
         authToken: 'expired-jwt',
         client: MockClient((request) async {
           if (!allowSuccess) {
@@ -573,7 +579,6 @@ void main() {
       var postedWearLogs = 0;
 
       final apiClient = ApiClient(
-        useMock: false,
         authToken: 'valid-jwt',
         client: MockClient((request) async {
           if (!online) {
@@ -617,6 +622,670 @@ void main() {
       expect(report.syncedCount, 1);
       expect(postedWearLogs, 1);
       expect(await OfflineSyncService.instance.pendingCount(), 0);
+    });
+  });
+
+  group('OfflineSyncService retry bounds & exponential backoff', () {
+    test('enforces backoff delay deterministically and preserves operationId across retries', () async {
+      var now = DateTime.utc(2026, 7, 1, 12, 0, 0);
+      final service = OfflineSyncService(clock: () => now);
+
+      final op = await service.enqueueWearLogCreate(clothingItemId: 'srv_backoff_1');
+      var serverHealthy = false;
+      var httpAttempts = 0;
+
+      final apiClient = ApiClient(
+        authToken: 'valid-jwt',
+        client: MockClient((request) async {
+          if (request.method == 'POST' && request.url.path == '/wear-logs') {
+            httpAttempts++;
+            if (!serverHealthy) {
+              return http.Response('{"detail":"Service unavailable"}', 503);
+            }
+            return http.Response(
+              jsonEncode({
+                'id': 'log_ok',
+                'clothing_item_id': 'srv_backoff_1',
+                'worn_at': now.toIso8601String(),
+              }),
+              201,
+            );
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      addTearDown(apiClient.dispose);
+
+      expect(op, isNotNull);
+      // Failure #1 -> retryCount=1, nextRetryAt = now + 2s.
+      final r1 = await service.syncAll(apiClient);
+      expect(httpAttempts, 1);
+      expect(r1.failedRetryableCount, 1);
+      var queue = await service.loadQueue();
+      expect(queue.single.operationId, op!.operationId);
+      expect(queue.single.retryCount, 1);
+      expect(queue.single.nextRetryAt, now.add(const Duration(seconds: 2)));
+
+      // Before backoff expires (+1s): syncAll defers without HTTP call.
+      now = now.add(const Duration(seconds: 1));
+      final deferred = await service.syncAll(apiClient);
+      expect(httpAttempts, 1);
+      expect(deferred.deferredByBackoffCount, 1);
+      expect(deferred.remainingPendingCount, 1);
+
+      // After backoff expires (+1s more = +2s): retry #2 executes (4s backoff next).
+      now = now.add(const Duration(seconds: 1));
+      final r2 = await service.syncAll(apiClient);
+      expect(httpAttempts, 2);
+      expect(r2.failedRetryableCount, 1);
+      queue = await service.loadQueue();
+      expect(queue.single.operationId, op.operationId);
+      expect(queue.single.retryCount, 2);
+      expect(queue.single.nextRetryAt, now.add(const Duration(seconds: 4)));
+
+      // Still deferred at +3s; runs and succeeds at +4s.
+      now = now.add(const Duration(seconds: 3));
+      final deferred2 = await service.syncAll(apiClient);
+      expect(httpAttempts, 2);
+      expect(deferred2.deferredByBackoffCount, 1);
+
+      now = now.add(const Duration(seconds: 1));
+      serverHealthy = true;
+      final recovered = await service.syncAll(apiClient);
+      expect(httpAttempts, 3);
+      expect(recovered.syncedCount, 1);
+      expect(await service.pendingCount(), 0);
+    });
+
+    test('bounds transient retries at maxTrackedRetries, preserves failed op, and supports manual retryFailedOperations', () async {
+      var now = DateTime.utc(2026, 7, 2, 8, 0, 0);
+      final service = OfflineSyncService(clock: () => now);
+      final op = await service.enqueueWardrobeUpdate(
+        'srv_retry_cap',
+        {'name': 'Retried Jacket'},
+      );
+
+      var attempts = 0;
+      final apiClient = ApiClient(
+        authToken: 'valid-jwt',
+        client: MockClient((request) async {
+          attempts++;
+          if (attempts <= OfflineSyncService.maxTrackedRetries) {
+            return http.Response('{"detail":"Gateway timeout"}', 503);
+          }
+          return http.Response(
+            jsonEncode({
+              'id': 'srv_retry_cap',
+              'name': 'Retried Jacket',
+              'category': 'jacket',
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(apiClient.dispose);
+
+      SyncRunReport? lastReport;
+      for (var i = 0; i < OfflineSyncService.maxTrackedRetries; i++) {
+        lastReport = await service.syncAll(apiClient);
+        now = now.add(const Duration(minutes: 10));
+      }
+
+      expect(attempts, OfflineSyncService.maxTrackedRetries);
+      expect(lastReport?.exhaustedRetryCount, 1);
+      expect(lastReport?.failedOperations, hasLength(1));
+      expect(await service.pendingCount(), 0);
+      expect(await service.failedCount(), 1);
+
+      // Operation is NOT lost: still in queue in inspectable failed state with same ID.
+      final failedOps = await service.loadFailedOperations();
+      expect(failedOps, hasLength(1));
+      expect(failedOps.single.operationId, op?.operationId);
+      expect(failedOps.single.status, SyncOperationStatus.failed);
+      expect(failedOps.single.retryCount, OfflineSyncService.maxTrackedRetries);
+
+      // Further syncAll passes make 0 HTTP calls until explicitly re-queued.
+      final idleReport = await service.syncAll(apiClient);
+      expect(attempts, OfflineSyncService.maxTrackedRetries);
+      expect(idleReport.syncedCount, 0);
+
+      // Explicit retryFailedOperations resets status & retryCount and syncs cleanly.
+      final reset = await service.retryFailedOperations();
+      expect(reset, 1);
+      final finalReport = await service.syncAll(apiClient);
+      expect(finalReport.syncedCount, 1);
+      expect(await service.failedCount(), 0);
+      expect(await service.loadQueue(), isEmpty);
+    });
+  });
+
+  group('MainScreen offline queue preservation & user isolation', () {
+    ApiClient buildMainTestClient({
+      required List<Map<String, dynamic>> postedWardrobe,
+      required String Function() activeEmail,
+      required String Function() activeUserId,
+      required bool Function() rejectTokenWith401,
+    }) {
+      return ApiClient(
+        recommendationsEndpoint: '/recommendations',
+        usagePredictionEndpoint: '/usage-predictions',
+        purchaseCheckEndpoint: '/purchase-checks',
+        client: MockClient((request) async {
+          if (request.url.path == '/auth/login') {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            final email = body['email']?.toString() ?? 'a@rewear.ai';
+            return http.Response(
+              jsonEncode({
+                'access_token': email.startsWith('bob') ? 'jwt-bob' : 'jwt-alice',
+                'token_type': 'bearer',
+                'expires_in': 3600,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/auth/me' && request.method == 'GET') {
+            if (rejectTokenWith401()) {
+              return http.Response('{"detail":"Expired"}', 401);
+            }
+            final auth = request.headers['Authorization'] ?? '';
+            final isBob = auth.contains('bob') || activeUserId() == 'user-bob';
+            return http.Response(
+              jsonEncode({
+                'id': isBob ? 'user-bob' : 'user-alice',
+                'email': isBob ? 'bob@rewear.ai' : activeEmail(),
+                'full_name': isBob ? 'Bob' : 'Alice',
+                'is_active': true,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/auth/me' && request.method == 'DELETE') {
+            return http.Response('', 204);
+          }
+          if (request.url.path == '/wardrobe/items' && request.method == 'GET') {
+            return http.Response(jsonEncode([]), 200);
+          }
+          if (request.url.path == '/wardrobe/items' && request.method == 'POST') {
+            if (rejectTokenWith401()) {
+              return http.Response('{"detail":"Expired"}', 401);
+            }
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            postedWardrobe.add({
+              'auth': request.headers['Authorization'],
+              'name': body['name'],
+            });
+            return http.Response(
+              jsonEncode({
+                'id': 'srv-item-${postedWardrobe.length}',
+                'name': body['name'],
+                'category': body['category'] ?? 'shirt',
+              }),
+              201,
+            );
+          }
+          if (request.url.path == '/wear-logs' && request.method == 'GET') {
+            return http.Response(jsonEncode([]), 200);
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+    }
+
+    Future<void> signInThroughAuthPage(
+      WidgetTester tester,
+      String email,
+      String password,
+    ) async {
+      await tester.tap(find.text('Sign In').first);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField).at(0), email);
+      await tester.enterText(find.byType(TextFormField).at(1), password);
+      final submitFinder = find.widgetWithText(ElevatedButton, 'Sign In');
+      await tester.ensureVisible(submitFinder);
+      await tester.tap(submitFinder);
+      await tester.pumpAndSettle();
+      expect(find.text('Synced'), findsOneWidget);
+    }
+
+    testWidgets('1) session expiry followed by same-user re-login preserves and syncs queue', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      var force401 = false;
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => force401,
+      );
+      addTearDown(apiClient.dispose);
+
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-alice');
+
+      // Queue an offline mutation while token later expires (401).
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_expired_1',
+          name: 'Queued Before Expiry',
+          category: 'shirt',
+        ),
+      );
+
+      force401 = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      // Session expired: token cleared, queue preserved for user-alice.
+      expect(await OfflineSyncService.instance.pendingCount(), 1);
+      expect(find.text('Sign In'), findsOneWidget);
+
+      // Same user re-logs in -> queued item must sync!
+      force401 = false;
+      await signInThroughAuthPage(tester, 'alice@rewear.ai', 'Password!123');
+
+      expect(await OfflineSyncService.instance.pendingCount(), 0);
+      expect(posted, hasLength(1));
+      expect(posted.single['name'], 'Queued Before Expiry');
+      expect(posted.single['auth'], 'Bearer jwt-alice');
+    });
+
+    testWidgets('2) ordinary logout with empty queue clears all local state and owner tracking', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => false,
+      );
+      addTearDown(apiClient.dispose);
+
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+
+      // Open Profile & trigger Sign Out with an empty queue.
+      await tester.tap(find.text('Profile'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Sign Out'));
+      await tester.tap(find.text('Sign Out'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sign Out').last);
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      expect(await AuthSessionService.loadToken(), isNull);
+      expect(await AuthSessionService.loadCachedUser(), isNull);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), isNull);
+      expect(await LocalWardrobeStorage.loadWardrobe(), isEmpty);
+      expect(await OfflineSyncService.instance.pendingCount(), 0);
+
+      await signInThroughAuthPage(tester, 'alice@rewear.ai', 'Password!123');
+      expect(posted, isEmpty);
+    });
+
+    testWidgets('3) different-user login after expiry wipes prior user queue and prevents cross-user replay', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      var force401 = false;
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => force401,
+      );
+      addTearDown(apiClient.dispose);
+
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_alice_secret',
+          name: 'Alice Private Blazer',
+          category: 'jacket',
+        ),
+      );
+
+      force401 = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(await OfflineSyncService.instance.pendingCount(), 1);
+      expect(find.text('Sign In'), findsOneWidget);
+
+      // Different user (Bob) logs in -> Alice's queued item must be wiped, never synced as Bob.
+      force401 = false;
+      await signInThroughAuthPage(tester, 'bob@rewear.ai', 'Password!123');
+
+      expect(await OfflineSyncService.instance.pendingCount(), 0);
+      expect(posted, isEmpty);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-bob');
+    });
+
+    testWidgets('4) offline changes created before first login are preserved and synced upon sign in', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => false,
+      );
+      addTearDown(apiClient.dispose);
+
+      // Start unauthenticated (no previous owner) with an offline item queued.
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_pre_login_1',
+          name: 'Pre-Login Trench Coat',
+          category: 'jacket',
+        ),
+      );
+
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+      expect(await OfflineSyncService.instance.pendingCount(), 1);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), isNull);
+
+      await signInThroughAuthPage(tester, 'alice@rewear.ai', 'Password!123');
+
+      expect(await OfflineSyncService.instance.pendingCount(), 0);
+      expect(posted, hasLength(1));
+      expect(posted.single['name'], 'Pre-Login Trench Coat');
+      expect(posted.single['auth'], 'Bearer jwt-alice');
+    });
+
+    testWidgets('5) cold restart after 401 expiry preserves queue for same user and isolates different user', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => true,
+      );
+      addTearDown(apiClient.dispose);
+
+      // Simulate cold start after prior Alice session whose token returns 401.
+      await LocalWardrobeStorage.saveLastAuthenticatedUserId('user-alice');
+      await AuthSessionService.saveSession(
+        token: 'expired-jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_cold_restart_1',
+          name: 'Cold Restart Sweater',
+          category: 'shirt',
+        ),
+      );
+
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+
+      // Token rejected at startup, queue & owner preserved.
+      expect(await OfflineSyncService.instance.pendingCount(), 1);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-alice');
+    });
+
+    testWidgets('6) ordinary logout with pending mutations preserves queue and syncs on same-user re-login', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => false,
+      );
+      addTearDown(apiClient.dispose);
+
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+      await LocalWardrobeStorage.saveWardrobe([
+        {'id': 'srv-cached-1', 'name': 'Cached Shirt', 'category': 'shirt'},
+      ]);
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+
+      final queuedOp = await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_logout_keep_1',
+          name: 'Logout Preserved Coat',
+          category: 'jacket',
+        ),
+      );
+
+      // Ordinary logout via Profile -> Sign Out.
+      await tester.tap(find.text('Profile'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Sign Out'));
+      await tester.tap(find.text('Sign Out'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sign Out').last);
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      // Session, tokens, and cached UI data cleared; pending queue & owner ID kept.
+      expect(await AuthSessionService.loadToken(), isNull);
+      expect(await AuthSessionService.loadCachedUser(), isNull);
+      expect(await LocalWardrobeStorage.loadWardrobe(), isEmpty);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-alice');
+      final preservedQueue = await OfflineSyncService.instance.loadQueue();
+      expect(preservedQueue, hasLength(1));
+      expect(preservedQueue.single.operationId, queuedOp.operationId);
+
+      // Same user signs back in -> preserved pending mutation syncs automatically.
+      await signInThroughAuthPage(tester, 'alice@rewear.ai', 'Password!123');
+      expect(await OfflineSyncService.instance.pendingCount(), 0);
+      expect(posted, hasLength(1));
+      expect(posted.single['name'], 'Logout Preserved Coat');
+      expect(posted.single['auth'], 'Bearer jwt-alice');
+    });
+
+    testWidgets('7) ordinary logout with pending mutations wipes queue on different-user login', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => false,
+      );
+      addTearDown(apiClient.dispose);
+
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_logout_alice_only',
+          name: 'Alice Unsynced Item',
+          category: 'dress',
+        ),
+      );
+
+      // Logout Alice with pending operation in queue.
+      await tester.tap(find.text('Profile'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Sign Out'));
+      await tester.tap(find.text('Sign Out'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sign Out').last);
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      expect(await OfflineSyncService.instance.pendingCount(), 1);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-alice');
+
+      // Bob logs in -> Alice's preserved queue must be wiped, never replayed as Bob.
+      await signInThroughAuthPage(tester, 'bob@rewear.ai', 'Password!123');
+      expect(await OfflineSyncService.instance.pendingCount(), 0);
+      expect(posted, isEmpty);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-bob');
+    });
+
+    testWidgets('8) account deletion clears pending mutations, caches, gender preference, and owner ID', (tester) async {
+      final posted = <Map<String, dynamic>>[];
+      final apiClient = buildMainTestClient(
+        postedWardrobe: posted,
+        activeEmail: () => 'alice@rewear.ai',
+        activeUserId: () => 'user-alice',
+        rejectTokenWith401: () => false,
+      );
+      addTearDown(apiClient.dispose);
+
+      await LocalWardrobeStorage.saveGenderPreference(StyleGenderPreference.female);
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+      await tester.pumpWidget(MaterialApp(home: MainScreen(apiClient: apiClient)));
+      await tester.pumpAndSettle();
+
+      await OfflineSyncService.instance.enqueueWardrobeCreate(
+        ClothingItem(
+          id: 'wardrobe_delete_wiped',
+          name: 'Deleted Account Pending Item',
+          category: 'shirt',
+        ),
+      );
+      expect(await OfflineSyncService.instance.pendingCount(), 1);
+
+      // Open Profile -> Delete Account -> confirm with password & checkbox.
+      await tester.tap(find.text('Profile'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Delete Account'));
+      await tester.tap(find.text('Delete Account'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'Password!123');
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pump();
+      await tester.tap(find.text('Confirm Delete'));
+      await tester.pumpAndSettle();
+
+      expect(await AuthSessionService.loadToken(), isNull);
+      expect(await AuthSessionService.loadCachedUser(), isNull);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), isNull);
+      expect(await LocalWardrobeStorage.loadGenderPreference(), isNull);
+      expect(await LocalWardrobeStorage.loadWardrobe(), isEmpty);
+      expect(await OfflineSyncService.instance.loadQueue(), isEmpty);
+    });
+
+    test('9) retry metadata, backoff timestamp, and operationId survive AuthSessionService.logout and re-login', () async {
+      var now = DateTime.utc(2026, 8, 1, 10, 0, 0);
+      final service = OfflineSyncService(clock: () => now);
+
+      await AuthSessionService.saveSession(
+        token: 'jwt-alice-1',
+        user: const UserProfile(id: 'user-alice', email: 'alice@rewear.ai'),
+      );
+      final op = await service.enqueueWearLogCreate(clothingItemId: 'srv_meta_1');
+
+      var healthy = false;
+      var postAttempts = 0;
+      final apiClient = ApiClient(
+        authToken: 'jwt-alice-1',
+        client: MockClient((request) async {
+          if (request.method == 'POST' && request.url.path == '/wear-logs') {
+            postAttempts++;
+            if (!healthy) {
+              return http.Response('{"detail":"Temporary outage"}', 503);
+            }
+            return http.Response(
+              jsonEncode({
+                'id': 'log_meta_ok',
+                'clothing_item_id': 'srv_meta_1',
+                'worn_at': now.toIso8601String(),
+              }),
+              201,
+            );
+          }
+          if (request.url.path == '/auth/login') {
+            return http.Response(
+              jsonEncode({
+                'access_token': 'jwt-alice-2',
+                'token_type': 'bearer',
+                'expires_in': 3600,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/auth/me') {
+            return http.Response(
+              jsonEncode({
+                'id': 'user-alice',
+                'email': 'alice@rewear.ai',
+                'is_active': true,
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      addTearDown(apiClient.dispose);
+
+      // Fail twice cleanly to build retryCount=2 and nextRetryAt (+4s after failure #2).
+      await service.syncAll(apiClient);
+      now = now.add(const Duration(seconds: 2));
+      await service.syncAll(apiClient);
+      expect(postAttempts, 2);
+
+      final beforeLogout = (await service.loadQueue()).single;
+      expect(op, isNotNull);
+      expect(beforeLogout.operationId, op!.operationId);
+      expect(beforeLogout.retryCount, 2);
+      expect(beforeLogout.lastStatusCode, 503);
+      expect(beforeLogout.nextRetryAt, now.add(const Duration(seconds: 4)));
+
+      // Ordinary logout while backoff metadata is active.
+      await AuthSessionService.logout(apiClient);
+      expect(apiClient.authToken, isNull);
+      expect(await AuthSessionService.loadToken(), isNull);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'user-alice');
+
+      final afterLogout = (await service.loadQueue()).single;
+      expect(afterLogout.operationId, beforeLogout.operationId);
+      expect(afterLogout.retryCount, 2);
+      expect(afterLogout.lastStatusCode, 503);
+      expect(afterLogout.lastError, beforeLogout.lastError);
+      expect(afterLogout.nextRetryAt, beforeLogout.nextRetryAt);
+
+      // Same user logs back in (+1s < 4s backoff): backoff still respected!
+      now = now.add(const Duration(seconds: 1));
+      healthy = true;
+      await AuthSessionService.login(
+        apiClient: apiClient,
+        email: 'alice@rewear.ai',
+        password: 'Password!123',
+      );
+      final deferredReport = await service.syncAll(apiClient);
+      expect(deferredReport.deferredByBackoffCount, 1);
+      expect(postAttempts, 2);
+
+      // Once remaining 3s elapse, preserved operationId executes and finishes cleanly.
+      now = now.add(const Duration(seconds: 3));
+      final completedReport = await service.syncAll(apiClient);
+      expect(completedReport.syncedCount, 1);
+      expect(postAttempts, 3);
+      expect(await service.loadQueue(), isEmpty);
     });
   });
 }

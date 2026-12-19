@@ -53,7 +53,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, client: mockHttp);
+      final api = ApiClient(client: mockHttp);
       addTearDown(api.dispose);
 
       final user = await AuthSessionService.login(
@@ -73,7 +73,7 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString(AuthSessionService.tokenKey), isNull);
 
-      final restoredApi = ApiClient(useMock: false, client: mockHttp);
+      final restoredApi = ApiClient(client: mockHttp);
       addTearDown(restoredApi.dispose);
       final restoredUser = await AuthSessionService.restoreSession(restoredApi);
       expect(restoredUser?.email, 'aria@rewear.ai');
@@ -114,7 +114,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, client: mockHttp);
+      final api = ApiClient(client: mockHttp);
       addTearDown(api.dispose);
 
       final restored = await AuthSessionService.restoreSession(api);
@@ -179,7 +179,7 @@ void main() {
         );
       });
 
-      final api = ApiClient(useMock: false, client: mockHttp);
+      final api = ApiClient(client: mockHttp);
       addTearDown(api.dispose);
 
       final restored = await AuthSessionService.restoreSession(api);
@@ -229,7 +229,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, client: mockHttp);
+      final api = ApiClient(client: mockHttp);
       addTearDown(api.dispose);
 
       UserProfile? returnedUser;
@@ -327,7 +327,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'jwt_del_1',
         client: mockHttp,
       );
@@ -419,7 +418,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'jwt_prof',
         client: mockHttp,
       );
@@ -539,6 +537,80 @@ void main() {
       expect(await AuthSessionService.loadToken(), isNull);
       const secureStorage = FlutterSecureStorage();
       expect(await secureStorage.read(key: AuthSessionService.tokenKey), isNull);
+    });
+
+    test('deleteAccount clears gender preference, local state, private image cache, and token', () async {
+      SharedPreferences.setMockInitialValues({
+        LocalWardrobeStorage.wardrobeKey: jsonEncode([
+          {'id': 'item-1', 'name': 'Shirt', 'category': 'shirt'},
+        ]),
+        LocalWardrobeStorage.genderPreferenceKey: 'female',
+        LocalWardrobeStorage.lastAuthUserIdKey: 'u-del',
+        LocalWardrobeStorage.offlineSyncQueueKey: jsonEncode([
+          {
+            'operation_id': 'op_1',
+            'entity_type': 'wearLog',
+            'action': 'create',
+            'local_id': 'wl_1',
+            'payload': {'clothing_item_id': 'item-1'},
+            'created_at': DateTime.now().toUtc().toIso8601String(),
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+        ]),
+      });
+
+      await AuthSessionService.saveSession(
+        token: 'jwt_del',
+        user: const UserProfile(id: 'u-del', email: 'del@rewear.ai'),
+      );
+      PrivateImageCache.instance.put(
+        'del::item-1::ref',
+        'item-1',
+        Uint8List.fromList([1, 2, 3, 4]),
+      );
+      expect(PrivateImageCache.instance.get('del::item-1::ref'), isNotNull);
+
+      final mockHttp = MockClient((request) async {
+        if (request.method == 'DELETE' && request.url.path == '/auth/me') {
+          return http.Response('', 204);
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(authToken: 'jwt_del', client: mockHttp);
+      addTearDown(api.dispose);
+
+      // clearSession (session expiry) preserves gender pref, queue, and lastAuthUserId
+      await AuthSessionService.clearSession();
+      expect(await LocalWardrobeStorage.loadGenderPreference(), isNotNull);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), 'u-del');
+
+      // Re-save session & cache image, then permanently delete account
+      await AuthSessionService.saveSession(
+        token: 'jwt_del',
+        user: const UserProfile(id: 'u-del', email: 'del@rewear.ai'),
+      );
+      api.setAuthToken('jwt_del');
+      PrivateImageCache.instance.put(
+        'del::item-1::ref2',
+        'item-1',
+        Uint8List.fromList([5, 6, 7, 8]),
+      );
+
+      await AuthSessionService.deleteAccount(
+        apiClient: api,
+        password: 'CorrectPassword!1',
+      );
+
+      expect(api.authToken, isNull);
+      expect(await AuthSessionService.loadToken(), isNull);
+      expect(await AuthSessionService.loadCachedUser(), isNull);
+      expect(await LocalWardrobeStorage.loadGenderPreference(), isNull);
+      expect(await LocalWardrobeStorage.loadLastAuthenticatedUserId(), isNull);
+      expect(await LocalWardrobeStorage.loadWardrobe(), isEmpty);
+      expect(PrivateImageCache.instance.get('del::item-1::ref2'), isNull);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey(LocalWardrobeStorage.offlineSyncQueueKey), isFalse);
     });
   });
 }

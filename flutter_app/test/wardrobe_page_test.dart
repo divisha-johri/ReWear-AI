@@ -2,12 +2,29 @@ import 'dart:convert';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+// ignore: depend_on_referenced_packages
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 
 import 'package:flutter_app/main.dart';
 import 'package:flutter_app/services/api_client.dart';
+import 'package:flutter_app/widgets/garment_image.dart';
+import 'package:flutter_app/widgets/ui_feedback.dart';
+
+class _TestWardrobePicker extends ImagePickerPlatform {
+  XFile? nextFile;
+
+  @override
+  Future<XFile?> getImageFromSource({
+    required ImageSource source,
+    ImagePickerOptions options = const ImagePickerOptions(),
+  }) async {
+    return nextFile;
+  }
+}
 
 void main() {
   group('WardrobePage search, filters, and attribute review', () {
@@ -228,7 +245,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'wardrobe-tok',
         client: mockHttp,
       );
@@ -278,6 +294,160 @@ void main() {
       await tester.tap(find.text('Analyze Image'));
       await tester.pumpAndSettle();
       expect(sessionExpiredCalled, isTrue);
+    });
+
+    testWidgets('vision preview shows warning/error banners for 400, 415, 503, and network errors and success banner on 200', (tester) async {
+      final pngBytes = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]);
+      final badBytes = Uint8List.fromList(utf8.encode('not-an-image'));
+
+      final prevPicker = ImagePickerPlatform.instance;
+      final fakePicker = _TestWardrobePicker();
+      ImagePickerPlatform.instance = fakePicker;
+      addTearDown(() => ImagePickerPlatform.instance = prevPicker);
+
+      var mode = '200';
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/wardrobe/analyze-preview') {
+          if (mode == 'network') {
+            throw http.ClientException('Connection refused');
+          }
+          if (mode == '400') {
+            return http.Response(
+              jsonEncode({'detail': 'Uploaded image is corrupt'}),
+              400,
+            );
+          }
+          if (mode == '415') {
+            return http.Response(
+              jsonEncode({'detail': 'Unsupported image MIME type'}),
+              415,
+            );
+          }
+          if (mode == '503') {
+            return http.Response(
+              jsonEncode({'detail': 'Vision service disabled'}),
+              503,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'category': 'shirt',
+              'predicted_category': 'shirt',
+              'confidence': 0.91,
+              'is_uncertain': false,
+              'color': 'White',
+              'color_palette_names': ['white'],
+              'dominant_hex_codes': ['#F5F5F5'],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(authToken: 'prev-tok', client: mockHttp);
+      addTearDown(api.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: WardrobePage(
+              clothes: const [],
+              apiClient: api,
+              isAuthenticated: true,
+              onAdd: (_) async {},
+              onDelete: (_) async {},
+              onUpdate: (_, _) async {},
+              onLogWear: (_) async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Add Clothes'));
+      await tester.pumpAndSettle();
+
+      Future<void> triggerPick(XFile file) async {
+        fakePicker.nextFile = file;
+        final previewTarget = find.text('Upload clothing photo').evaluate().isNotEmpty
+            ? find.text('Upload clothing photo')
+            : find.byType(GarmentImage).last;
+        await tester.ensureVisible(previewTarget);
+        await tester.tap(previewTarget);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Choose from Gallery'));
+        await tester.pumpAndSettle();
+      }
+
+      // 1. HTTP 400 -> FeedbackKind.error
+      mode = '400';
+      await triggerPick(XFile.fromData(pngBytes, name: 'corrupt.png'));
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is AppStatusBanner && w.kind == FeedbackKind.error && w.message.contains('corrupt'),
+        ),
+        findsOneWidget,
+      );
+
+      // 2. Non-image 415 -> FeedbackKind.error
+      await triggerPick(XFile.fromData(badBytes, name: 'bad.txt'));
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is AppStatusBanner && w.kind == FeedbackKind.error && w.message.contains('Unsupported image format'),
+        ),
+        findsOneWidget,
+      );
+
+      // 3. Server HTTP 415 -> FeedbackKind.error
+      mode = '415';
+      await triggerPick(XFile.fromData(pngBytes, name: 'sample.png'));
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is AppStatusBanner && w.kind == FeedbackKind.error && w.message.contains('Unsupported image MIME type'),
+        ),
+        findsOneWidget,
+      );
+
+      // 4. HTTP 503 -> FeedbackKind.warning
+      mode = '503';
+      await triggerPick(XFile.fromData(pngBytes, name: 'sample.png'));
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is AppStatusBanner && w.kind == FeedbackKind.warning && w.message.contains('Vision service'),
+        ),
+        findsOneWidget,
+      );
+
+      // 5. Network failure -> FeedbackKind.warning
+      mode = 'network';
+      await triggerPick(XFile.fromData(pngBytes, name: 'sample.png'));
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is AppStatusBanner && w.kind == FeedbackKind.warning && w.message.contains('Network unavailable'),
+        ),
+        findsOneWidget,
+      );
+
+      // 6. HTTP 200 -> FeedbackKind.success
+      mode = '200';
+      await triggerPick(XFile.fromData(pngBytes, name: 'sample.png'));
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is AppStatusBanner && w.kind == FeedbackKind.success && w.message.contains('AI detected'),
+        ),
+        findsOneWidget,
+      );
     });
   });
 }

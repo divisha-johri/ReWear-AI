@@ -60,7 +60,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
       );
@@ -162,7 +161,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -260,11 +258,22 @@ void main() {
             200,
           );
         }
+        if (request.method == 'GET' && request.url.path == '/recommendations') {
+          return http.Response(
+            jsonEncode({'total': 0, 'skip': 0, 'limit': 20, 'items': []}),
+            200,
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/purchase-checks') {
+          return http.Response(
+            jsonEncode({'detail': 'Image file is required'}),
+            422,
+          );
+        }
         return http.Response('{"detail": "Not Found"}', 404);
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -291,26 +300,15 @@ void main() {
       final util = await api.getWardrobeUtilization();
       expect(util.utilizationPercentage, 70.0);
 
-      // Pending ML routes return [] for unconfigured recommendations and throw 501
-      // for unconfigured checkPurchase unless fallbackOnMissingRoute is true.
+      // Live /recommendations returns [] when backend returns empty list, and
+      // checkPurchase sends real multipart POST /purchase-checks (propagating
+      // validation errors instead of fabricating a mock score).
       final recs = await api.getRecommendations();
       expect(recs, isEmpty);
       await expectLater(
         () => api.checkPurchase(name: 'Test Tee'),
-        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 501)),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 422)),
       );
-      final fallbackCheck = await api.checkPurchase(
-        name: 'Test Tee',
-        fallbackOnMissingRoute: true,
-      );
-      expect(fallbackCheck.verdict, 'Consider Buying');
-
-      // Straightforward runtime switch between live and mock modes.
-      api.setUseMock(true);
-      expect(await api.checkHealth(), isTrue);
-      final check = await api.checkPurchase(name: 'Test Tee');
-      expect(check.verdict, 'Consider Buying');
-      api.setUseMock(false);
     });
 
     test('ApiClient handles timeouts and network exceptions cleanly', () async {
@@ -320,7 +318,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         baseUrl: 'http://127.0.0.1:8000',
         requestTimeout: const Duration(milliseconds: 10),
         client: slowClient,
@@ -346,7 +343,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
       );
@@ -371,7 +367,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
       );
@@ -519,7 +514,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -712,7 +706,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -787,7 +780,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -815,13 +807,44 @@ void main() {
       );
 
       await expectLater(
-        () => api.getRecommendations(fallbackOnMissingRoute: false),
+        () => api.getRecommendations(),
         throwsA(
           isA<ApiException>()
               .having((e) => e.statusCode, 'statusCode', 404)
               .having((e) => e.isNotFound, 'isNotFound', isTrue),
         ),
       );
+
+      // Verify normalized context query parameters on GET /recommendations.
+      Uri? capturedRecUri;
+      final filterMockHttp = MockClient((request) async {
+        capturedRecUri = request.url;
+        return http.Response(
+          jsonEncode({'total': 0, 'skip': 0, 'limit': 20, 'items': []}),
+          200,
+        );
+      });
+      final filterApi = ApiClient(authToken: 'tok', client: filterMockHttp);
+      addTearDown(filterApi.dispose);
+
+      await filterApi.getRecommendationsPage(
+        genderPreference: 'female',
+        occasion: 'Ethnic',
+        weather: 'Cold',
+      );
+      expect(capturedRecUri?.queryParameters['gender_preference'], 'female');
+      expect(capturedRecUri?.queryParameters['occasion'], 'ethnic');
+      expect(capturedRecUri?.queryParameters['weather_condition'], 'cool');
+      expect(capturedRecUri?.queryParameters.containsKey('weather'), isFalse);
+
+      await filterApi.getRecommendationsPage(
+        genderPreference: 'all',
+        occasion: 'All',
+        weather: 'Any weather',
+      );
+      expect(capturedRecUri?.queryParameters.containsKey('gender_preference'), isFalse);
+      expect(capturedRecUri?.queryParameters.containsKey('occasion'), isFalse);
+      expect(capturedRecUri?.queryParameters.containsKey('weather_condition'), isFalse);
     });
 
     test('GET /wardrobe/items/{id}/image sends Authorization header and handles 401/404 errors', () async {
@@ -851,7 +874,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'secret-jwt-token',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -1024,7 +1046,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'pc-jwt',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -1154,7 +1175,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'account-jwt',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -1292,7 +1312,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'vision-jwt',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -1357,7 +1376,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'vision-jwt',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -1496,7 +1514,6 @@ void main() {
       });
 
       final apiMl = ApiClient(
-        useMock: false,
         authToken: 'tok-live',
         baseUrl: 'http://127.0.0.1:8000',
         recommendationsEndpoint: '/recommendations/outfits',
@@ -1591,7 +1608,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         usagePredictionEndpoint: '/usage-predictions',
         client: mockHttp,
@@ -1604,6 +1620,127 @@ void main() {
       expect(prediction.predictedWears, 0);
       expect(prediction.itemForecasts.length, 1);
       expect(prediction.itemForecasts.first.isForecasted, isFalse);
+    });
+
+    test('detectImageMimeAndExtension validates magic bytes and rejects non-image payloads with 415', () {
+      final jpegBytes = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 0x00]);
+      final pngBytes = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00,
+      ]);
+      final webpBytes = Uint8List.fromList([
+        0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+        0x57, 0x45, 0x42, 0x50,
+      ]);
+
+      final (jpegType, jpegExt) = ApiClient.detectImageMimeAndExtension(jpegBytes);
+      expect(jpegType.mimeType, 'image/jpeg');
+      expect(jpegExt, 'jpg');
+
+      final (pngType, pngExt) = ApiClient.detectImageMimeAndExtension(pngBytes);
+      expect(pngType.mimeType, 'image/png');
+      expect(pngExt, 'png');
+
+      final (webpType, webpExt) = ApiClient.detectImageMimeAndExtension(webpBytes);
+      expect(webpType.mimeType, 'image/webp');
+      expect(webpExt, 'webp');
+
+      for (final invalidBytes in <Uint8List>[
+        Uint8List.fromList(utf8.encode('not an image')),
+        Uint8List.fromList(utf8.encode('GIF89a...')),
+        Uint8List.fromList([0xFF, 0xD8]),
+      ]) {
+        expect(
+          () => ApiClient.detectImageMimeAndExtension(invalidBytes),
+          throwsA(
+            isA<ApiException>()
+                .having((e) => e.statusCode, 'statusCode', 415),
+          ),
+        );
+      }
+    });
+
+    test('onUnauthorized fires at most once per 401 and skips login, register, and unauthenticated calls', () async {
+      var unauthorizedCalls = 0;
+      final pngBytes = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01,
+      ]);
+
+      final mockHttp = MockClient((request) async {
+        return http.Response(
+          jsonEncode({'detail': 'Unauthorized'}),
+          401,
+        );
+      });
+
+      final api = ApiClient(
+        authToken: 'stale-jwt',
+        client: mockHttp,
+        onUnauthorized: () => unauthorizedCalls++,
+      );
+      addTearDown(api.dispose);
+
+      // 1) Normal authenticated JSON request -> fires exactly ONCE (not twice).
+      await expectLater(
+        () => api.getWardrobe(),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      expect(unauthorizedCalls, 1);
+
+      // 2) /auth/login & /auth/register never trigger onUnauthorized even with stale token.
+      await expectLater(
+        () => api.login(email: 'a@rewear.ai', password: 'wrong'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      await expectLater(
+        () => api.register(email: 'a@rewear.ai', password: 'password123'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      expect(unauthorizedCalls, 1);
+
+      // 3) Null or whitespace-only token never triggers onUnauthorized.
+      api.setAuthToken(null);
+      await expectLater(
+        () => api.getWardrobe(),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      api.setAuthToken('   ');
+      await expectLater(
+        () => api.getWardrobeItemImage('item-1'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      expect(unauthorizedCalls, 1);
+
+      // 4) Authenticated binary/multipart paths each fire once.
+      api.setAuthToken('valid-jwt');
+      await expectLater(
+        () => api.getWardrobeItemImage('item-1'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      expect(unauthorizedCalls, 2);
+
+      await expectLater(
+        () => api.uploadClothingImage('item-1', pngBytes),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 401)),
+      );
+      expect(unauthorizedCalls, 3);
+
+      // 5) Insufficient-permission 403 does not trigger session expiry, whereas
+      // FastAPI's inactive-account 403 is flagged as unauthorized/inactive.
+      const permissionForbidden = ApiException(
+        statusCode: 403,
+        message: 'Insufficient permissions',
+      );
+      expect(permissionForbidden.isForbidden, isTrue);
+      expect(permissionForbidden.isInactiveAccount, isFalse);
+      expect(permissionForbidden.isUnauthorized, isFalse);
+
+      const inactiveAccountForbidden = ApiException(
+        statusCode: 403,
+        message: 'Inactive user account',
+      );
+      expect(inactiveAccountForbidden.isForbidden, isTrue);
+      expect(inactiveAccountForbidden.isInactiveAccount, isTrue);
+      expect(inactiveAccountForbidden.isUnauthorized, isTrue);
     });
   });
 }

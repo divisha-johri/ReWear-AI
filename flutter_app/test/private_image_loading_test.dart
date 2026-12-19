@@ -89,7 +89,7 @@ void main() {
       // Logout clears the global singleton cache.
       PrivateImageCache.instance.put(key, 'item-1', _valid1x1Png);
       expect(PrivateImageCache.instance.length, 1);
-      final api = ApiClient(useMock: true, authToken: 'tok-a');
+      final api = ApiClient(authToken: 'tok-a');
       addTearDown(api.dispose);
       await AuthSessionService.logout(api);
       expect(PrivateImageCache.instance.length, 0);
@@ -111,7 +111,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'bearer-tok-1',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -184,7 +183,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -236,7 +234,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'expired-tok',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,
@@ -304,7 +301,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'wardrobe-jwt',
         baseUrl: 'http://127.0.0.1:8000',
         client: mockHttp,

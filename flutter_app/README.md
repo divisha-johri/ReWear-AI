@@ -10,15 +10,14 @@ Mobile & desktop client for **ReWear AI**, connected to the FastAPI backend.
 
 ## Backend Configuration
 
-Configure the backend base URL and optional mock mode via `--dart-define`:
+Configure the live FastAPI backend base URL via `--dart-define`:
 
 - Android Emulator: `http://10.0.2.2:8000` (default on Android)
 - Desktop / Chrome: `http://127.0.0.1:8000` (default on non-Android targets)
-- Custom server or mock mode:
+- Custom server URL:
 
 ```bash
 flutter run --dart-define=API_BASE_URL=http://127.0.0.1:8000
-flutter run --dart-define=USE_MOCK_API=true
 ```
 
 ## Authentication & Token Security

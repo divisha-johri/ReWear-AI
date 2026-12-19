@@ -7,6 +7,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+// ignore: depend_on_referenced_packages
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_app/daily_wear_page.dart';
@@ -16,6 +18,19 @@ import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
 import 'package:flutter_app/widgets/garment_image.dart';
+
+class _FixedPickerPlatform extends ImagePickerPlatform {
+  final XFile file;
+  _FixedPickerPlatform(this.file);
+
+  @override
+  Future<XFile?> getImageFromSource({
+    required ImageSource source,
+    ImagePickerOptions options = const ImagePickerOptions(),
+  }) async {
+    return file;
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -48,6 +63,31 @@ void main() {
       final loggedPaths = <String>[];
       final mockHttp = MockClient((request) async {
         loggedPaths.add('${request.method} ${request.url.path}');
+        if (request.method == 'GET' && request.url.path == '/wardrobe/items') {
+          return http.Response(
+            jsonEncode({
+              'total': 1,
+              'skip': 0,
+              'limit': 100,
+              'items': [
+                {
+                  'id': 'uuid-item-1',
+                  'name': 'Oxford Shirt',
+                  'category': 'shirt',
+                  'price': 1200,
+                  'wear_count': 2,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.method == 'GET' && request.url.path == '/wear-logs') {
+          return http.Response(
+            jsonEncode({'total': 0, 'skip': 0, 'limit': 200, 'items': []}),
+            200,
+          );
+        }
         return http.Response(
           jsonEncode({
             'id': 'log-1',
@@ -59,7 +99,7 @@ void main() {
         );
       });
 
-      final api = ApiClient(useMock: false, authToken: 'tok', client: mockHttp);
+      final api = ApiClient(authToken: 'tok', client: mockHttp);
       addTearDown(api.dispose);
 
       await tester.pumpWidget(
@@ -77,8 +117,15 @@ void main() {
       expect(find.text('Logged ✓'), findsOneWidget);
       expect(find.text('Logs (7 Days)'), findsOneWidget);
       expect(find.text('Daily Wear History'), findsOneWidget);
-      expect(loggedPaths, ['POST /wear-logs']);
-      expect(await LocalWardrobeStorage.loadReusedItemsCount(), 1);
+      expect(
+        loggedPaths,
+        containsAllInOrder([
+          'GET /wardrobe/items',
+          'GET /wear-logs',
+          'POST /wear-logs',
+        ]),
+      );
+      expect(await LocalWardrobeStorage.loadReusedItemsCount(), 3);
     });
   });
 
@@ -112,7 +159,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, authToken: 'tok', client: mockHttp);
+      final api = ApiClient(authToken: 'tok', client: mockHttp);
       addTearDown(api.dispose);
 
       String? loggedOccasion;
@@ -211,7 +258,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         purchaseCheckEndpoint: '/purchase-checks',
         client: mockHttp,
@@ -337,6 +383,10 @@ void main() {
         scrollable: scrollable,
       );
       expect(find.text('30-Day Usage Forecast'), findsOneWidget);
+      expect(
+        find.textContaining('Sign in to generate ML or baseline'),
+        findsOneWidget,
+      );
 
       await tester.scrollUntilVisible(
         find.textContaining('1 items • 3 wears'),
@@ -450,7 +500,7 @@ void main() {
       expect(find.textContaining('CPW'), findsNothing);
     });
 
-    testWidgets('DiscoverPage calls POST /recommendations/outfits and renders AI Smart Rewear cards', (tester) async {
+    testWidgets('DiscoverPage uses GET /recommendations on passive open and filters without POSTing', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -462,34 +512,31 @@ void main() {
         }
         if (request.method == 'GET' && request.url.path == '/recommendations') {
           return http.Response(
-            jsonEncode({'total': 0, 'skip': 0, 'limit': 20, 'items': []}),
-            200,
-          );
-        }
-        if (request.method == 'POST' && request.url.path == '/recommendations/outfits') {
-          return http.Response(
             jsonEncode({
-              'status': 'ok',
-              'generated_count': 1,
-              'recommendations': [
+              'total': 1,
+              'skip': 0,
+              'limit': 20,
+              'items': [
                 {
                   'id': 'rec-ai-1',
                   'title': 'Casual Outfit #1',
                   'rationale': 'ML matched cotton tee and chinos for casual wear.',
                   'confidence_score': 0.91,
                   'suggested_item_ids': ['uuid-top-1', 'uuid-bottom-1'],
-                  'context': {'occasion': 'casual'},
+                  'context': {'occasion': 'casual', 'gender_preference': 'male'},
                 },
               ],
             }),
             200,
           );
         }
+        if (request.method == 'POST' && request.url.path == '/recommendations/outfits') {
+          fail('Passive Discover open/filtering must not POST /recommendations/outfits');
+        }
         return http.Response('{}', 404);
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         recommendationsEndpoint: '/recommendations/outfits',
         client: mockHttp,
@@ -524,14 +571,33 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(calls, contains('POST /recommendations/outfits'));
+      expect(calls, contains('GET /recommendations'));
+      expect(calls, isNot(contains('POST /recommendations/outfits')));
       expect(find.text('Top 3 Outfit Recommendations'), findsOneWidget);
-      expect(find.text('Casual Outfit #1'), findsOneWidget);
+      expect(find.text('Casual Outfit #1'), findsWidgets);
       expect(find.text('91% Match'), findsOneWidget);
       expect(
         find.text('ML matched cotton tee and chinos for casual wear.'),
-        findsOneWidget,
+        findsWidgets,
       );
+
+      // Passive occasion, weather, and All Styles filter taps must not POST.
+      final workChip = find.widgetWithText(ChoiceChip, 'Work');
+      await tester.ensureVisible(workChip);
+      await tester.tap(workChip);
+      await tester.pumpAndSettle();
+
+      final coldChip = find.widgetWithText(ChoiceChip, 'Cold');
+      await tester.ensureVisible(coldChip);
+      await tester.tap(coldChip);
+      await tester.pumpAndSettle();
+
+      final allStylesChip = find.widgetWithText(ChoiceChip, 'All Styles');
+      await tester.ensureVisible(allStylesChip);
+      await tester.tap(allStylesChip);
+      await tester.pumpAndSettle();
+
+      expect(calls, isNot(contains('POST /recommendations/outfits')));
     });
 
     testWidgets('GarmentImage loads private local:// wardrobe image with Bearer auth', (tester) async {
@@ -556,7 +622,6 @@ void main() {
       });
 
       final imageApi = ApiClient(
-        useMock: false,
         authToken: 'secret-jwt',
         client: imageMockHttp,
       );
@@ -586,6 +651,7 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
       final calls = <String>[];
+      Map<String, dynamic>? capturedGenerateBody;
       final mockHttp = MockClient((request) async {
         calls.add('${request.method} ${request.url.path}');
         if (request.method == 'GET' && request.url.path == '/outfits') {
@@ -604,6 +670,7 @@ void main() {
         }
         if (request.method == 'POST' &&
             request.url.path == '/recommendations/outfits') {
+          capturedGenerateBody = jsonDecode(request.body) as Map<String, dynamic>;
           return http.Response(
             jsonEncode({
               'status': 'ok',
@@ -614,9 +681,9 @@ void main() {
                   'id': 'rec-live-1',
                   'user_id': 'u-1',
                   'recommendation_type': 'outfit',
-                  'title': 'Casual Outfit #1',
-                  'rationale': 'Matched Crisp Shirt and Dark Jeans for casual wear.',
-                  'context': {'occasion': 'casual'},
+                  'title': 'Work Outfit #1',
+                  'rationale': 'Matched Crisp Shirt and Dark Jeans for work wear.',
+                  'context': {'occasion': 'work'},
                   'suggested_item_ids': ['uuid-top-1', 'uuid-bottom-1'],
                   'confidence_score': 0.89,
                   'status': 'pending',
@@ -633,8 +700,8 @@ void main() {
             jsonEncode({
               'id': 'saved-outfit-99',
               'user_id': 'u-1',
-              'name': 'Casual Outfit #1',
-              'occasion': 'casual',
+              'name': 'Work Outfit #1',
+              'occasion': 'work',
               'is_favorite': false,
               'items': [
                 {'id': 'oi-1', 'clothing_item_id': 'uuid-top-1', 'sort_order': 0},
@@ -646,14 +713,14 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, authToken: 'tok', client: mockHttp);
+      final api = ApiClient(authToken: 'tok', client: mockHttp);
       addTearDown(api.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: DiscoverPage(
-              genderPreference: StyleGenderPreference.preferNotToSay,
+              genderPreference: StyleGenderPreference.male,
               clothes: const [
                 {
                   'id': 'uuid-top-1',
@@ -677,13 +744,34 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Passive open must not POST even when recommendations list is empty.
+      expect(calls, isNot(contains('POST /recommendations/outfits')));
+
+      final workChip = find.widgetWithText(ChoiceChip, 'Work');
+      await tester.ensureVisible(workChip);
+      await tester.tap(workChip);
+      await tester.pumpAndSettle();
+
+      final coldChip = find.widgetWithText(ChoiceChip, 'Cold');
+      await tester.ensureVisible(coldChip);
+      await tester.tap(coldChip);
+      await tester.pumpAndSettle();
+
+      expect(calls, isNot(contains('POST /recommendations/outfits')));
+
       expect(find.text('AI Outfit Recommendations'), findsOneWidget);
-      final generateBtn = find.text('Generate AI Looks');
+      final generateBtn = find.text('Generate AI Looks').last;
       await tester.ensureVisible(generateBtn);
       await tester.tap(generateBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Casual Outfit #1'), findsOneWidget);
+      expect(capturedGenerateBody?['occasion'], 'work');
+      expect(capturedGenerateBody?['weather_condition'], 'cool');
+      expect(capturedGenerateBody?['season'], 'winter');
+      expect(capturedGenerateBody?['gender_preference'], 'male');
+      expect(capturedGenerateBody?['top_k'], 3);
+
+      expect(find.text('Work Outfit #1'), findsOneWidget);
       expect(find.text('89%'), findsOneWidget);
 
       await tester.ensureVisible(find.text('Save Outfit'));
@@ -691,12 +779,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Saved'), findsOneWidget);
-      expect(calls, [
-        'GET /outfits',
-        'GET /recommendations',
-        'POST /recommendations/outfits',
-        'POST /recommendations/rec-live-1/save-outfit',
-      ]);
+      expect(calls.where((c) => c == 'POST /recommendations/outfits').length, 1);
+      expect(calls.last, 'POST /recommendations/rec-live-1/save-outfit');
     });
 
     testWidgets('SustainabilityDashboardPage handles paginated predictions and 503 errors without mock fallback', (tester) async {
@@ -736,7 +820,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, authToken: 'tok', client: mockHttp);
+      final api = ApiClient(authToken: 'tok', client: mockHttp);
       addTearDown(api.dispose);
 
       await tester.pumpWidget(
@@ -842,7 +926,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      final api = ApiClient(useMock: false, authToken: 'pc-tok', client: mockHttp);
+      final api = ApiClient(authToken: 'pc-tok', client: mockHttp);
       addTearDown(api.dispose);
 
       await tester.pumpWidget(
@@ -870,12 +954,38 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Canvas Tote'), findsNothing);
 
-      // Submitting when live backend returns 503 surfaces real error instead of mock fallback.
+      // Submitting without a photo shows validation message and makes no POST call.
       await tester.enterText(
         find.widgetWithText(TextField, 'Item name (optional)'),
         'Denim Overshirt',
       );
       final analyseBtn = find.text('Analyse Purchase');
+      await tester.ensureVisible(analyseBtn);
+      await tester.tap(analyseBtn);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Upload a garment photo before running a purchase check.'),
+        findsWidgets,
+      );
+      expect(calls.where((c) => c == 'POST /purchase-checks'), isEmpty);
+
+      // Dismiss validation SnackBar cleanly before picking a photo.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final prevPicker = ImagePickerPlatform.instance;
+      ImagePickerPlatform.instance = _FixedPickerPlatform(
+        XFile.fromData(Uint8List.fromList(valid1x1Png), name: 'overshirt.png'),
+      );
+      addTearDown(() => ImagePickerPlatform.instance = prevPicker);
+
+      await tester.ensureVisible(find.text('Upload purchase photo'));
+      await tester.tap(find.text('Upload purchase photo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose from Gallery'));
+      await tester.pumpAndSettle();
+
+      // Submitting when live backend returns 503 surfaces real error instead of mock fallback.
       await tester.ensureVisible(analyseBtn);
       await tester.tap(analyseBtn);
       await tester.pumpAndSettle();

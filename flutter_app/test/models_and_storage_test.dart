@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_app/core/wardrobe_constants.dart';
@@ -86,9 +88,67 @@ void main() {
     });
   });
 
-  group('ApiClient mock mode', () {
-    test('getWardrobe and getUsagePrediction return populated values', () async {
-      final client = ApiClient(useMock: true);
+  group('ApiClient live payload parsing', () {
+    test('getWardrobe and getUsagePrediction parse live API responses', () async {
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/wardrobe/items') {
+          return http.Response(
+            jsonEncode({
+              'items': [
+                {
+                  'id': 'item-1',
+                  'name': 'White Shirt',
+                  'category': 'shirt',
+                  'wear_count': 5,
+                  'purchase_price': 799,
+                },
+                {
+                  'id': 'item-2',
+                  'name': 'Blue Jeans',
+                  'category': 'jeans',
+                  'wear_count': 8,
+                  'purchase_price': 1299,
+                },
+                {
+                  'id': 'item-3',
+                  'name': 'Black Dress',
+                  'category': 'dress',
+                  'wear_count': 3,
+                  'purchase_price': 1599,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/usage-predictions') {
+          return http.Response(
+            jsonEncode({
+              'total': 1,
+              'skip': 0,
+              'limit': 100,
+              'items': [
+                {
+                  'id': 'pred-1',
+                  'status': 'ready',
+                  'current_cost_per_wear': 160,
+                  'predicted_cost_per_wear_30_days': 120,
+                  'total_wears': 5,
+                  'predicted_wears': 7,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final client = ApiClient(
+        authToken: 'tok',
+        baseUrl: 'http://127.0.0.1:8000',
+        client: mockHttp,
+      );
       addTearDown(client.dispose);
 
       final wardrobe = await client.getWardrobe();

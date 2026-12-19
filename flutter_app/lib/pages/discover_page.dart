@@ -32,6 +32,7 @@ class DiscoverPage extends StatefulWidget {
       onGenderSelected;
   final String? userName;
   final VoidCallback? onLookbookWearLogged;
+  final Future<void> Function()? onSessionExpired;
 
   const DiscoverPage({
     super.key,
@@ -43,6 +44,7 @@ class DiscoverPage extends StatefulWidget {
     this.onGenderSelected,
     this.userName,
     this.onLookbookWearLogged,
+    this.onSessionExpired,
   });
 
   @override
@@ -61,6 +63,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   List<CuratedOutfitLook> _topRecommendations = [];
   bool _loadingRecommendations = false;
   bool _usedBackendApi = false;
+  String? _topRecommendationsError;
 
   List<OutfitRecommendation> _remoteRecommendations = [];
   bool _loadingRemoteRecommendations = false;
@@ -190,7 +193,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (pref == null) return;
 
     if (mounted) {
-      setState(() => _loadingRecommendations = true);
+      setState(() {
+        _loadingRecommendations = true;
+        _topRecommendationsError = null;
+      });
     }
 
     final result = await OutfitRecommendationService.fetchTopRecommendations(
@@ -202,12 +208,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
       wardrobe: widget.clothes,
       apiClient: widget.apiClient,
       isAuthenticated: widget.isAuthenticated,
+      onSessionExpired: widget.onSessionExpired,
     );
 
     if (!mounted) return;
     setState(() {
       _topRecommendations = result.topLooks;
       _usedBackendApi = result.usedBackendApi;
+      _topRecommendationsError = result.errorMessage;
       _loadingRecommendations = false;
     });
   }
@@ -229,7 +237,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
       if (widget.isAuthenticated && widget.apiClient != null) {
         try {
-          await OfflineSyncService.instance.syncAll(widget.apiClient!);
+          await OfflineSyncService.instance.syncAll(
+            widget.apiClient!,
+            onUnauthorized: widget.onSessionExpired,
+          );
           planned = await LocalWardrobeStorage.loadPlannedOutfits();
           final remoteOutfits = await widget.apiClient!.getOutfits();
           _favouriteBackendIds.clear();
@@ -246,6 +257,12 @@ class _DiscoverPageState extends State<DiscoverPage> {
             planned,
           );
           await LocalWardrobeStorage.savePlannedOutfits(planned);
+        } on ApiException catch (e) {
+          if (e.isUnauthorized) {
+            await widget.onSessionExpired?.call();
+          } else {
+            debugPrint('Remote outfits load failed, using local cache: $e');
+          }
         } catch (e) {
           debugPrint('Remote outfits load failed, using local cache: $e');
         }
@@ -287,6 +304,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
         _loadingRemoteRecommendations = false;
       });
     } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await widget.onSessionExpired?.call();
+      }
       if (!mounted) return;
       setState(() {
         _loadingRemoteRecommendations = false;
@@ -322,9 +342,17 @@ class _DiscoverPageState extends State<DiscoverPage> {
       final occasionParam = selectedOccasion == 'All'
           ? 'casual'
           : selectedOccasion.toLowerCase();
+      final seasonParam = selectedWeather == 'Any weather'
+          ? null
+          : normalizeSeasonForBackend(selectedWeather);
+      final targetStyle = _exploreAllStyles
+          ? StyleGenderPreference.preferNotToSay
+          : (_styleBrowseOverride ?? _effectiveGender);
       final response = await widget.apiClient!.generateOutfitRecommendations(
         occasion: occasionParam,
+        season: seasonParam,
         weatherCondition: weatherParam,
+        genderPreference: targetStyle?.apiValue,
         topK: 3,
       );
       if (!mounted) return;
@@ -341,6 +369,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
       });
 
       if (response.isOk && response.recommendations.isNotEmpty) {
+        await _refreshTopRecommendations();
+        if (!mounted) return;
         AppFeedback.showSuccess(
           context,
           'Generated ${response.generatedCount} AI outfit recommendation(s).',
@@ -352,9 +382,19 @@ class _DiscoverPageState extends State<DiscoverPage> {
               'Add more compatible wardrobe pieces to generate AI outfits.',
         );
       }
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await widget.onSessionExpired?.call();
+      }
+      if (!mounted) return;
+      setState(() {
+        _generatingRecommendations = false;
+        _recommendationsError = e.message;
+      });
+      AppFeedback.showError(context, e.message);
     } catch (e) {
       if (!mounted) return;
-      final message = e is ApiException ? e.message : e.toString();
+      final message = e.toString();
       setState(() {
         _generatingRecommendations = false;
         _recommendationsError = message;
@@ -408,10 +448,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
         }).toList();
       });
       AppFeedback.showSuccess(context, 'Saved "${saved.name}" to Planned Outfits.');
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await widget.onSessionExpired?.call();
+      }
+      if (!mounted) return;
+      AppFeedback.showError(context, e.message);
     } catch (e) {
       if (!mounted) return;
-      final msg = e is ApiException ? e.message : 'Could not save outfit.';
-      AppFeedback.showError(context, msg);
+      AppFeedback.showError(context, 'Could not save outfit.');
     }
   }
 
@@ -424,10 +469,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
         _remoteRecommendations.removeWhere((entry) => entry.id == rec.id);
       });
       AppFeedback.showInfo(context, 'Dismissed recommendation.');
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await widget.onSessionExpired?.call();
+      }
+      if (!mounted) return;
+      AppFeedback.showError(context, e.message);
     } catch (e) {
       if (!mounted) return;
-      final msg = e is ApiException ? e.message : 'Could not dismiss recommendation.';
-      AppFeedback.showError(context, msg);
+      AppFeedback.showError(context, 'Could not dismiss recommendation.');
     }
   }
 
@@ -498,6 +548,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
               );
             }
           } catch (e) {
+            if (e is ApiException && e.isUnauthorized) {
+              await widget.onSessionExpired?.call();
+            }
             if (OfflineSyncService.isTransientFailure(e) ||
                 (e is ApiException && e.isUnauthorized) ||
                 e is! ApiException) {
@@ -524,6 +577,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
               isFavorite: willBeFavourite,
             );
           } catch (e) {
+            if (e is ApiException && e.isUnauthorized) {
+              await widget.onSessionExpired?.call();
+            }
             if (OfflineSyncService.isTransientFailure(e) ||
                 (e is ApiException && e.isUnauthorized) ||
                 e is! ApiException) {
@@ -551,6 +607,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
               );
               _favouriteBackendIds[key] = created.id;
             } catch (e) {
+              if (e is ApiException && e.isUnauthorized) {
+                await widget.onSessionExpired?.call();
+              }
               if (OfflineSyncService.isTransientFailure(e) ||
                   (e is ApiException && e.isUnauthorized) ||
                   e is! ApiException) {
@@ -793,6 +852,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   );
                   savedEntry['id'] = created.id;
                   syncedRemotely = true;
+                } on ApiException catch (e) {
+                  if (e.isUnauthorized) {
+                    await widget.onSessionExpired?.call();
+                  }
+                  debugPrint('Backend outfit create failed, queueing offline: $e');
                 } catch (e) {
                   debugPrint('Backend outfit create failed, queueing offline: $e');
                 }
@@ -853,6 +917,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
         await widget.apiClient!.deleteOutfit(id);
       } catch (e) {
         debugPrint('Backend outfit delete failed, queueing offline: $e');
+        if (e is ApiException && e.isUnauthorized) {
+          await widget.onSessionExpired?.call();
+        }
         if (OfflineSyncService.isTransientFailure(e) ||
             (e is ApiException && e.isUnauthorized) ||
             (e is ApiException && !e.isNotFound) ||
@@ -1327,10 +1394,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
             const SizedBox(height: 12),
 
             AppStatusBanner(
-              kind: FeedbackKind.info,
-              message: _usedBackendApi
-                  ? 'Showing personalized backend recommendations for ${pref.label} (${selectedOccasion == 'All' ? 'all occasions' : selectedOccasion}, $selectedWeather).'
-                  : 'Curated mock lookbook fallback active (backend AI recommendation route not connected). Showing sample outfits tailored for ${_exploreAllStyles ? 'all styles' : (_styleBrowseOverride ?? pref).editLabel}.',
+              kind: widget.isAuthenticated && _topRecommendationsError != null
+                  ? FeedbackKind.warning
+                  : FeedbackKind.info,
+              message: widget.isAuthenticated
+                  ? (_topRecommendationsError != null
+                      ? 'Could not load backend recommendations: $_topRecommendationsError'
+                      : (_usedBackendApi && _topRecommendations.isNotEmpty
+                          ? 'Showing personalized backend recommendations for ${pref.label} (${selectedOccasion == 'All' ? 'all occasions' : selectedOccasion}, $selectedWeather).'
+                          : 'No saved backend recommendations match ${selectedOccasion == 'All' ? 'all occasions' : selectedOccasion} ($selectedWeather) yet. Tap "Generate AI Looks" below to create new outfits.'))
+                  : 'Offline style guide active for ${_exploreAllStyles ? 'all styles' : (_styleBrowseOverride ?? pref).editLabel}. Sign in to generate and sync backend AI recommendations.',
             ),
             const SizedBox(height: 22),
 
@@ -1343,11 +1416,20 @@ class _DiscoverPageState extends State<DiscoverPage> {
               subtitle:
                   'Ranked for $selectedOccasion • $selectedWeather${widget.clothes.isNotEmpty ? ' • matched with your closet where available' : ''}',
               trailing: EditorialPillBadge(
-                label: _usedBackendApi ? 'Backend API' : 'Mock Lookbook',
-                backgroundColor: _usedBackendApi
-                    ? AppColors.sageSoft
+                label: widget.isAuthenticated
+                    ? (_topRecommendationsError != null
+                        ? 'Sync Error'
+                        : 'Backend API')
+                    : 'Offline Guide',
+                backgroundColor: widget.isAuthenticated
+                    ? (_topRecommendationsError != null
+                        ? AppColors.dangerBg
+                        : AppColors.sageSoft)
                     : AppColors.warmBeige,
-                foregroundColor: AppColors.forestDeep,
+                foregroundColor: widget.isAuthenticated &&
+                        _topRecommendationsError != null
+                    ? AppColors.danger
+                    : AppColors.forestDeep,
               ),
             ),
             const SizedBox(height: 12),
@@ -1358,6 +1440,25 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 child: Center(
                   child: CircularProgressIndicator(color: AppColors.forest),
                 ),
+              )
+            else if (widget.isAuthenticated && _topRecommendationsError != null)
+              AppErrorState(
+                title: 'Recommendations unavailable',
+                message: _topRecommendationsError!,
+                onRetry: _refreshTopRecommendations,
+              )
+            else if (widget.isAuthenticated && _topRecommendations.isEmpty)
+              AppEmptyState(
+                icon: Icons.auto_awesome_outlined,
+                title: 'No matching recommendations yet',
+                message:
+                    'Generate personalized AI outfits for ${selectedOccasion == 'All' ? 'all occasions' : selectedOccasion} ($selectedWeather) from your wardrobe.',
+                actionLabel: _generatingRecommendations
+                    ? 'Generating...'
+                    : 'Generate AI Looks',
+                onAction: _generatingRecommendations
+                    ? null
+                    : _generateRemoteRecommendations,
               )
             else
               ..._topRecommendations.asMap().entries.map((entry) {
@@ -1598,7 +1699,11 @@ class _DiscoverPageState extends State<DiscoverPage> {
                       Navigator.push(
                         context,
                         AppPageRoute<void>(
-                          builder: (context) => const VirtualTryOnPage(),
+                          builder: (context) => VirtualTryOnPage(
+                            apiClient: widget.apiClient,
+                            isAuthenticated: widget.isAuthenticated,
+                            onSessionExpired: widget.onSessionExpired,
+                          ),
                         ),
                       );
                     },
@@ -1682,7 +1787,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
             ],
           ),
           const SizedBox(height: 12),
-          OutfitVisualPreview(look: look),
+          OutfitVisualPreview(
+            look: look,
+            apiClient: widget.apiClient,
+          ),
           const SizedBox(height: 14),
           Text(
             look.title,

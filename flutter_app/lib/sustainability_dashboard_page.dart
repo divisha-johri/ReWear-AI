@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import 'core/wardrobe_constants.dart';
 import 'models/analytics_models.dart';
 import 'models/usage_prediction.dart';
 import 'services/api_client.dart';
@@ -22,11 +23,13 @@ typedef SustainabilityDashboardPage = WardrobeAnalyticsPage;
 class WardrobeAnalyticsPage extends StatefulWidget {
   final ApiClient? apiClient;
   final bool isAuthenticated;
+  final Future<void> Function()? onSessionExpired;
 
   const WardrobeAnalyticsPage({
     super.key,
     this.apiClient,
     this.isAuthenticated = false,
+    this.onSessionExpired,
   });
 
   @override
@@ -44,10 +47,18 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
 
   AnalyticsOverview? _remoteOverview;
   WardrobeUtilization? _remoteUtilization;
+  WardrobeDistribution? _remoteDistribution;
+  WearFrequency? _remoteWearFrequency;
+  UnusedItemsReport? _remoteUnusedItems;
   UsagePrediction? _usagePrediction;
   List<UsagePrediction> _remotePredictions = const [];
   String? _forecastError;
   bool _generatingForecast = false;
+  String _forecastMode = 'ml';
+  final Set<String> _deletingPredictionIds = <String>{};
+
+  bool get _hasLiveApi =>
+      widget.isAuthenticated && widget.apiClient != null;
 
   @override
   void initState() {
@@ -64,69 +75,110 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
 
   Future<void> _loadDashboard({bool showFeedback = false}) async {
     try {
-      final wardrobe = await LocalWardrobeStorage.loadWardrobe();
+      var wardrobe = await LocalWardrobeStorage.loadWardrobe();
       final logs = await LocalWardrobeStorage.loadAllDailyLogs();
 
       AnalyticsOverview? overview;
       WardrobeUtilization? utilization;
+      WardrobeDistribution? distribution;
+      WearFrequency? wearFrequency;
+      UnusedItemsReport? unusedItems;
       UsagePrediction? prediction;
       var remotePredictions = const <UsagePrediction>[];
       String? forecastError;
+      String? analyticsError;
+      var unauthorizedDetected = false;
 
-      final hasLiveApi =
-          widget.isAuthenticated &&
-          widget.apiClient != null &&
-          !widget.apiClient!.useMock;
+      if (_hasLiveApi) {
+        final api = widget.apiClient!;
 
-      if (widget.isAuthenticated && widget.apiClient != null) {
-        try {
-          final analyticsResults = await Future.wait([
-            widget.apiClient!.getAnalyticsOverview(),
-            widget.apiClient!.getWardrobeUtilization(),
-          ]);
-          overview = analyticsResults[0] as AnalyticsOverview;
-          utilization = analyticsResults[1] as WardrobeUtilization;
-        } catch (e) {
-          debugPrint('Remote analytics unavailable, using local data: $e');
+        Future<T?> fetchOptional<T>(
+          Future<T> Function() loader, {
+          void Function(String msg)? onNonAuthError,
+        }) async {
+          try {
+            return await loader();
+          } on ApiException catch (e) {
+            if (e.isUnauthorized) {
+              unauthorizedDetected = true;
+            }
+            onNonAuthError?.call(e.message);
+            return null;
+          } catch (e) {
+            onNonAuthError?.call(e.toString());
+            return null;
+          }
+        }
+
+        String? overviewError;
+        String? utilizationError;
+
+        final results = await Future.wait<dynamic>([
+          fetchOptional<AnalyticsOverview>(
+            api.getAnalyticsOverview,
+            onNonAuthError: (msg) => overviewError = msg,
+          ),
+          fetchOptional<WardrobeUtilization>(
+            api.getWardrobeUtilization,
+            onNonAuthError: (msg) => utilizationError = msg,
+          ),
+          fetchOptional<WardrobeDistribution>(api.getWardrobeDistribution),
+          fetchOptional<WearFrequency>(api.getWearFrequency),
+          fetchOptional<UnusedItemsReport>(() => api.getUnusedItems(limit: 50)),
+          fetchOptional<List<Map<String, dynamic>>>(() async {
+            final remote = await api.getWardrobe(limit: 100);
+            return remote.map((item) => item.toLocalMap()).toList();
+          }),
+        ]);
+
+        overview = results[0] as AnalyticsOverview?;
+        utilization = results[1] as WardrobeUtilization?;
+        distribution = results[2] as WardrobeDistribution?;
+        wearFrequency = results[3] as WearFrequency?;
+        unusedItems = results[4] as UnusedItemsReport?;
+        final remoteWardrobe = results[5] as List<Map<String, dynamic>>?;
+        if (remoteWardrobe != null && remoteWardrobe.isNotEmpty) {
+          wardrobe = remoteWardrobe;
+        }
+
+        if (unauthorizedDetected) {
+          await widget.onSessionExpired?.call();
+          if (!mounted) return;
+          setState(() {
+            _error = 'Your session has expired. Please sign in again.';
+            _isLoading = false;
+          });
+          return;
+        }
+
+        if (overview == null && utilization == null) {
+          analyticsError = overviewError ??
+              utilizationError ??
+              'Could not load analytics from backend.';
         }
 
         try {
-          final (summary, items) =
-              await widget.apiClient!.getUsagePredictionWithItems(
+          final (summary, items) = await api.getUsagePredictionWithItems(
             latestOnly: true,
           );
           prediction = summary;
-          if (!widget.apiClient!.useMock) {
-            remotePredictions = items;
+          remotePredictions = items;
+        } on ApiException catch (e) {
+          if (e.isUnauthorized) {
+            await widget.onSessionExpired?.call();
+            if (!mounted) return;
+            setState(() {
+              _error = e.message;
+              _isLoading = false;
+            });
+            return;
           }
+          forecastError = e.message;
+          debugPrint('Remote usage prediction unavailable: $e');
         } catch (e) {
-          if (hasLiveApi) {
-            forecastError = e is ApiException ? e.message : e.toString();
-          }
+          forecastError = e.toString();
           debugPrint('Remote usage prediction unavailable: $e');
         }
-      } else if (widget.apiClient != null && widget.apiClient!.useMock) {
-        try {
-          prediction = await widget.apiClient!.getUsagePrediction();
-        } catch (_) {
-          // Ignore optional mock forecast error.
-        }
-      }
-
-      if (!hasLiveApi && prediction == null && wardrobe.isNotEmpty) {
-        final lifetimeWears = wardrobe.fold<int>(
-          0,
-          (total, item) =>
-              total + ((item['wearCount'] as num?)?.toInt() ?? 0),
-        );
-        prediction = UsagePrediction(
-          status: lifetimeWears >= 5 ? 'ready' : 'not_enough_data',
-          totalWears: lifetimeWears,
-          predictedWears: lifetimeWears + wardrobe.length,
-          message: lifetimeWears >= 5
-              ? 'Estimated from your recorded local wear history.'
-              : 'Log more wears to unlock forecast',
-        );
       }
 
       if (!mounted) return;
@@ -136,14 +188,17 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
         _dailyLogs = logs;
         _remoteOverview = overview;
         _remoteUtilization = utilization;
+        _remoteDistribution = distribution;
+        _remoteWearFrequency = wearFrequency;
+        _remoteUnusedItems = unusedItems;
         _usagePrediction = prediction;
         _remotePredictions = remotePredictions;
         _forecastError = forecastError;
         _isLoading = false;
-        _error = null;
+        _error = analyticsError;
       });
 
-      if (showFeedback) {
+      if (showFeedback && analyticsError == null) {
         AppFeedback.showSuccess(context, 'Analytics refreshed.');
       }
     } catch (e) {
@@ -163,7 +218,9 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
       _forecastError = null;
     });
     try {
-      final generated = await widget.apiClient!.generateUsagePredictions();
+      final generated = await widget.apiClient!.generateUsagePredictions(
+        mode: _forecastMode,
+      );
       if (!mounted) return;
       setState(() {
         _usagePrediction = generated.toSummaryPrediction();
@@ -173,7 +230,7 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
       if (generated.isOk) {
         AppFeedback.showSuccess(
           context,
-          'Generated ${generated.forecastedCount} usage forecast(s).',
+          'Generated ${generated.forecastedCount} usage forecast(s) ($_forecastMode mode).',
         );
       } else {
         AppFeedback.showInfo(
@@ -181,14 +238,63 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
           generated.detail ?? 'Not enough wear history to forecast yet.',
         );
       }
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await widget.onSessionExpired?.call();
+      }
+      if (!mounted) return;
+      setState(() {
+        _forecastError = e.message;
+        _generatingForecast = false;
+      });
+      AppFeedback.showError(context, e.message);
     } catch (e) {
       if (!mounted) return;
-      final message = e is ApiException ? e.message : e.toString();
+      final message = e.toString();
       setState(() {
         _forecastError = message;
         _generatingForecast = false;
       });
       AppFeedback.showError(context, message);
+    }
+  }
+
+  Future<void> _deletePrediction(UsagePrediction prediction) async {
+    final predId = prediction.id;
+    if (predId == null ||
+        predId.isEmpty ||
+        widget.apiClient == null ||
+        _deletingPredictionIds.contains(predId)) {
+      return;
+    }
+    setState(() {
+      _deletingPredictionIds.add(predId);
+    });
+    try {
+      await widget.apiClient!.deleteUsagePrediction(predId);
+      if (!mounted) return;
+      setState(() {
+        _deletingPredictionIds.remove(predId);
+        _remotePredictions = _remotePredictions
+            .where((entry) => entry.id != predId)
+            .toList();
+      });
+      AppFeedback.showSuccess(context, 'Deleted usage prediction.');
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await widget.onSessionExpired?.call();
+      }
+      if (!mounted) return;
+      setState(() {
+        _deletingPredictionIds.remove(predId);
+      });
+      AppFeedback.showError(context, e.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _deletingPredictionIds.remove(predId);
+      });
+      AppFeedback.showError(context, 'Could not delete usage prediction.');
     }
   }
 
@@ -313,6 +419,34 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
     return wears;
   }
 
+  Map<String, dynamic>? _resolveInsightItem(
+    ItemWearSummary? summary,
+    Map<String, dynamic>? localFallback,
+  ) {
+    if (_remoteOverview == null) {
+      return localFallback;
+    }
+    if (summary == null) return null;
+    final match = _wardrobe.cast<Map<String, dynamic>?>().firstWhere(
+          (w) => w?['id']?.toString() == summary.id,
+          orElse: () => null,
+        );
+    return {
+      ...?match,
+      'id': summary.id,
+      'name': summary.name,
+      'category': summary.category,
+      if (summary.color != null) 'color': summary.color,
+      'wearCount': summary.wearCount,
+    };
+  }
+
+  Map<String, dynamic>? get _resolvedMostWorn =>
+      _resolveInsightItem(_remoteOverview?.mostWornItem, _mostWorn);
+
+  Map<String, dynamic>? get _resolvedLeastWorn =>
+      _resolveInsightItem(_remoteOverview?.leastWornItem, _leastWorn);
+
   @override
   Widget build(BuildContext context) {
     return SafeSplashScope(
@@ -350,16 +484,29 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isWide = constraints.maxWidth >= 680;
+          final totalWearLogs =
+              _remoteOverview?.totalWearLogs ?? _periodWearLogs;
+          final uniqueWornItems =
+              _remoteUtilization?.wornItems ?? _periodUniqueItems.length;
+          final utilizationPercent = _remoteUtilization?.utilizationPercentage ??
+              _utilizationPercentage;
+          final totalClosetItems = _remoteOverview?.totalWardrobeItems ??
+              _remoteUtilization?.totalItems ??
+              _wardrobe.length;
           return ListView(
             padding: const EdgeInsets.all(18),
             children: [
               _buildHeader(),
-              const SizedBox(height: 18),
-              _buildPeriodSelector(),
+              if (!_hasLiveApi) ...[
+                const SizedBox(height: 18),
+                _buildPeriodSelector(),
+              ],
               const SizedBox(height: 18),
               AppSectionHeader(
                 kicker: 'Performance',
-                title: '$_selectedPeriodLabel Overview',
+                title: _remoteOverview != null
+                    ? 'Cloud Wardrobe Overview'
+                    : '$_selectedPeriodLabel Overview',
                 subtitle: _remoteOverview != null
                     ? 'Synced with ReWear Cloud analytics'
                     : 'Computed from your saved local wardrobe & wear history',
@@ -375,23 +522,25 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
                 children: [
                   StatMetricTile(
                     icon: Icons.checkroom_outlined,
-                    value: '$_periodWearLogs',
-                    label: 'Wear Logs',
+                    value: '$totalWearLogs',
+                    label: _remoteOverview != null
+                        ? 'Total Wear Logs'
+                        : 'Wear Logs',
                   ),
                   StatMetricTile(
                     icon: Icons.repeat_rounded,
-                    value: '${_periodUniqueItems.length}',
+                    value: '$uniqueWornItems',
                     label: 'Unique Items Worn',
                     accentSage: true,
                   ),
                   StatMetricTile(
                     icon: Icons.pie_chart_outline,
-                    value: '${_utilizationPercentage.toStringAsFixed(1)}%',
+                    value: '${utilizationPercent.toStringAsFixed(1)}%',
                     label: 'Wardrobe Utilization',
                   ),
                   StatMetricTile(
                     icon: Icons.inventory_2_outlined,
-                    value: '${_wardrobe.length}',
+                    value: '$totalClosetItems',
                     label: 'Total Closet Items',
                     accentSage: true,
                   ),
@@ -401,8 +550,9 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
               AppSectionHeader(
                 kicker: 'Cadence',
                 title: 'Wear Activity',
-                subtitle:
-                    'Clothing items logged each day during $_selectedPeriodLabel.',
+                subtitle: _remoteWearFrequency != null
+                    ? 'Monthly wear logs synced with ReWear Cloud (${_remoteWearFrequency!.totalWears} total)'
+                    : 'Clothing items logged each day during $_selectedPeriodLabel.',
               ),
               const SizedBox(height: 12),
               _buildActivityChart(),
@@ -416,14 +566,14 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
               _buildWardrobeInsight(
                 icon: Icons.trending_up,
                 title: 'Most Worn Item',
-                item: _mostWorn,
+                item: _resolvedMostWorn,
                 emptyMessage: 'No wear history available yet.',
               ),
               const SizedBox(height: 10),
               _buildWardrobeInsight(
                 icon: Icons.hourglass_empty,
                 title: 'Least Worn Item',
-                item: _leastWorn,
+                item: _resolvedLeastWorn,
                 emptyMessage: 'Add clothing to see this insight.',
               ),
               const SizedBox(height: 22),
@@ -434,26 +584,34 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
               ),
               const SizedBox(height: 12),
               _buildRotationInsights(),
-              if (_usagePrediction != null || _forecastError != null) ...[
-                const SizedBox(height: 18),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const AppSectionHeader(
-                      title: '30-Day Usage Forecast',
-                      subtitle: 'Projected wear and cost-per-wear trajectory',
+              const SizedBox(height: 18),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const AppSectionHeader(
+                    title: '30-Day Usage Forecast',
+                    subtitle: 'Projected 30-day wear count from wear history',
+                  ),
+                  const SizedBox(height: 8),
+                  if (!_hasLiveApi)
+                    const AppStatusBanner(
+                      kind: FeedbackKind.info,
+                      message:
+                          'Sign in to generate ML or baseline 30-day wear forecasts from your backend wear history.',
+                    )
+                  else if (_forecastError != null && _usagePrediction == null)
+                    AppStatusBanner(
+                      kind: FeedbackKind.warning,
+                      message: _forecastError!,
+                    )
+                  else if (_usagePrediction != null)
+                    _buildForecastCard(_usagePrediction!)
+                  else
+                    _emptyCard(
+                      'Generate a 30-day forecast to inspect projected wears.',
                     ),
-                    const SizedBox(height: 8),
-                    if (_forecastError != null && _usagePrediction == null)
-                      AppStatusBanner(
-                        kind: FeedbackKind.warning,
-                        message: _forecastError!,
-                      )
-                    else if (_usagePrediction != null)
-                      _buildForecastCard(_usagePrediction!),
-                  ],
-                ),
-              ],
+                ],
+              ),
               const SizedBox(height: 22),
               const AppSectionHeader(
                 kicker: 'Closet Mix',
@@ -589,6 +747,80 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
   }
 
   Widget _buildActivityChart() {
+    if (_remoteWearFrequency != null &&
+        _remoteWearFrequency!.months.isNotEmpty) {
+      final months = _remoteWearFrequency!.months;
+      final maxValue = months.fold<int>(
+        0,
+        (maximum, m) => m.wearCount > maximum ? m.wearCount : maximum,
+      );
+      if (maxValue == 0) {
+        return const AppEmptyState(
+          icon: Icons.bar_chart_rounded,
+          title: 'No wear activity recorded yet.',
+          message: 'Log items in Daily Wear or Discover to see your chart grow.',
+        );
+      }
+      return EditorialCard(
+        padding: const EdgeInsets.all(16),
+        child: SizedBox(
+          height: 195,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: List.generate(months.length, (index) {
+              final bucket = months[index];
+              final value = bucket.wearCount;
+              final barHeight = value == 0 ? 4.0 : 115.0 * value / maxValue;
+              final isLatest = index == months.length - 1;
+              return Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      Text(
+                        '$value',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight:
+                              isLatest ? FontWeight.w700 : FontWeight.w500,
+                          color: value > 0
+                              ? AppColors.forestDeep
+                              : AppColors.mutedText,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Container(
+                        height: barHeight,
+                        decoration: BoxDecoration(
+                          color: value == 0
+                              ? AppColors.warmBeige
+                              : (isLatest ? AppColors.forest : AppColors.sage),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                      ),
+                      const SizedBox(height: 7),
+                      Text(
+                        bucket.period.isNotEmpty
+                            ? bucket.period
+                            : '${bucket.month}/${bucket.year}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 9,
+                          color: AppColors.mutedText,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+          ),
+        ),
+      );
+    }
+
     final values = _chartValues;
     final maxValue = values.fold<int>(
       0,
@@ -676,6 +908,8 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
         children: [
           if (item != null)
             GarmentImage(
+              itemId: item['id']?.toString(),
+              apiClient: widget.apiClient,
               imageBase64: item['imageBase64']?.toString() ?? '',
               imageUrl: item['imageUrl']?.toString() ??
                   item['image_url']?.toString() ??
@@ -725,6 +959,65 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
   }
 
   Widget _buildCategoryBreakdown() {
+    final remoteBuckets = _remoteDistribution?.byCategory;
+    if (remoteBuckets != null && remoteBuckets.isNotEmpty) {
+      final totalRemote = _remoteDistribution!.totalItems > 0
+          ? _remoteDistribution!.totalItems
+          : remoteBuckets.fold<int>(0, (sum, b) => sum + b.count);
+      return EditorialCard(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          children: remoteBuckets.map((bucket) {
+            final percentage =
+                totalRemote == 0 ? 0.0 : bucket.count / totalRemote;
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 15),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          categoryDisplayLabel(bucket.label),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.charcoal,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${bucket.count} items',
+                        style: const TextStyle(
+                          color: AppColors.mutedText,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: LinearProgressIndicator(
+                      value: percentage,
+                      minHeight: 8,
+                      backgroundColor: AppColors.warmBeige,
+                      color: AppColors.forest,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }).toList(),
+        ),
+      );
+    }
+
     final counts = _categoryCounts;
     final wears = _categoryWearCounts;
 
@@ -878,18 +1171,25 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
               ),
             ),
             const SizedBox(height: 6),
-            ..._remotePredictions.take(3).map((itemPred) {
+            ..._remotePredictions.map((itemPred) {
               final itemName = itemPred.clothingItem?.name ?? 'Wardrobe Item';
               final tier = itemPred.utilizationTier;
+              final modeTag = itemPred.mode;
+              final predId = itemPred.id;
+              final isDeleting =
+                  predId != null && _deletingPredictionIds.contains(predId);
+              final labelParts = [
+                itemName,
+                if (tier != null && tier.isNotEmpty) tier,
+                if (modeTag != null && modeTag.isNotEmpty) modeTag.toUpperCase(),
+              ];
               return Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Row(
                   children: [
                     Expanded(
                       child: Text(
-                        tier != null && tier.isNotEmpty
-                            ? '$itemName • $tier'
-                            : itemName,
+                        labelParts.join(' • '),
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontSize: 12,
@@ -905,28 +1205,124 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
                         color: AppColors.deepForest,
                       ),
                     ),
+                    if (widget.isAuthenticated &&
+                        widget.apiClient != null &&
+                        predId != null &&
+                        predId.isNotEmpty)
+                      IconButton(
+                        onPressed: isDeleting
+                            ? null
+                            : () => _deletePrediction(itemPred),
+                        icon: isDeleting
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.8,
+                                  color: AppColors.danger,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.delete_outline,
+                                size: 17,
+                                color: AppColors.danger,
+                              ),
+                        tooltip: 'Delete prediction',
+                        visualDensity: VisualDensity.compact,
+                      ),
+                  ],
+                ),
+              );
+            }),
+          ],
+          if (prediction.itemForecasts
+              .any((f) => !f.isForecasted)) ...[
+            const Divider(),
+            Text(
+              'Items needing more wear logs',
+              style: const TextStyle(
+                color: AppColors.deepForest,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            ...prediction.itemForecasts
+                .where((f) => !f.isForecasted)
+                .map((item) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        item.itemName,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.mutedText,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '${item.currentWearCount} logged • Needs more wears',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.warning,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ],
                 ),
               );
             }),
           ],
           if (widget.isAuthenticated && widget.apiClient != null) ...[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: _generatingForecast ? null : _generateRemoteForecast,
-                icon: _generatingForecast
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: AppColors.deepForest,
-                        ),
-                      )
-                    : const Icon(Icons.auto_graph, size: 17),
-                label: const Text('Refresh Forecast'),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('ML'),
+                        selected: _forecastMode == 'ml',
+                        onSelected: _generatingForecast
+                            ? null
+                            : (_) => setState(() => _forecastMode = 'ml'),
+                      ),
+                      ChoiceChip(
+                        label: const Text('Baseline'),
+                        selected: _forecastMode == 'baseline',
+                        onSelected: _generatingForecast
+                            ? null
+                            : (_) => setState(() => _forecastMode = 'baseline'),
+                      ),
+                    ],
+                  ),
+                  TextButton.icon(
+                    onPressed:
+                        _generatingForecast ? null : _generateRemoteForecast,
+                    icon: _generatingForecast
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: AppColors.deepForest,
+                            ),
+                          )
+                        : const Icon(Icons.auto_graph, size: 17),
+                    label: const Text('Refresh Forecast'),
+                  ),
+                ],
               ),
             ),
           ],
@@ -968,59 +1364,91 @@ class _WardrobeAnalyticsPageState extends State<WardrobeAnalyticsPage> {
   }
 
   Widget _buildRotationInsights() {
-    if (_wardrobe.isEmpty) {
+    final totalItems = _remoteUtilization?.totalItems ??
+        _remoteOverview?.totalWardrobeItems ??
+        _wardrobe.length;
+    if (totalItems == 0) {
       return _emptyCard('Add clothes to receive wardrobe insights.');
     }
 
-    final neverWorn = _wardrobe.where((item) {
-      return ((item['wearCount'] as num?)?.toInt() ?? 0) == 0;
-    }).toList();
-
-    final lowWorn = _wardrobe.where((item) {
-      final count = (item['wearCount'] as num?)?.toInt() ?? 0;
-      return count > 0 && count <= 2;
-    }).toList();
-
     final insights = <Map<String, String>>[];
 
-    if (neverWorn.isNotEmpty) {
-      final previewNames = neverWorn
-          .take(3)
-          .map((e) => e['name']?.toString() ?? 'Item')
-          .join(', ');
-      final extra =
-          neverWorn.length > 3 ? ' (+${neverWorn.length - 3} more)' : '';
+    if (_remoteUnusedItems != null) {
+      final unusedCount = _remoteUnusedItems!.total;
+      if (unusedCount > 0) {
+        final previewNames = _remoteUnusedItems!.items
+            .take(3)
+            .map((e) => e.name)
+            .join(', ');
+        final extra =
+            unusedCount > 3 ? ' (+${unusedCount - 3} more)' : '';
+        insights.add({
+          'title': 'Unused clothing alert',
+          'message': previewNames.isNotEmpty
+              ? '$unusedCount item(s) have not been worn recently ($previewNames$extra). Try styling them in your next outfit.'
+              : '$unusedCount item(s) have not been worn recently. Try styling them in your next outfit.',
+          'icon': 'unused',
+        });
+      }
+      final wornItems = _remoteUtilization?.wornItems ?? (totalItems - unusedCount).clamp(0, totalItems);
+      final utilizationPct = _remoteUtilization?.utilizationPercentage ??
+          ((wornItems / totalItems) * 100);
       insights.add({
-        'title': 'Unused clothing alert',
+        'title': 'Wardrobe utilization',
         'message':
-            '${neverWorn.length} item(s) have never been worn ($previewNames$extra). Try styling them in your next outfit.',
-        'icon': 'unused',
+            'You have worn $wornItems out of $totalItems items (${utilizationPct.toStringAsFixed(1)}%).',
+        'icon': 'score',
+      });
+    } else {
+      final neverWorn = _wardrobe.where((item) {
+        return ((item['wearCount'] as num?)?.toInt() ?? 0) == 0;
+      }).toList();
+
+      final lowWorn = _wardrobe.where((item) {
+        final count = (item['wearCount'] as num?)?.toInt() ?? 0;
+        return count > 0 && count <= 2;
+      }).toList();
+
+      if (neverWorn.isNotEmpty) {
+        final previewNames = neverWorn
+            .take(3)
+            .map((e) => e['name']?.toString() ?? 'Item')
+            .join(', ');
+        final extra =
+            neverWorn.length > 3 ? ' (+${neverWorn.length - 3} more)' : '';
+        insights.add({
+          'title': 'Unused clothing alert',
+          'message':
+              '${neverWorn.length} item(s) have never been worn ($previewNames$extra). Try styling them in your next outfit.',
+          'icon': 'unused',
+        });
+      }
+
+      if (lowWorn.isNotEmpty) {
+        final lowNames = lowWorn
+            .take(2)
+            .map((e) => e['name']?.toString() ?? 'Item')
+            .join(', ');
+        insights.add({
+          'title': 'Low-rotation suggestion',
+          'message':
+              '${lowWorn.length} item(s) have only 1–2 wears ($lowNames). Include them in your next Discover outfit.',
+          'icon': 'rotation',
+        });
+      }
+
+      final usedItems = _remoteUtilization?.wornItems ??
+          (totalItems - neverWorn.length).clamp(0, totalItems);
+      final utilisation = _remoteUtilization?.utilizationPercentage ??
+          (usedItems / totalItems) * 100;
+
+      insights.add({
+        'title': 'Wardrobe utilization',
+        'message':
+            'You have worn $usedItems out of $totalItems items (${utilisation.toStringAsFixed(1)}%).',
+        'icon': 'score',
       });
     }
-
-    if (lowWorn.isNotEmpty) {
-      final lowNames = lowWorn
-          .take(2)
-          .map((e) => e['name']?.toString() ?? 'Item')
-          .join(', ');
-      insights.add({
-        'title': 'Low-rotation suggestion',
-        'message':
-            '${lowWorn.length} item(s) have only 1–2 wears ($lowNames). Include them in your next Discover outfit.',
-        'icon': 'rotation',
-      });
-    }
-
-    final totalItems = _wardrobe.length;
-    final usedItems = totalItems - neverWorn.length;
-    final utilisation = (usedItems / totalItems) * 100;
-
-    insights.add({
-      'title': 'Wardrobe utilization',
-      'message':
-          'You have worn $usedItems out of $totalItems items (${utilisation.toStringAsFixed(1)}%).',
-      'icon': 'score',
-    });
 
     return EditorialCard(
       padding: const EdgeInsets.all(16),

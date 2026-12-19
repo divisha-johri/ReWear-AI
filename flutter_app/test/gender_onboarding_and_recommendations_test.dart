@@ -233,7 +233,6 @@ void main() {
       });
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         recommendationsEndpoint: '/recommendations',
         client: mockHttp,
@@ -252,8 +251,66 @@ void main() {
       expect(result.usedBackendApi, isTrue);
       expect(result.topLooks.first.title, 'API Curated Ethnic Set');
       expect(capturedUri?.queryParameters['gender_preference'], 'female');
-      expect(capturedUri?.queryParameters['occasion'], 'Ethnic');
-      expect(capturedUri?.queryParameters['weather'], 'Hot');
+      expect(capturedUri?.queryParameters['occasion'], 'ethnic');
+      expect(capturedUri?.queryParameters['weather_condition'], 'hot');
+
+      // Even if recommendationsEndpoint points to /recommendations/outfits,
+      // passive top-recommendation fetching must still use read-only GET, and
+      // when backend succeeds with 0 matches it returns an empty list rather
+      // than silently injecting mock lookbook entries.
+      final methods = <String>[];
+      final outfitsConfiguredClient = MockClient((request) async {
+        methods.add('${request.method} ${request.url.path}');
+        return http.Response(
+          jsonEncode({'total': 0, 'skip': 0, 'limit': 20, 'items': []}),
+          200,
+        );
+      });
+      final apiOutfits = ApiClient(
+        authToken: 'tok',
+        recommendationsEndpoint: '/recommendations/outfits',
+        client: outfitsConfiguredClient,
+      );
+      addTearDown(apiOutfits.dispose);
+
+      final passiveEmpty = await OutfitRecommendationService.fetchTopRecommendations(
+        userPreference: StyleGenderPreference.male,
+        occasion: 'Casual',
+        weather: 'Any weather',
+        wardrobe: const [],
+        apiClient: apiOutfits,
+        isAuthenticated: true,
+      );
+      expect(passiveEmpty.usedBackendApi, isTrue);
+      expect(passiveEmpty.topLooks, isEmpty);
+      expect(passiveEmpty.errorMessage, isNull);
+      expect(methods, ['GET /recommendations']);
+
+      // On HTTP failure while authenticated, surface the error and never fall
+      // back to mock lookbook outfits.
+      var expiredCalls = 0;
+      final errorClient = MockClient((request) async {
+        return http.Response(jsonEncode({'detail': 'Session expired'}), 401);
+      });
+      final errorApi = ApiClient(
+        authToken: 'expired-tok',
+        client: errorClient,
+      );
+      addTearDown(errorApi.dispose);
+      final errorResult = await OutfitRecommendationService.fetchTopRecommendations(
+        userPreference: StyleGenderPreference.male,
+        occasion: 'Casual',
+        weather: 'Hot',
+        wardrobe: const [],
+        apiClient: errorApi,
+        isAuthenticated: true,
+        onSessionExpired: () async => expiredCalls++,
+      );
+      expect(errorResult.usedBackendApi, isFalse);
+      expect(errorResult.topLooks, isEmpty);
+      expect(errorResult.errorMessage, contains('Session expired'));
+      expect(errorResult.sessionExpired, isTrue);
+      expect(expiredCalls, 1);
     });
 
     testWidgets(
@@ -274,8 +331,8 @@ void main() {
         await tester.tap(find.text('Discover'));
         await tester.pumpAndSettle();
 
-        // Honest mock fallback notice is shown.
-        expect(find.textContaining('mock lookbook fallback'), findsOneWidget);
+        // Honest offline style guide notice is shown when signed out.
+        expect(find.textContaining('Offline style guide active'), findsOneWidget);
 
         // Switch occasion to Traditional and weather to Hot.
         final traditionalChip = find.widgetWithText(ChoiceChip, 'Traditional');

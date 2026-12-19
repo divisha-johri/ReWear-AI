@@ -159,6 +159,62 @@ class OfflineSyncService {
     return queue.where((op) => op.status == SyncOperationStatus.pending).length;
   }
 
+  Future<List<OfflineSyncOperation>> loadFailedOperations() async {
+    final queue = await loadQueue();
+    return queue.where((op) => op.status == SyncOperationStatus.failed).toList();
+  }
+
+  Future<int> failedCount() async {
+    final queue = await loadQueue();
+    return queue.where((op) => op.status == SyncOperationStatus.failed).length;
+  }
+
+  /// Re-queues all retry-exhausted operations for another bounded retry cycle.
+  Future<int> retryFailedOperations() async {
+    final queue = await loadQueue();
+    var resetCount = 0;
+    final now = _nowUtc();
+    for (var i = 0; i < queue.length; i++) {
+      if (queue[i].status == SyncOperationStatus.failed) {
+        queue[i] = queue[i].copyWith(
+          status: SyncOperationStatus.pending,
+          retryCount: 0,
+          clearNextRetryAt: true,
+          clearLastStatusCode: true,
+          clearLastError: true,
+          updatedAt: now,
+        );
+        resetCount++;
+      }
+    }
+    if (resetCount > 0) {
+      await _saveQueue(queue);
+    }
+    return resetCount;
+  }
+
+  Future<void> clearFailedOperation(String operationId) async {
+    final queue = await loadQueue();
+    final before = queue.length;
+    queue.removeWhere(
+      (op) =>
+          op.operationId == operationId &&
+          op.status == SyncOperationStatus.failed,
+    );
+    if (queue.length != before) {
+      await _saveQueue(queue);
+    }
+  }
+
+  Future<void> clearFailedOperations() async {
+    final queue = await loadQueue();
+    final before = queue.length;
+    queue.removeWhere((op) => op.status == SyncOperationStatus.failed);
+    if (queue.length != before) {
+      await _saveQueue(queue);
+    }
+  }
+
   String _resolveWithMap(String id, Map<String, String> idMap) {
     var current = id;
     final visited = <String>{};
@@ -202,6 +258,7 @@ class OfflineSyncService {
     if (existingIdx != -1) {
       final updated = queue[existingIdx].copyWith(
         payload: payload,
+        clearNextRetryAt: true,
         updatedAt: now,
       );
       queue[existingIdx] = updated;
@@ -263,6 +320,7 @@ class OfflineSyncService {
       };
       final updated = existing.copyWith(
         payload: mergedPayload,
+        clearNextRetryAt: true,
         updatedAt: now,
       );
       queue[createIdx] = updated;
@@ -295,6 +353,7 @@ class OfflineSyncService {
       final updated = existing.copyWith(
         localId: targetId,
         payload: nextPayload,
+        clearNextRetryAt: true,
         updatedAt: now,
       );
       queue[updateIdx] = updated;
@@ -429,6 +488,7 @@ class OfflineSyncService {
     if (existingIdx != -1) {
       final updated = queue[existingIdx].copyWith(
         payload: payload,
+        clearNextRetryAt: true,
         updatedAt: now,
       );
       queue[existingIdx] = updated;
@@ -488,6 +548,7 @@ class OfflineSyncService {
       final existing = queue[createIdx];
       final updated = existing.copyWith(
         payload: <String, dynamic>{...existing.payload, ...normalizedUpdates},
+        clearNextRetryAt: true,
         updatedAt: now,
       );
       queue[createIdx] = updated;
@@ -507,6 +568,7 @@ class OfflineSyncService {
       final updated = existing.copyWith(
         localId: targetId,
         payload: <String, dynamic>{...existing.payload, ...normalizedUpdates},
+        clearNextRetryAt: true,
         updatedAt: now,
       );
       queue[updateIdx] = updated;
@@ -717,7 +779,7 @@ class OfflineSyncService {
 
     final hasToken =
         apiClient.authToken != null && apiClient.authToken!.trim().isNotEmpty;
-    if (!apiClient.useMock && !hasToken) {
+    if (!hasToken) {
       onUnauthorized?.call();
       return SyncRunReport(
         remainingPendingCount: pendingAtStart.length,
@@ -729,8 +791,10 @@ class OfflineSyncService {
     final conflicts = await loadConflicts();
     final resolvedIds = <String, String>{};
     final newConflicts = <SyncConflict>[];
+    final newlyFailedOps = <OfflineSyncOperation>[];
     var syncedCount = 0;
     var failedRetryableCount = 0;
+    var deferredByBackoffCount = 0;
     var pausedDueToAuth = false;
 
     final orderedOps = _sortForDependencyExecution(pendingAtStart);
@@ -744,6 +808,25 @@ class OfflineSyncService {
       if (idx == -1) continue;
       final op = queue[idx];
       if (op.status != SyncOperationStatus.pending) continue;
+
+      if (op.retryCount >= maxTrackedRetries) {
+        final failedOp = op.copyWith(
+          status: SyncOperationStatus.failed,
+          clearNextRetryAt: true,
+          updatedAt: _nowUtc(),
+          lastError:
+              op.lastError ?? 'Maximum retry attempts ($maxTrackedRetries) reached.',
+        );
+        queue[idx] = failedOp;
+        await _saveQueue(queue);
+        newlyFailedOps.add(failedOp);
+        continue;
+      }
+
+      if (op.nextRetryAt != null && _nowUtc().isBefore(op.nextRetryAt!)) {
+        deferredByBackoffCount++;
+        continue;
+      }
 
       // Defer dependent outfits/wearLogs if a local parent ID is still waiting
       // in the queue to be created on the server.
@@ -760,11 +843,35 @@ class OfflineSyncService {
         );
 
         if (outcome.partialUpdateOp != null) {
-          queue[idx] = outcome.partialUpdateOp!;
+          var nextPartialOp = outcome.partialUpdateOp!;
+          if (outcome.pausedDueToAuth) {
+            queue[idx] = nextPartialOp;
+            await _saveQueue(queue);
+            await _saveIdMap(idMap);
+            resolvedIds.addAll(outcome.newlyMappedIds);
+            pausedDueToAuth = true;
+            onUnauthorized?.call();
+            break;
+          }
+
+          if (nextPartialOp.retryCount >= maxTrackedRetries) {
+            nextPartialOp = nextPartialOp.copyWith(
+              status: SyncOperationStatus.failed,
+              clearNextRetryAt: true,
+            );
+            newlyFailedOps.add(nextPartialOp);
+          } else {
+            final delay = backoffDelayForRetry(nextPartialOp.retryCount);
+            nextPartialOp = nextPartialOp.copyWith(
+              status: SyncOperationStatus.pending,
+              nextRetryAt: _nowUtc().add(delay),
+            );
+            failedRetryableCount++;
+          }
+          queue[idx] = nextPartialOp;
           await _saveQueue(queue);
           await _saveIdMap(idMap);
           resolvedIds.addAll(outcome.newlyMappedIds);
-          failedRetryableCount++;
           continue;
         }
 
@@ -793,15 +900,37 @@ class OfflineSyncService {
             (entry) => entry.operationId == op.operationId,
           );
           if (currentIdx != -1) {
-            queue[currentIdx] = queue[currentIdx].copyWith(
-              retryCount: queue[currentIdx].retryCount + 1,
-              updatedAt: _nowUtc(),
-              lastStatusCode: e is ApiException ? e.statusCode : 0,
-              lastError: e.toString(),
-            );
+            final current = queue[currentIdx];
+            final nextRetryCount = current.retryCount + 1;
+            final now = _nowUtc();
+            final statusCode = e is ApiException ? e.statusCode : 0;
+            final errorMessage = e.toString();
+
+            if (nextRetryCount >= maxTrackedRetries) {
+              final failedOp = current.copyWith(
+                status: SyncOperationStatus.failed,
+                retryCount: nextRetryCount,
+                clearNextRetryAt: true,
+                updatedAt: now,
+                lastStatusCode: statusCode,
+                lastError: errorMessage,
+              );
+              queue[currentIdx] = failedOp;
+              newlyFailedOps.add(failedOp);
+            } else {
+              final delay = backoffDelayForRetry(nextRetryCount);
+              queue[currentIdx] = current.copyWith(
+                status: SyncOperationStatus.pending,
+                retryCount: nextRetryCount,
+                nextRetryAt: now.add(delay),
+                updatedAt: now,
+                lastStatusCode: statusCode,
+                lastError: errorMessage,
+              );
+              failedRetryableCount++;
+            }
             await _saveQueue(queue);
           }
-          failedRetryableCount++;
           continue;
         }
 
@@ -834,6 +963,7 @@ class OfflineSyncService {
         if (currentIdx != -1) {
           queue[currentIdx] = queue[currentIdx].copyWith(
             status: SyncOperationStatus.conflict,
+            clearNextRetryAt: true,
             updatedAt: _nowUtc(),
             lastStatusCode: statusCode,
             lastError: conflict.message,
@@ -851,11 +981,14 @@ class OfflineSyncService {
     return SyncRunReport(
       syncedCount: syncedCount,
       failedRetryableCount: failedRetryableCount,
+      deferredByBackoffCount: deferredByBackoffCount,
+      exhaustedRetryCount: newlyFailedOps.length,
       conflictCount: newConflicts.length,
       remainingPendingCount: remainingPending,
       pausedDueToAuth: pausedDueToAuth,
       resolvedIds: resolvedIds,
       conflicts: newConflicts,
+      failedOperations: newlyFailedOps,
     );
   }
 
@@ -913,10 +1046,13 @@ class OfflineSyncService {
             } catch (uploadError) {
               if (uploadError is ApiException && uploadError.isUnauthorized ||
                   isTransientFailure(uploadError)) {
+                final isAuthError =
+                    uploadError is ApiException && uploadError.isUnauthorized;
                 // Convert create into an image-only update so item creation is
                 // never duplicated on retry.
                 return OutcomeResult(
                   newlyMappedIds: mapped,
+                  pausedDueToAuth: isAuthError,
                   partialUpdateOp: op.copyWith(
                     action: SyncOperationAction.update,
                     localId: serverId,
@@ -924,10 +1060,7 @@ class OfflineSyncService {
                       'updates': <String, dynamic>{},
                       'image_base64': rawBase64,
                     },
-                    retryCount: (uploadError is ApiException &&
-                            uploadError.isUnauthorized)
-                        ? op.retryCount
-                        : op.retryCount + 1,
+                    retryCount: isAuthError ? op.retryCount : op.retryCount + 1,
                     updatedAt: _nowUtc(),
                     lastStatusCode: uploadError is ApiException
                         ? uploadError.statusCode
@@ -981,17 +1114,17 @@ class OfflineSyncService {
                   ((uploadError is ApiException &&
                           uploadError.isUnauthorized) ||
                       isTransientFailure(uploadError))) {
+                final isAuthError =
+                    uploadError is ApiException && uploadError.isUnauthorized;
                 return OutcomeResult(
+                  pausedDueToAuth: isAuthError,
                   partialUpdateOp: op.copyWith(
                     localId: targetId,
                     payload: {
                       'updates': <String, dynamic>{},
                       'image_base64': rawBase64,
                     },
-                    retryCount: (uploadError is ApiException &&
-                            uploadError.isUnauthorized)
-                        ? op.retryCount
-                        : op.retryCount + 1,
+                    retryCount: isAuthError ? op.retryCount : op.retryCount + 1,
                     updatedAt: _nowUtc(),
                     lastStatusCode: uploadError is ApiException
                         ? uploadError.statusCode
@@ -1348,7 +1481,8 @@ class OfflineSyncService {
       if (!isTemporaryLocalId(resolved)) return false;
       return queue.any(
         (candidate) =>
-            candidate.status == SyncOperationStatus.pending &&
+            (candidate.status == SyncOperationStatus.pending ||
+                candidate.status == SyncOperationStatus.failed) &&
             candidate.entityType == type &&
             candidate.action == SyncOperationAction.create &&
             (candidate.localId == id || candidate.localId == resolved),
@@ -1498,9 +1632,11 @@ class OfflineSyncService {
 class OutcomeResult {
   final Map<String, String> newlyMappedIds;
   final OfflineSyncOperation? partialUpdateOp;
+  final bool pausedDueToAuth;
 
   const OutcomeResult({
     this.newlyMappedIds = const {},
     this.partialUpdateOp,
+    this.pausedDueToAuth = false,
   });
 }

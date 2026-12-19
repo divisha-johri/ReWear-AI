@@ -49,7 +49,7 @@ class CuratedOutfitLook {
     this.remoteImageUrl,
     this.assetImagePath,
     this.isMockData = true,
-    this.sourceLabel = 'Curated Lookbook (Mock Data)',
+    this.sourceLabel = 'Offline Style Guide',
     this.compatibilityPercent,
   });
 
@@ -68,15 +68,19 @@ class CuratedOutfitLook {
 class RecommendationFetchResult {
   final List<CuratedOutfitLook> topLooks;
   final bool usedBackendApi;
+  final String? errorMessage;
+  final bool sessionExpired;
 
   const RecommendationFetchResult({
     required this.topLooks,
     required this.usedBackendApi,
+    this.errorMessage,
+    this.sessionExpired = false,
   });
 }
 
-/// Provides gender-aware outfit recommendations with backend API pass-through
-/// and an honest static mock-data + wardrobe-matching fallback.
+/// Provides gender-aware outfit recommendations with live backend API calls
+/// when authenticated and an offline style-guide fallback for signed-out use.
 class OutfitRecommendationService {
   OutfitRecommendationService._();
 
@@ -113,9 +117,9 @@ class OutfitRecommendationService {
     return ordered;
   }
 
-  /// Fetches Top 3 recommendations from backend if configured & available,
-  /// otherwise falls back cleanly to curated static mock data enriched with
-  /// matching garments from the user's local wardrobe.
+  /// Fetches Top 3 recommendations from `GET /recommendations` when authenticated;
+  /// returns an error result (never fake mock outfits) if the backend request fails,
+  /// and uses the offline style guide only when signed out.
   static Future<RecommendationFetchResult> fetchTopRecommendations({
     required StyleGenderPreference userPreference,
     StyleGenderPreference? styleOverride,
@@ -125,46 +129,57 @@ class OutfitRecommendationService {
     required List<Map<String, dynamic>> wardrobe,
     ApiClient? apiClient,
     bool isAuthenticated = false,
+    Future<void> Function()? onSessionExpired,
   }) async {
     final effectiveStyle = exploreAllStyles
         ? null
         : (styleOverride ?? userPreference);
 
-    if (apiClient != null &&
-        !apiClient.useMock &&
-        isAuthenticated &&
-        (apiClient.recommendationsEndpoint?.trim().isNotEmpty ?? false)) {
+    if (apiClient != null && isAuthenticated) {
       try {
-        final isOutfitsPost =
-            apiClient.recommendationsEndpoint!.trim().endsWith('/outfits');
-        final normalizedWeather = normalizeWeatherConditionForBackend(weather);
-        final remote = await apiClient.getRecommendations(
-          genderPreference: isOutfitsPost
-              ? effectiveStyle?.apiValue
-              : (effectiveStyle?.apiValue ?? 'all'),
-          occasion: isOutfitsPost
-              ? (occasion == 'All' ? null : occasion.toLowerCase())
-              : occasion,
-          weather: isOutfitsPost ? null : weather,
-          weatherCondition: isOutfitsPost
-              ? (normalizedWeather.isEmpty ? null : normalizedWeather)
-              : null,
+        // Always use read-only GET /recommendations during passive loads and
+        // filter changes so browsing never creates duplicate DB records.
+        final page = await apiClient.getRecommendationsPage(
+          genderPreference: effectiveStyle?.apiValue,
+          occasion: occasion,
+          weatherCondition: weather,
         );
-        if (remote.isNotEmpty) {
-          final mapped = remote.take(3).map((rec) {
-            return _fromApiRecommendation(
-              rec,
-              effectiveStyle ?? userPreference,
-              wardrobe,
-            );
-          }).toList();
-          return RecommendationFetchResult(
-            topLooks: mapped,
-            usedBackendApi: true,
+        final remote = page.items.where((rec) {
+          return _matchesPersistedContext(
+            rec,
+            occasion: occasion,
+            weather: weather,
+            effectiveStyle: effectiveStyle,
+            exploreAllStyles: exploreAllStyles,
           );
+        }).toList();
+        final mapped = remote.take(3).map((rec) {
+          return _fromApiRecommendation(
+            rec,
+            effectiveStyle ?? userPreference,
+            wardrobe,
+          );
+        }).toList();
+        return RecommendationFetchResult(
+          topLooks: mapped,
+          usedBackendApi: true,
+        );
+      } on ApiException catch (e) {
+        if (e.isUnauthorized) {
+          await onSessionExpired?.call();
         }
+        return RecommendationFetchResult(
+          topLooks: const [],
+          usedBackendApi: false,
+          errorMessage: e.message,
+          sessionExpired: e.isUnauthorized,
+        );
       } catch (e) {
-        debugPrint('Backend recommendations unavailable, using lookbook fallback: $e');
+        return RecommendationFetchResult(
+          topLooks: const [],
+          usedBackendApi: false,
+          errorMessage: e.toString(),
+        );
       }
     }
 
@@ -181,6 +196,47 @@ class OutfitRecommendationService {
       topLooks: fallback,
       usedBackendApi: false,
     );
+  }
+
+  static bool _matchesPersistedContext(
+    OutfitRecommendation rec, {
+    required String occasion,
+    required String weather,
+    required StyleGenderPreference? effectiveStyle,
+    required bool exploreAllStyles,
+  }) {
+    if (rec.isDismissed) return false;
+
+    if (occasion != 'All' && rec.occasion.trim().isNotEmpty) {
+      if (rec.occasion.trim().toLowerCase() != occasion.trim().toLowerCase()) {
+        return false;
+      }
+    }
+
+    if (weather != 'Any weather') {
+      final rawWeather = rec.weatherCondition?.trim() ?? '';
+      if (rawWeather.isNotEmpty) {
+        final recWeather = normalizeWeatherConditionForBackend(rawWeather);
+        final reqWeather = normalizeWeatherConditionForBackend(weather);
+        if (recWeather != reqWeather &&
+            rawWeather.toLowerCase() != weather.trim().toLowerCase()) {
+          return false;
+        }
+      }
+    }
+
+    if (!exploreAllStyles && effectiveStyle != null) {
+      final rawGender = rec.context?['gender_preference']?.toString().trim().toLowerCase();
+      if (rawGender != null && rawGender.isNotEmpty) {
+        if (rawGender != effectiveStyle.apiValue &&
+            !(effectiveStyle == StyleGenderPreference.preferNotToSay &&
+                rawGender == 'unisex')) {
+          return false;
+        }
+      }
+    }
+
+    return true;
   }
 
   static CuratedOutfitLook _fromApiRecommendation(
@@ -320,8 +376,8 @@ class OutfitRecommendationService {
           assetImagePath: look.assetImagePath ?? _defaultAssetFor(look),
           isMockData: true,
           sourceLabel: matched.isNotEmpty
-              ? 'Lookbook + Wardrobe Match'
-              : 'Sample Lookbook (Mock Data)',
+              ? 'Offline Style Guide • Closet Match'
+              : 'Offline Style Guide',
         ),
       ));
     }

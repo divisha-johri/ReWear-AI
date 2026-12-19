@@ -29,7 +29,8 @@ enum SyncOperationAction {
 /// Lifecycle state of a queued operation.
 enum SyncOperationStatus {
   pending,
-  conflict;
+  conflict,
+  failed;
 
   static SyncOperationStatus fromWire(String? value) {
     return SyncOperationStatus.values.firstWhere(
@@ -49,6 +50,7 @@ class OfflineSyncOperation {
   final String? dedupKey;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final DateTime? nextRetryAt;
   final int retryCount;
   final int? lastStatusCode;
   final String? lastError;
@@ -63,6 +65,7 @@ class OfflineSyncOperation {
     this.dedupKey,
     required this.createdAt,
     required this.updatedAt,
+    this.nextRetryAt,
     this.retryCount = 0,
     this.lastStatusCode,
     this.lastError,
@@ -79,6 +82,8 @@ class OfflineSyncOperation {
     bool clearDedupKey = false,
     DateTime? createdAt,
     DateTime? updatedAt,
+    DateTime? nextRetryAt,
+    bool clearNextRetryAt = false,
     int? retryCount,
     int? lastStatusCode,
     bool clearLastStatusCode = false,
@@ -95,6 +100,8 @@ class OfflineSyncOperation {
       dedupKey: clearDedupKey ? null : (dedupKey ?? this.dedupKey),
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      nextRetryAt:
+          clearNextRetryAt ? null : (nextRetryAt ?? this.nextRetryAt),
       retryCount: retryCount ?? this.retryCount,
       lastStatusCode: clearLastStatusCode
           ? null
@@ -114,6 +121,8 @@ class OfflineSyncOperation {
       if (dedupKey != null) 'dedup_key': dedupKey,
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
+      if (nextRetryAt != null)
+        'next_retry_at': nextRetryAt!.toUtc().toIso8601String(),
       'retry_count': retryCount,
       if (lastStatusCode != null) 'last_status_code': lastStatusCode,
       if (lastError != null) 'last_error': lastError,
@@ -131,6 +140,11 @@ class OfflineSyncOperation {
           (json['updated_at'] ?? '').toString(),
         ) ??
         parsedCreated;
+    final rawNextRetry = json['next_retry_at']?.toString();
+    final parsedNextRetry =
+        rawNextRetry != null && rawNextRetry.isNotEmpty
+            ? DateTime.tryParse(rawNextRetry)
+            : null;
     final rawRetry = json['retry_count'];
     final rawStatus = json['last_status_code'];
 
@@ -145,6 +159,7 @@ class OfflineSyncOperation {
       dedupKey: json['dedup_key']?.toString(),
       createdAt: parsedCreated,
       updatedAt: parsedUpdated,
+      nextRetryAt: parsedNextRetry,
       retryCount: rawRetry is num
           ? rawRetry.toInt()
           : int.tryParse(rawRetry?.toString() ?? '') ?? 0,
@@ -210,20 +225,26 @@ class SyncConflict {
 class SyncRunReport {
   final int syncedCount;
   final int failedRetryableCount;
+  final int deferredByBackoffCount;
+  final int exhaustedRetryCount;
   final int conflictCount;
   final int remainingPendingCount;
   final bool pausedDueToAuth;
   final Map<String, String> resolvedIds;
   final List<SyncConflict> conflicts;
+  final List<OfflineSyncOperation> failedOperations;
 
   const SyncRunReport({
     this.syncedCount = 0,
     this.failedRetryableCount = 0,
+    this.deferredByBackoffCount = 0,
+    this.exhaustedRetryCount = 0,
     this.conflictCount = 0,
     this.remainingPendingCount = 0,
     this.pausedDueToAuth = false,
     this.resolvedIds = const {},
     this.conflicts = const [],
+    this.failedOperations = const [],
   });
 
   bool get hasPendingWork => remainingPendingCount > 0;

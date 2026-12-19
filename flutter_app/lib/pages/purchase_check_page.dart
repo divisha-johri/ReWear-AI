@@ -7,7 +7,6 @@ import 'package:image_picker/image_picker.dart';
 import '../core/wardrobe_constants.dart';
 import '../models/purchase_check_result.dart';
 import '../services/api_client.dart';
-import '../services/local_wardrobe_storage.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_typography.dart';
@@ -37,8 +36,8 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _priceController = TextEditingController();
 
-  late final ApiClient _apiClient;
-  late final bool _ownsApiClient;
+  late ApiClient _apiClient;
+  late bool _ownsApiClient;
 
   String? selectedCategory;
   String selectedOccasion = 'Casual';
@@ -47,25 +46,46 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
 
   PurchaseCheckResult? result;
   String? errorMessage;
-  bool usedLocalFallback = false;
   List<PurchaseCheckResult> _savedChecks = [];
   bool _loadingHistory = false;
+
+  void _configureApiClient() {
+    if (widget.apiClient != null) {
+      _apiClient = widget.apiClient!;
+      _ownsApiClient = false;
+    } else {
+      _apiClient = ApiClient();
+      _ownsApiClient = true;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    if (widget.apiClient != null && widget.isAuthenticated) {
-      _apiClient = widget.apiClient!;
-      _ownsApiClient = false;
-    } else if (widget.apiClient != null && !widget.isAuthenticated) {
-      _apiClient = ApiClient(useMock: true);
-      _ownsApiClient = true;
-    } else {
-      _apiClient = ApiClient(useMock: true);
-      _ownsApiClient = true;
-    }
-    if (widget.isAuthenticated && !_apiClient.useMock) {
+    _configureApiClient();
+    if (widget.isAuthenticated) {
       _loadSavedChecks();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant PurchaseCheckPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isAuthenticated != oldWidget.isAuthenticated ||
+        widget.apiClient != oldWidget.apiClient) {
+      if (_ownsApiClient) {
+        _apiClient.dispose();
+      }
+      _configureApiClient();
+      if (widget.isAuthenticated) {
+        _loadSavedChecks();
+      } else {
+        setState(() {
+          _savedChecks = [];
+          result = null;
+          errorMessage = null;
+        });
+      }
     }
   }
 
@@ -100,7 +120,6 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
         result = detail;
         imageBase64 = null;
         errorMessage = null;
-        usedLocalFallback = false;
       });
     } on ApiException catch (e) {
       if (!mounted) return;
@@ -151,71 +170,23 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
     });
   }
 
-  Future<PurchaseCheckResult> _buildLocalFallbackResult({
-    required String itemName,
-    String? category,
-    double? price,
-  }) async {
-    final wardrobe = await LocalWardrobeStorage.loadWardrobe();
-    final targetBucket = category != null && category.isNotEmpty
-        ? categoryFilterBucket(category)
-        : null;
-    final matching = wardrobe.where((item) {
-      final itemBucket = categoryFilterBucket(item['category']?.toString());
-      final itemLabel = item['name']?.toString().toLowerCase() ?? '';
-      final catMatch = targetBucket != null && itemBucket == targetBucket;
-      final nameMatch = itemName.isNotEmpty &&
-          (itemLabel.contains(itemName.toLowerCase()) ||
-              itemName.toLowerCase().contains(itemLabel));
-      return catMatch || nameMatch;
-    }).toList();
-
-    final sameCategoryCount = targetBucket == null
-        ? 0
-        : wardrobe
-            .where((i) =>
-                categoryFilterBucket(i['category']?.toString()) == targetBucket)
-            .length;
-    final redundancy = wardrobe.isEmpty
-        ? 0.0
-        : (sameCategoryCount >= 3
-            ? 80.0
-            : sameCategoryCount == 2
-                ? 55.0
-                : sameCategoryCount == 1
-                    ? 30.0
-                    : 10.0);
-    final compatibility = wardrobe.isEmpty ? 50.0 : (100.0 - redundancy * 0.4);
-    final verdict = redundancy >= 70
-        ? 'Likely Redundant'
-        : (redundancy >= 40 ? 'Consider Carefully' : 'Good Wardrobe Fit');
-
-    final similarNames = matching
-        .take(5)
-        .map((e) => '${e['name'] ?? 'Item'} (${e['category'] ?? ''})')
-        .toList();
-
-    return PurchaseCheckResult(
-      redundancyScore: redundancy,
-      verdict: verdict,
-      compatibilityScore: compatibility,
-      explanation: wardrobe.isEmpty
-          ? 'Your wardrobe is currently empty. Add existing clothes to compare overlap.'
-          : 'Found $sameCategoryCount item(s) in the same category across your ${wardrobe.length} saved wardrobe item(s).',
-      similarItems: similarNames,
-      recommendation: price != null && price > 0
-          ? 'Priced at ₹${price.toStringAsFixed(0)}. Review similar items in your closet before buying.'
-          : 'Compare this item against your existing wardrobe before purchasing.',
-    );
-  }
-
   Future<void> checkPurchase() async {
     final itemName = _nameController.text.trim();
-    if (imageBase64 == null && itemName.isEmpty && selectedCategory == null) {
-      AppFeedback.showWarning(
-        context,
-        'Upload a photo or enter an item name/category first.',
-      );
+    if (imageBase64 == null || imageBase64!.trim().isEmpty) {
+      const msg = 'Upload a garment photo before running a purchase check.';
+      setState(() {
+        errorMessage = msg;
+      });
+      AppFeedback.showWarning(context, msg);
+      return;
+    }
+
+    if (!widget.isAuthenticated) {
+      const msg = 'Please sign in to analyze purchases against your wardrobe.';
+      setState(() {
+        errorMessage = msg;
+      });
+      AppFeedback.showWarning(context, msg);
       return;
     }
 
@@ -223,51 +194,24 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
       isLoading = true;
       result = null;
       errorMessage = null;
-      usedLocalFallback = false;
     });
 
     final parsedPrice = double.tryParse(_priceController.text.trim());
 
     try {
-      if (!widget.isAuthenticated) {
-        final fallback = await _buildLocalFallbackResult(
-          itemName: itemName,
-          category: selectedCategory,
-          price: parsedPrice,
-        );
-        if (!mounted) return;
-        setState(() {
-          result = fallback;
-          usedLocalFallback = true;
-          isLoading = false;
-        });
-        AppFeedback.showSuccess(context, 'Purchase analysis complete.');
-        return;
-      }
-
       final normalizedCategory = selectedCategory != null
           ? normalizeToMvpCategory(selectedCategory)
           : null;
-      final PurchaseCheckResult response;
-      if (imageBase64 != null && imageBase64!.isNotEmpty) {
-        final raw = imageBase64!.contains(',')
-            ? imageBase64!.split(',').last
-            : imageBase64!;
-        response = await _apiClient.analyzePurchase(
-          imageBytes: base64Decode(raw),
-          itemName: itemName.isEmpty ? null : itemName,
-          category: normalizedCategory,
-          price: parsedPrice,
-          occasion: selectedOccasion.toLowerCase(),
-        );
-      } else {
-        response = await _apiClient.submitPurchaseCheck(
-          name: itemName.isEmpty ? null : itemName,
-          category: normalizedCategory,
-          price: parsedPrice,
-          occasion: selectedOccasion.toLowerCase(),
-        );
-      }
+      final raw = imageBase64!.contains(',')
+          ? imageBase64!.split(',').last
+          : imageBase64!;
+      final response = await _apiClient.analyzePurchase(
+        imageBytes: base64Decode(raw),
+        itemName: itemName.isEmpty ? null : itemName,
+        category: normalizedCategory,
+        price: parsedPrice,
+        occasion: selectedOccasion.toLowerCase(),
+      );
 
       if (!mounted) return;
 
@@ -279,29 +223,10 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
             ..._savedChecks.where((entry) => entry.id != response.id),
           ];
         }
-        usedLocalFallback = false;
         isLoading = false;
       });
       AppFeedback.showSuccess(context, 'Purchase analysis complete.');
     } on ApiException catch (e) {
-      if (e.statusCode == 501 || e.isNetworkError) {
-        final fallback = await _buildLocalFallbackResult(
-          itemName: itemName,
-          category: selectedCategory,
-          price: parsedPrice,
-        );
-        if (!mounted) return;
-        setState(() {
-          result = fallback;
-          usedLocalFallback = true;
-          isLoading = false;
-        });
-        AppFeedback.showInfo(
-          context,
-          'Generated local wardrobe compatibility comparison.',
-        );
-        return;
-      }
       if (!mounted) return;
       setState(() {
         errorMessage = e.message;
@@ -311,22 +236,14 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
       if (e.isUnauthorized) {
         await widget.onSessionExpired?.call();
       }
-    } catch (_) {
-      final fallback = await _buildLocalFallbackResult(
-        itemName: itemName,
-        category: selectedCategory,
-        price: parsedPrice,
-      );
+    } catch (e) {
       if (!mounted) return;
+      final msg = 'Could not complete purchase analysis: $e';
       setState(() {
-        result = fallback;
-        usedLocalFallback = true;
+        errorMessage = msg;
         isLoading = false;
       });
-      AppFeedback.showInfo(
-        context,
-        'Generated local wardrobe compatibility comparison.',
-      );
+      AppFeedback.showError(context, msg);
     }
   }
 
@@ -427,14 +344,6 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
           title: 'Your Purchase Analysis',
           subtitle: 'Comparison against your current wardrobe',
         ),
-        if (usedLocalFallback) ...[
-          const SizedBox(height: 10),
-          const AppStatusBanner(
-            kind: FeedbackKind.info,
-            message:
-                'Local Wardrobe Fallback: Purchase-check API is unavailable. Showing category overlap against your saved wardrobe (not AI image similarity).',
-          ),
-        ],
         const SizedBox(height: 14),
 
         scoreCard(
@@ -450,24 +359,85 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
 
         scoreCard(
           'Compatibility Score',
-          data.id != null && !data.hasCompatibilityScore
+          !data.hasCompatibilityScore
               ? 'N/A'
               : '${data.compatibilityScore.toStringAsFixed(0)}%',
-          data.id != null && !data.hasCompatibilityScore
-              ? 'Outfit compatibility scoring skipped while ML service is disabled.'
+          !data.hasCompatibilityScore
+              ? 'Outfit compatibility scoring unavailable while ML recommendations are disabled or insufficient.'
               : 'How well this item matches your existing wardrobe.',
           Icons.checkroom,
-          progress: data.id != null && !data.hasCompatibilityScore
+          progress: !data.hasCompatibilityScore
               ? null
               : data.compatibilityScore / 100.0,
         ),
 
         scoreCard(
           'Verdict',
-          data.verdict,
+          data.formattedVerdict,
           'Recommendation based on your existing wardrobe.',
           Icons.lightbulb_outline,
         ),
+
+        if ((data.detectedCategory ?? '').isNotEmpty ||
+            (data.detectedColor ?? '').isNotEmpty ||
+            (data.brand ?? '').isNotEmpty ||
+            data.price != null ||
+            data.totalActiveWardrobeItems > 0) ...[
+          const SizedBox(height: 8),
+          EditorialCard(
+            padding: const EdgeInsets.all(14),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if ((data.detectedCategory ?? '').isNotEmpty)
+                  EditorialPillBadge(
+                    label: 'Category: ${categoryDisplayLabel(data.detectedCategory)}',
+                    backgroundColor: AppColors.sageSoft,
+                    foregroundColor: AppColors.deepForest,
+                    borderColor: AppColors.sageBorder,
+                  ),
+                if ((data.detectedColor ?? '').isNotEmpty)
+                  EditorialPillBadge(
+                    label: 'Color: ${data.detectedColor}',
+                    backgroundColor: AppColors.warmIvory,
+                    foregroundColor: AppColors.charcoal,
+                    borderColor: AppColors.border,
+                  ),
+                if ((data.brand ?? '').isNotEmpty)
+                  EditorialPillBadge(
+                    label: 'Brand: ${data.brand}',
+                    backgroundColor: AppColors.warmIvory,
+                    foregroundColor: AppColors.charcoal,
+                    borderColor: AppColors.border,
+                  ),
+                if (data.price != null)
+                  EditorialPillBadge(
+                    label: 'Price: ₹${data.price!.toStringAsFixed(0)}',
+                    backgroundColor: AppColors.warmIvory,
+                    foregroundColor: AppColors.charcoal,
+                    borderColor: AppColors.border,
+                  ),
+                if (data.matchingOutfitCount > 0)
+                  EditorialPillBadge(
+                    label: '${data.matchingOutfitCount} outfit match(es)',
+                    backgroundColor: AppColors.sageSoft,
+                    foregroundColor: AppColors.deepForest,
+                    borderColor: AppColors.sageBorder,
+                  ),
+                if (data.totalActiveWardrobeItems > 0)
+                  EditorialPillBadge(
+                    label: data.missingEmbeddingsCount > 0
+                        ? '${data.comparedEmbeddingsCount}/${data.totalActiveWardrobeItems} closet embeddings compared (${data.missingEmbeddingsCount} missing)'
+                        : '${data.comparedEmbeddingsCount}/${data.totalActiveWardrobeItems} closet embeddings compared',
+                    backgroundColor: AppColors.warmIvory,
+                    foregroundColor: AppColors.mutedText,
+                    borderColor: AppColors.border,
+                  ),
+              ],
+            ),
+          ),
+        ],
 
         if (data.explanation.isNotEmpty) ...[
           const SizedBox(height: 8),
@@ -568,6 +538,112 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
           ),
         ],
 
+        if (data.similarityMatches.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          const AppSectionHeader(
+            title: 'Visual Similarity Matches',
+            subtitle: 'Embedding distance comparison with your closet',
+          ),
+          const SizedBox(height: 10),
+          ...data.similarityMatches.take(5).map((match) {
+            final matchName = match['name']?.toString() ??
+                match['item_name']?.toString() ??
+                'Wardrobe Item';
+            final rawSim = match['similarity'] ?? match['score'];
+            final simDouble = rawSim is num
+                ? rawSim.toDouble()
+                : double.tryParse(rawSim?.toString() ?? '');
+            final simText = simDouble != null
+                ? '${(simDouble <= 1.0 ? simDouble * 100 : simDouble).toStringAsFixed(0)}% match'
+                : null;
+            return EditorialCard(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              borderRadius: 14,
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.compare_arrows_rounded,
+                    color: AppColors.deepForest,
+                    size: 19,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      matchName,
+                      style: AppTypography.body(
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.charcoal,
+                      ),
+                    ),
+                  ),
+                  if (simText != null)
+                    Text(
+                      simText,
+                      style: AppTypography.label(
+                        color: AppColors.deepForest,
+                        fontSize: 12,
+                      ),
+                    ),
+                ],
+              ),
+            );
+          }),
+        ],
+
+        if (data.topMatchingOutfits.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          const AppSectionHeader(
+            title: 'Top Compatible Outfit Pairings',
+            subtitle: 'Wardrobe combinations that fit this piece',
+          ),
+          const SizedBox(height: 10),
+          ...data.topMatchingOutfits.take(3).map((outfit) {
+            final outfitName = outfit['title']?.toString() ??
+                outfit['name']?.toString() ??
+                'Outfit Pairing';
+            final compatRaw = outfit['compatibility_score'];
+            final compatNum = compatRaw is num
+                ? compatRaw.toDouble()
+                : double.tryParse(compatRaw?.toString() ?? '');
+            final compatLabel = compatNum != null
+                ? '${(compatNum <= 1.0 ? compatNum * 100 : compatNum).toStringAsFixed(0)}%'
+                : null;
+            return EditorialCard(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              borderRadius: 14,
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.style_outlined,
+                    color: AppColors.deepForest,
+                    size: 19,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      outfitName,
+                      style: AppTypography.body(
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.charcoal,
+                      ),
+                    ),
+                  ),
+                  if (compatLabel != null)
+                    Text(
+                      compatLabel,
+                      style: AppTypography.label(
+                        color: AppColors.deepForest,
+                        fontSize: 12,
+                      ),
+                    ),
+                ],
+              ),
+            );
+          }),
+        ],
+
         if (data.recommendation.isNotEmpty) ...[
           const SizedBox(height: 14),
           AppStatusBanner(
@@ -610,7 +686,6 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                           imageBase64 = null;
                           result = null;
                           errorMessage = null;
-                          usedLocalFallback = false;
                         });
                       },
                 icon: const Icon(Icons.restart_alt),
@@ -706,7 +781,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                'Camera or gallery (up to 5 MB)',
+                                'Required • Camera or gallery (JPEG, PNG, WebP up to 5 MB)',
                                 style: AppTypography.body(
                                   color: AppColors.mutedText,
                                   fontSize: 12,
@@ -870,7 +945,6 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                 buildResults(),
 
                 if (widget.isAuthenticated &&
-                    !_apiClient.useMock &&
                     (_loadingHistory || _savedChecks.isNotEmpty)) ...[
                   const SizedBox(height: 24),
                   const AppSectionHeader(
@@ -918,7 +992,7 @@ class _PurchaseCheckPageState extends State<PurchaseCheckPage> {
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      '${chk.verdict} • ${chk.redundancyScore.toStringAsFixed(0)}% redundancy',
+                                      '${chk.formattedVerdict} • ${chk.redundancyScore.toStringAsFixed(0)}% redundancy',
                                       style: AppTypography.body(
                                         color: AppColors.mutedText,
                                         fontSize: 12,

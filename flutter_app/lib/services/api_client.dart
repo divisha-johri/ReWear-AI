@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
 import '../core/api_config.dart';
+import '../core/wardrobe_constants.dart';
 import '../models/analytics_models.dart';
 import '../models/clothing_item.dart';
 import '../models/outfit.dart';
@@ -13,6 +14,7 @@ import '../models/outfit_recommendation.dart';
 import '../models/purchase_check_result.dart';
 import '../models/usage_prediction.dart';
 import '../models/user_profile.dart';
+import '../models/virtual_try_on_result.dart';
 import '../models/wardrobe_vision_models.dart';
 import '../models/wear_log.dart';
 import 'private_image_cache.dart';
@@ -33,7 +35,11 @@ class ApiException implements Exception {
     this.isTimeout = false,
   });
 
-  bool get isUnauthorized => statusCode == 401 || statusCode == 403;
+  bool get isForbidden => statusCode == 403;
+  bool get isInactiveAccount =>
+      statusCode == 403 &&
+      message.trim().toLowerCase().contains('inactive');
+  bool get isUnauthorized => statusCode == 401 || isInactiveAccount;
   bool get isNotFound => statusCode == 404;
   bool get isValidationError => statusCode == 422;
   bool get isRateLimited => statusCode == 429;
@@ -57,12 +63,10 @@ class ApiClient {
   final String? usagePredictionEndpoint;
   final String? purchaseCheckEndpoint;
 
-  bool useMock;
   String? authToken;
   void Function()? onUnauthorized;
 
   ApiClient({
-    bool? useMock,
     this.authToken,
     String? baseUrl,
     http.Client? client,
@@ -72,19 +76,13 @@ class ApiClient {
     this.usagePredictionEndpoint,
     this.purchaseCheckEndpoint,
     this.onUnauthorized,
-  }) : useMock = useMock ?? ApiConfig.defaultUseMock,
-       baseUrl = _normalizeBaseUrl(baseUrl ?? ApiConfig.baseUrl),
+  }) : baseUrl = _normalizeBaseUrl(baseUrl ?? ApiConfig.baseUrl),
        _client = client ?? http.Client(),
        requestTimeout = requestTimeout ?? ApiConfig.requestTimeout,
        uploadTimeout = uploadTimeout ?? ApiConfig.uploadTimeout;
 
   static String _normalizeBaseUrl(String raw) {
     return raw.endsWith('/') ? raw.substring(0, raw.length - 1) : raw;
-  }
-
-  /// Toggle between mock mode and live FastAPI requests at runtime.
-  void setUseMock(bool value) {
-    useMock = value;
   }
 
   void setAuthToken(String? token) {
@@ -147,6 +145,17 @@ class ApiClient {
       statusCode: 500,
       message: 'Unexpected $context format from server.',
     );
+  }
+
+  void _notifyUnauthorized(int statusCode, String endpoint) {
+    final token = authToken?.trim();
+    if (statusCode == 401 &&
+        token != null &&
+        token.isNotEmpty &&
+        !endpoint.startsWith('/auth/login') &&
+        !endpoint.startsWith('/auth/register')) {
+      onUnauthorized?.call();
+    }
   }
 
   Future<dynamic> _request(
@@ -232,16 +241,7 @@ class ApiClient {
       }
     }
 
-    if (response.statusCode == 401 &&
-        authToken != null &&
-        !endpoint.startsWith('/auth/login') &&
-        !endpoint.startsWith('/auth/register')) {
-      onUnauthorized?.call();
-    }
-
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
+    _notifyUnauthorized(response.statusCode, endpoint);
 
     throw ApiException(
       statusCode: response.statusCode,
@@ -255,7 +255,6 @@ class ApiClient {
   // --------------------------------------------------
 
   Future<bool> checkHealth() async {
-    if (useMock) return true;
     try {
       final data = await _request('GET', '/health');
       return data is Map && data['status'] == 'ok';
@@ -273,14 +272,6 @@ class ApiClient {
     required String password,
     String? fullName,
   }) async {
-    if (useMock) {
-      return UserProfile(
-        id: 'mock_user_1',
-        email: email.trim().toLowerCase(),
-        fullName: fullName?.trim(),
-      );
-    }
-
     final data = await _request(
       'POST',
       '/auth/register',
@@ -299,12 +290,6 @@ class ApiClient {
     required String email,
     required String password,
   }) async {
-    if (useMock) {
-      const token = AuthToken(accessToken: 'mock_jwt_token');
-      setAuthToken(token.accessToken);
-      return token;
-    }
-
     final data = await _request(
       'POST',
       '/auth/login',
@@ -320,14 +305,6 @@ class ApiClient {
   }
 
   Future<UserProfile> getCurrentUser() async {
-    if (useMock) {
-      return const UserProfile(
-        id: 'mock_user_1',
-        email: 'member@rewear.ai',
-        fullName: 'Fashion Lover',
-      );
-    }
-
     final data = await _request('GET', '/auth/me');
     return UserProfile.fromJson(Map<String, dynamic>.from(data as Map));
   }
@@ -335,20 +312,6 @@ class ApiClient {
   /// Partially updates the authenticated user's profile via `PATCH /auth/me`.
   Future<UserProfile> updateCurrentUser(UserProfileUpdateRequest payload) async {
     final jsonPayload = payload.toJson();
-    if (useMock) {
-      return UserProfile(
-        id: 'mock_user_1',
-        email: (jsonPayload['email'] ?? 'member@rewear.ai').toString(),
-        fullName: jsonPayload.containsKey('full_name')
-            ? jsonPayload['full_name']?.toString()
-            : 'Fashion Lover',
-        climateZone: jsonPayload['climate_zone']?.toString(),
-        stylePreferences: jsonPayload['style_preferences'] is Map
-            ? Map<String, dynamic>.from(jsonPayload['style_preferences'] as Map)
-            : null,
-      );
-    }
-
     final data = await _request(
       'PATCH',
       '/auth/me',
@@ -367,17 +330,6 @@ class ApiClient {
     String? genderPreference,
     Map<String, dynamic>? stylePreferences,
   }) async {
-    if (useMock) {
-      return UserProfile(
-        id: 'mock_user_1',
-        email: email ?? 'member@rewear.ai',
-        fullName: fullName ?? 'Fashion Lover',
-        climateZone: climateZone,
-        genderPreference: genderPreference,
-        stylePreferences: stylePreferences,
-      );
-    }
-
     final body = <String, dynamic>{
       if (email != null && email.trim().isNotEmpty)
         'email': email.trim().toLowerCase(),
@@ -399,18 +351,6 @@ class ApiClient {
     required String currentPassword,
     required String newPassword,
   }) async {
-    if (useMock) {
-      if (newPassword == currentPassword) {
-        throw const ApiException(
-          statusCode: 400,
-          message: 'New password must be different from the current password',
-        );
-      }
-      return const PasswordChangeResponse(
-        message: 'Password updated successfully',
-      );
-    }
-
     final data = await _request(
       'POST',
       '/auth/change-password',
@@ -429,12 +369,6 @@ class ApiClient {
     required String password,
     bool confirm = true,
   }) async {
-    if (useMock) {
-      setAuthToken(null);
-      PrivateImageCache.instance.clear();
-      return;
-    }
-
     await _request(
       'DELETE',
       '/auth/me',
@@ -459,41 +393,6 @@ class ApiClient {
     int skip = 0,
     int limit = 100,
   }) async {
-    if (useMock) {
-      return [
-        ClothingItem.fromJson({
-          'id': 'mock_1',
-          'name': 'White Shirt',
-          'category': 'Tops',
-          'image_url': '',
-          'dominant_hex_codes': <String>[],
-          'wear_count': 5,
-          'purchase_price': 799,
-          'is_uncertain': false,
-        }),
-        ClothingItem.fromJson({
-          'id': 'mock_2',
-          'name': 'Blue Jeans',
-          'category': 'Bottoms',
-          'image_url': '',
-          'dominant_hex_codes': <String>[],
-          'wear_count': 8,
-          'purchase_price': 1299,
-          'is_uncertain': false,
-        }),
-        ClothingItem.fromJson({
-          'id': 'mock_3',
-          'name': 'Black Dress',
-          'category': 'Dresses',
-          'image_url': '',
-          'dominant_hex_codes': <String>[],
-          'wear_count': 3,
-          'purchase_price': 1599,
-          'is_uncertain': false,
-        }),
-      ];
-    }
-
     final query = <String, String>{
       'include_archived': includeArchived.toString(),
       'skip': skip.toString(),
@@ -523,25 +422,11 @@ class ApiClient {
   }
 
   Future<ClothingItem> getWardrobeItem(String itemId) async {
-    if (useMock) {
-      final list = await getWardrobe();
-      return list.firstWhere(
-        (item) => item.id == itemId,
-        orElse: () => list.first,
-      );
-    }
-
     final data = await _request('GET', '/wardrobe/items/$itemId');
     return ClothingItem.fromJson(Map<String, dynamic>.from(data as Map));
   }
 
   Future<ClothingItem> addClothing(ClothingItem item) async {
-    if (useMock) {
-      return item.id.isEmpty
-          ? item.copyWith(id: 'mock_${DateTime.now().microsecondsSinceEpoch}')
-          : item;
-    }
-
     final data = await _request(
       'POST',
       '/wardrobe/items',
@@ -555,10 +440,6 @@ class ApiClient {
     String itemId,
     Map<String, dynamic> updates,
   ) async {
-    if (useMock) {
-      return ClothingItem.fromJson({'id': itemId, ...updates});
-    }
-
     final data = await _request(
       'PATCH',
       '/wardrobe/items/$itemId',
@@ -573,10 +454,6 @@ class ApiClient {
   }
 
   Future<bool> deleteClothing(String clothingId) async {
-    if (useMock) {
-      return true;
-    }
-
     await _request('DELETE', '/wardrobe/items/$clothingId');
     PrivateImageCache.instance.evictItem(clothingId);
     return true;
@@ -584,6 +461,9 @@ class ApiClient {
 
   /// Detects JPEG, PNG, or WebP from magic bytes to satisfy FastAPI's
   /// strict MIME/signature check in `POST /wardrobe/items/{item_id}/image`.
+  ///
+  /// Throws [ApiException] (415) for unrecognized non-image byte signatures
+  /// rather than silently labeling them as JPEG.
   static (MediaType, String) detectImageMimeAndExtension(Uint8List bytes) {
     if (bytes.length >= 3 &&
         bytes[0] == 0xFF &&
@@ -613,7 +493,10 @@ class ApiClient {
         bytes[11] == 0x50) {
       return (MediaType('image', 'webp'), 'webp');
     }
-    return (MediaType('image', 'jpeg'), 'jpg');
+    throw const ApiException(
+      statusCode: 415,
+      message: 'Unsupported image format. Please choose a JPEG, PNG, or WebP photo.',
+    );
   }
 
   Future<ClothingItem> uploadClothingImage(
@@ -621,15 +504,6 @@ class ApiClient {
     Uint8List imageBytes, {
     String? filename,
   }) async {
-    if (useMock) {
-      return ClothingItem(
-        id: itemId,
-        name: 'Uploaded Item',
-        category: 'Tops',
-        imageUrl: 'local://mock/$itemId.jpg',
-      );
-    }
-
     final (mediaType, ext) = detectImageMimeAndExtension(imageBytes);
     final effectiveFilename =
         (filename != null && filename.trim().isNotEmpty)
@@ -679,13 +553,10 @@ class ApiClient {
       return ClothingItem.fromJson(decoded);
     }
 
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
-
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
+    _notifyUnauthorized(
+      response.statusCode,
+      '/wardrobe/items/$itemId/image',
+    );
 
     throw ApiException(
       statusCode: response.statusCode,
@@ -739,13 +610,7 @@ class ApiClient {
       return response.bodyBytes;
     }
 
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
-
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
+    _notifyUnauthorized(response.statusCode, endpoint);
 
     throw ApiException(
       statusCode: response.statusCode,
@@ -762,18 +627,6 @@ class ApiClient {
     int colorClusters = 3,
     String? backbone,
   }) async {
-    if (useMock) {
-      return <String, dynamic>{
-        'category': 'shirt',
-        'predicted_category': 'shirt',
-        'confidence': 0.88,
-        'is_uncertain': false,
-        'color': 'White',
-        'color_palette_names': <String>['White', 'Beige'],
-        'dominant_hex_codes': <String>['#F5F5F0', '#EDE4D5'],
-      };
-    }
-
     final (mediaType, ext) = detectImageMimeAndExtension(imageBytes);
     final effectiveFilename =
         (filename != null && filename.trim().isNotEmpty)
@@ -828,13 +681,7 @@ class ApiClient {
           : <String, dynamic>{};
     }
 
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
-
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
+    _notifyUnauthorized(response.statusCode, '/wardrobe/analyze-preview');
 
     throw ApiException(
       statusCode: response.statusCode,
@@ -846,13 +693,6 @@ class ApiClient {
   /// Retrieves private image bytes via `GET /wardrobe/items/{item_id}/image`
   /// using the authenticated user's bearer token.
   Future<Uint8List> getWardrobeItemImage(String itemId) async {
-    if (useMock) {
-      throw const ApiException(
-        statusCode: 404,
-        message: 'No private remote image available in mock mode.',
-      );
-    }
-
     final trimmedId = itemId.trim();
     if (trimmedId.isEmpty) {
       throw const ApiException(
@@ -867,7 +707,7 @@ class ApiClient {
   /// Safe nullable convenience wrapper around `getWardrobeItemImage`.
   Future<Uint8List?> fetchClothingImageBytes(String itemId) async {
     final trimmedId = itemId.trim();
-    if (useMock || trimmedId.isEmpty) {
+    if (trimmedId.isEmpty) {
       return null;
     }
     try {
@@ -882,14 +722,6 @@ class ApiClient {
   Future<ClothingItemEmbeddingStatus> getWardrobeItemEmbeddingStatus(
     String itemId,
   ) async {
-    if (useMock) {
-      return ClothingItemEmbeddingStatus(
-        itemId: itemId,
-        exists: false,
-        modelVersion: 'resnet50-imagenet-v1',
-      );
-    }
-
     final trimmedId = itemId.trim();
     if (trimmedId.isEmpty) {
       throw const ApiException(
@@ -913,26 +745,6 @@ class ApiClient {
     String itemId, {
     WardrobeImageAnalyzeRequest options = const WardrobeImageAnalyzeRequest(),
   }) async {
-    if (useMock) {
-      return WardrobeImageAnalysisResult(
-        itemId: itemId,
-        category: 'Tops',
-        predictedCategory: 't-shirt',
-        confidence: 0.88,
-        isUncertain: false,
-        backbone: options.backbone ?? 'resnet50',
-        hasTrainedHead: false,
-        topPredictions: const [
-          VisionTopPrediction(category: 't-shirt', confidence: 0.88),
-        ],
-        color: 'white',
-        colorPaletteNames: const ['white', 'beige'],
-        dominantHexCodes: const ['#FFFFFF', '#E9DFCF'],
-        applied: options.applySuggestions,
-        embeddingPersisted: false,
-      );
-    }
-
     final trimmedId = itemId.trim();
     if (trimmedId.isEmpty) {
       throw const ApiException(
@@ -959,12 +771,6 @@ class ApiClient {
     int colorClusters = 3,
     String? backbone,
   }) async {
-    if (useMock) {
-      return <String, dynamic>{
-        'item_id': itemId,
-        'applied': applySuggestions,
-      };
-    }
     final data = await _request(
       'POST',
       '/wardrobe/items/$itemId/analyze',
@@ -992,10 +798,6 @@ class ApiClient {
     int skip = 0,
     int limit = 100,
   }) async {
-    if (useMock) {
-      return const [];
-    }
-
     final query = <String, String>{
       'skip': skip.toString(),
       'limit': limit.toString(),
@@ -1015,9 +817,6 @@ class ApiClient {
   }
 
   Future<OutfitModel> getOutfit(String outfitId) async {
-    if (useMock) {
-      return OutfitModel(id: outfitId, name: 'Mock Outfit');
-    }
     final data = await _request('GET', '/outfits/$outfitId');
     return OutfitModel.fromJson(Map<String, dynamic>.from(data as Map));
   }
@@ -1030,21 +829,6 @@ class ApiClient {
     bool isFavorite = false,
     List<String> clothingItemIds = const [],
   }) async {
-    if (useMock) {
-      return OutfitModel(
-        id: 'mock_outfit_${DateTime.now().millisecondsSinceEpoch}',
-        name: name,
-        description: description,
-        occasion: occasion,
-        season: season,
-        isFavorite: isFavorite,
-        items: [
-          for (var i = 0; i < clothingItemIds.length; i++)
-            OutfitItemDetail(clothingItemId: clothingItemIds[i], sortOrder: i),
-        ],
-      );
-    }
-
     final data = await _request(
       'POST',
       '/outfits',
@@ -1071,17 +855,6 @@ class ApiClient {
     bool? isFavorite,
     List<String>? clothingItemIds,
   }) async {
-    if (useMock) {
-      return OutfitModel(
-        id: outfitId,
-        name: name ?? 'Outfit',
-        description: description,
-        occasion: occasion,
-        season: season,
-        isFavorite: isFavorite ?? false,
-      );
-    }
-
     final data = await _request(
       'PATCH',
       '/outfits/$outfitId',
@@ -1099,7 +872,6 @@ class ApiClient {
   }
 
   Future<bool> deleteOutfit(String outfitId) async {
-    if (useMock) return true;
     await _request('DELETE', '/outfits/$outfitId');
     return true;
   }
@@ -1120,19 +892,6 @@ class ApiClient {
     if (clothingItemId == null && outfitId == null) {
       throw ArgumentError(
         'Either clothingItemId or outfitId must be provided.',
-      );
-    }
-
-    if (useMock) {
-      return WearLogEntry(
-        id: 'mock_log_${DateTime.now().millisecondsSinceEpoch}',
-        clothingItemId: clothingItemId,
-        outfitId: outfitId,
-        wornAt: wornAt ?? DateTime.now(),
-        occasion: occasion,
-        weatherCondition: weatherCondition,
-        temperatureC: temperatureC,
-        notes: notes,
       );
     }
 
@@ -1164,10 +923,6 @@ class ApiClient {
     double? temperatureC,
     String? notes,
   }) async {
-    if (useMock) {
-      return true;
-    }
-
     await createWearLog(
       clothingItemId: clothingId,
       outfitId: outfitId,
@@ -1187,8 +942,6 @@ class ApiClient {
     int skip = 0,
     int limit = 100,
   }) async {
-    if (useMock) return const [];
-
     final query = <String, String>{
       'skip': skip.toString(),
       'limit': limit.toString(),
@@ -1212,15 +965,11 @@ class ApiClient {
     String logId,
     Map<String, dynamic> updates,
   ) async {
-    if (useMock) {
-      return WearLogEntry(id: logId, wornAt: DateTime.now());
-    }
     final data = await _request('PATCH', '/wear-logs/$logId', body: updates);
     return WearLogEntry.fromJson(Map<String, dynamic>.from(data as Map));
   }
 
   Future<bool> deleteWearLog(String logId) async {
-    if (useMock) return true;
     await _request('DELETE', '/wear-logs/$logId');
     return true;
   }
@@ -1232,14 +981,6 @@ class ApiClient {
   Future<AnalyticsOverview> getAnalyticsOverview({
     bool includeArchived = false,
   }) async {
-    if (useMock) {
-      return const AnalyticsOverview(
-        totalWardrobeItems: 3,
-        totalOutfits: 0,
-        totalWearLogs: 16,
-      );
-    }
-
     final data = await _request(
       'GET',
       '/analytics/overview',
@@ -1251,19 +992,6 @@ class ApiClient {
   Future<WardrobeDistribution> getWardrobeDistribution({
     bool includeArchived = false,
   }) async {
-    if (useMock) {
-      return const WardrobeDistribution(
-        totalItems: 3,
-        byCategory: [
-          DistributionBucket(label: 'Tops', count: 1),
-          DistributionBucket(label: 'Bottoms', count: 1),
-          DistributionBucket(label: 'Dresses', count: 1),
-        ],
-        byColor: [],
-        bySeason: [],
-      );
-    }
-
     final data = await _request(
       'GET',
       '/analytics/wardrobe-distribution',
@@ -1275,10 +1003,6 @@ class ApiClient {
   }
 
   Future<WearFrequency> getWearFrequency({int? year}) async {
-    if (useMock) {
-      return WearFrequency(year: year, totalWears: 0, months: const []);
-    }
-
     final data = await _request(
       'GET',
       '/analytics/wear-frequency',
@@ -1294,16 +1018,6 @@ class ApiClient {
     int skip = 0,
     int limit = 20,
   }) async {
-    if (useMock) {
-      return UnusedItemsReport(
-        total: 0,
-        skip: skip,
-        limit: limit,
-        days: days,
-        items: const [],
-      );
-    }
-
     final query = <String, String>{
       if (days != null) 'days': days.toString(),
       'include_never_worn': includeNeverWorn.toString(),
@@ -1324,10 +1038,6 @@ class ApiClient {
     int skip = 0,
     int limit = 20,
   }) async {
-    if (useMock) {
-      return const OutfitUsageReport(totalOutfits: 0, outfits: []);
-    }
-
     final data = await _request(
       'GET',
       '/analytics/outfit-usage',
@@ -1342,15 +1052,6 @@ class ApiClient {
   Future<WardrobeUtilization> getWardrobeUtilization({
     bool includeArchived = false,
   }) async {
-    if (useMock) {
-      return const WardrobeUtilization(
-        totalItems: 3,
-        wornItems: 3,
-        unwornItems: 0,
-        utilizationPercentage: 100.0,
-      );
-    }
-
     final data = await _request(
       'GET',
       '/analytics/wardrobe-utilization',
@@ -1398,26 +1099,6 @@ class ApiClient {
     int topK = 3,
   }) async {
     final clampedTopK = topK.clamp(1, 10);
-    if (useMock) {
-      return RecommendationGenerationResponse(
-        status: 'ok',
-        generatedCount: 1,
-        recommendations: [
-          OutfitRecommendation(
-            id: 'mock_rec_1',
-            title: '${(occasion ?? 'Casual').trim().isEmpty ? 'Casual' : occasion!.trim()} Outfit #1',
-            occasion: occasion ?? 'casual',
-            rationale: 'Simulated recommendation using mock wardrobe items.',
-            description: 'Simulated recommendation using mock wardrobe items.',
-            clothingItemIds: const ['mock_1', 'mock_2'],
-            confidenceScore: 0.86,
-            compatibilityScore: 86.0,
-            status: 'pending',
-          ),
-        ],
-      );
-    }
-
     final data = await _request(
       'POST',
       '$_resolvedRecommendationsBase/outfits',
@@ -1446,20 +1127,18 @@ class ApiClient {
     String? genderPreference,
     String? occasion,
     String? weather,
+    String? weatherCondition,
     int skip = 0,
     int limit = 20,
   }) async {
     final safeSkip = skip < 0 ? 0 : skip;
     final safeLimit = limit.clamp(1, 100);
 
-    if (useMock) {
-      return RecommendationListResponse(
-        total: 0,
-        skip: safeSkip,
-        limit: safeLimit,
-        items: const [],
-      );
-    }
+    final trimmedGender = genderPreference?.trim();
+    final trimmedOccasion = occasion?.trim();
+    final normalizedWeather = normalizeWeatherConditionForBackend(
+      weatherCondition ?? weather,
+    );
 
     final query = <String, String>{
       'skip': safeSkip.toString(),
@@ -1467,14 +1146,16 @@ class ApiClient {
       if (status != null && status.trim().isNotEmpty) 'status': status.trim(),
       if (recommendationType != null && recommendationType.trim().isNotEmpty)
         'recommendation_type': recommendationType.trim(),
-      if (genderPreference != null && genderPreference.trim().isNotEmpty)
-        'gender_preference': genderPreference.trim(),
-      if (occasion != null && occasion.trim().isNotEmpty && occasion != 'All')
-        'occasion': occasion.trim(),
-      if (weather != null &&
-          weather.trim().isNotEmpty &&
-          weather != 'Any weather')
-        'weather': weather.trim(),
+      if (trimmedGender != null &&
+          trimmedGender.isNotEmpty &&
+          trimmedGender.toLowerCase() != 'all')
+        'gender_preference': trimmedGender,
+      if (trimmedOccasion != null &&
+          trimmedOccasion.isNotEmpty &&
+          trimmedOccasion.toLowerCase() != 'all')
+        'occasion': trimmedOccasion.toLowerCase(),
+      if (normalizedWeather.isNotEmpty)
+        'weather_condition': normalizedWeather,
     };
 
     final data = await _request(
@@ -1515,63 +1196,37 @@ class ApiClient {
     String? weatherCondition,
     double? temperatureC,
     int topK = 5,
-    bool? fallbackOnMissingRoute,
     int skip = 0,
     int limit = 20,
   }) async {
     final customEndpoint = recommendationsEndpoint?.trim();
-    final effectiveFallback =
-        fallbackOnMissingRoute ?? (customEndpoint == null || customEndpoint.isEmpty);
-
-    if (useMock) return const [];
-
-    if ((customEndpoint == null || customEndpoint.isEmpty) && effectiveFallback) {
-      return const [];
-    }
-
     final effectiveWeather = weatherCondition ?? weather;
-    try {
-      if (customEndpoint != null &&
-          customEndpoint.endsWith('/outfits')) {
-        final generated = await generateOutfitRecommendations(
-          occasion: occasion,
-          season: season,
-          weatherCondition: effectiveWeather,
-          temperatureC: temperatureC,
-          genderPreference: genderPreference,
-          topK: topK,
-        );
-        return generated.recommendations;
-      }
-
-      final page = await getRecommendationsPage(
-        status: status,
-        recommendationType: recommendationType,
-        genderPreference: genderPreference,
+    if (customEndpoint != null && customEndpoint.endsWith('/outfits')) {
+      final generated = await generateOutfitRecommendations(
         occasion: occasion,
-        weather: effectiveWeather,
-        skip: skip,
-        limit: limit,
+        season: season,
+        weatherCondition: effectiveWeather,
+        temperatureC: temperatureC,
+        genderPreference: genderPreference,
+        topK: topK,
       );
-      return page.items;
-    } on ApiException catch (e) {
-      if (effectiveFallback &&
-          (e.statusCode == 404 || e.statusCode == 501)) {
-        return const [];
-      }
-      rethrow;
+      return generated.recommendations;
     }
+
+    final page = await getRecommendationsPage(
+      status: status,
+      recommendationType: recommendationType,
+      genderPreference: genderPreference,
+      occasion: occasion,
+      weatherCondition: effectiveWeather,
+      skip: skip,
+      limit: limit,
+    );
+    return page.items;
   }
 
   /// Retrieves a single recommendation via `GET /recommendations/{recommendation_id}`.
   Future<OutfitRecommendation> getRecommendation(String recommendationId) async {
-    if (useMock) {
-      return OutfitRecommendation(
-        id: recommendationId,
-        title: 'Mock Outfit Recommendation',
-      );
-    }
-
     final data = await _request(
       'GET',
       '$_resolvedRecommendationsBase/$recommendationId',
@@ -1586,14 +1241,6 @@ class ApiClient {
     String recommendationId,
     String status,
   ) async {
-    if (useMock) {
-      return OutfitRecommendation(
-        id: recommendationId,
-        title: 'Mock Outfit Recommendation',
-        status: status,
-      );
-    }
-
     final data = await _request(
       'PATCH',
       '$_resolvedRecommendationsBase/$recommendationId',
@@ -1614,17 +1261,6 @@ class ApiClient {
     String? season,
     bool isFavorite = false,
   }) async {
-    if (useMock) {
-      return OutfitModel(
-        id: 'mock_outfit_${DateTime.now().millisecondsSinceEpoch}',
-        name: name ?? 'Recommended Outfit',
-        description: description,
-        occasion: occasion,
-        season: season,
-        isFavorite: isFavorite,
-      );
-    }
-
     final data = await _request(
       'POST',
       '$_resolvedRecommendationsBase/$recommendationId/save-outfit',
@@ -1645,7 +1281,6 @@ class ApiClient {
 
   /// Deletes a persisted recommendation via `DELETE /recommendations/{recommendation_id}`.
   Future<bool> deleteRecommendation(String recommendationId) async {
-    if (useMock) return true;
     await _request('DELETE', '$_resolvedRecommendationsBase/$recommendationId');
     return true;
   }
@@ -1657,18 +1292,6 @@ class ApiClient {
     DateTime? cutoffTime,
   }) async {
     final normalizedMode = mode == 'baseline' ? 'baseline' : 'ml';
-    if (useMock) {
-      return UsagePredictionGenerationResponse(
-        status: 'not_enough_data',
-        detail: 'Log more wears to unlock forecast.',
-        mode: normalizedMode,
-        modelSource: 'mock',
-        userTotalLogs: 5,
-        forecastedCount: 0,
-        notEnoughDataCount: 0,
-      );
-    }
-
     final data = await _request(
       'POST',
       _resolvedUsagePredictionsBase,
@@ -1698,24 +1321,6 @@ class ApiClient {
   }) async {
     final safeSkip = skip < 0 ? 0 : skip;
     final safeLimit = limit.clamp(1, 100);
-
-    if (useMock) {
-      return UsagePredictionListResponse(
-        total: 1,
-        skip: safeSkip,
-        limit: safeLimit,
-        items: [
-          UsagePrediction.fromJson({
-            'status': 'not_enough_data',
-            'current_cost_per_wear': 160,
-            'predicted_cost_per_wear_30_days': 120,
-            'total_wears': 5,
-            'predicted_wears': 7,
-            'message': 'Log more wears to unlock forecast.',
-          }),
-        ],
-      );
-    }
 
     final query = <String, String>{
       'skip': safeSkip.toString(),
@@ -1758,18 +1363,6 @@ class ApiClient {
 
   /// Retrieves a single usage prediction via `GET /usage-predictions/{prediction_id}`.
   Future<UsagePrediction> getUsagePredictionById(String predictionId) async {
-    if (useMock) {
-      return UsagePrediction.fromJson({
-        'id': predictionId,
-        'status': 'not_enough_data',
-        'current_cost_per_wear': 160,
-        'predicted_cost_per_wear_30_days': 120,
-        'total_wears': 5,
-        'predicted_wears': 7,
-        'message': 'Log more wears to unlock forecast.',
-      });
-    }
-
     final data = await _request(
       'GET',
       '$_resolvedUsagePredictionsBase/$predictionId',
@@ -1781,7 +1374,6 @@ class ApiClient {
 
   /// Deletes a persisted usage prediction via `DELETE /usage-predictions/{prediction_id}`.
   Future<bool> deleteUsagePrediction(String predictionId) async {
-    if (useMock) return true;
     await _request('DELETE', '$_resolvedUsagePredictionsBase/$predictionId');
     return true;
   }
@@ -1793,18 +1385,6 @@ class ApiClient {
     bool generateIfEmpty = false,
     String mode = 'ml',
   }) async {
-    if (useMock) {
-      final mock = UsagePrediction.fromJson({
-        'status': 'not_enough_data',
-        'current_cost_per_wear': 160,
-        'predicted_cost_per_wear_30_days': 120,
-        'total_wears': 5,
-        'predicted_wears': 7,
-        'message': 'Log more wears to unlock forecast.',
-      });
-      return (mock, <UsagePrediction>[mock]);
-    }
-
     final data = await _request(
       'GET',
       _resolvedUsagePredictionsBase,
@@ -1847,43 +1427,24 @@ class ApiClient {
     bool? generateIfEmpty,
     List<String>? clothingItemIds,
     String mode = 'ml',
-    bool fallbackOnMissingRoute = false,
   }) async {
-    UsagePrediction mockPrediction() => UsagePrediction.fromJson({
-      'status': 'not_enough_data',
-      'current_cost_per_wear': 160,
-      'predicted_cost_per_wear_30_days': 120,
-      'total_wears': 5,
-      'predicted_wears': 7,
-      'message': 'Log more wears to unlock forecast.',
-    });
-
-    if (useMock) return mockPrediction();
-
     final hasCustomEndpoint =
         usagePredictionEndpoint != null &&
         usagePredictionEndpoint!.trim().isNotEmpty;
     if ((hasCustomEndpoint && generateIfEmpty == null) ||
         (clothingItemIds != null && clothingItemIds.isNotEmpty)) {
-      try {
-        final data = await _request(
-          'POST',
-          _resolvedUsagePredictionsBase,
-          body: {
-            if (clothingItemIds != null && clothingItemIds.isNotEmpty)
-              'clothing_item_ids': clothingItemIds,
-            'mode': mode,
-          },
-        );
-        return UsagePrediction.fromJson(
-          _requireMap(data, context: 'usage prediction'),
-        );
-      } on ApiException catch (e) {
-        if (fallbackOnMissingRoute && e.statusCode == 404) {
-          return mockPrediction();
-        }
-        rethrow;
-      }
+      final data = await _request(
+        'POST',
+        _resolvedUsagePredictionsBase,
+        body: {
+          if (clothingItemIds != null && clothingItemIds.isNotEmpty)
+            'clothing_item_ids': clothingItemIds,
+          'mode': mode,
+        },
+      );
+      return UsagePrediction.fromJson(
+        _requireMap(data, context: 'usage prediction'),
+      );
     }
 
     final (summary, _) = await getUsagePredictionWithItems(
@@ -2008,9 +1569,7 @@ class ApiClient {
       ).withNormalizedPercentages();
     }
 
-    if (response.statusCode == 401 && authToken != null) {
-      onUnauthorized?.call();
-    }
+    _notifyUnauthorized(response.statusCode, _resolvedPurchaseChecksBase);
 
     throw ApiException(
       statusCode: response.statusCode,
@@ -2035,24 +1594,6 @@ class ApiClient {
     int? colorClusters,
     String? backbone,
   }) async {
-    if (useMock) {
-      return PurchaseCheckResult(
-        id: 'mock_pc_${DateTime.now().millisecondsSinceEpoch}',
-        itemName: itemName ?? 'Prospective Item',
-        category: category ?? 'Tops',
-        price: price,
-        redundancyScore: 35,
-        verdict: 'Consider Buying',
-        compatibilityScore: 85,
-        compatibilityScoreOrNull: 85,
-        explanation:
-            'This is a mock result. Connect the AI purchase-check API for real analysis.',
-        similarItems: const ['White Shirt'],
-        recommendation:
-            'Compare this item with your existing wardrobe before purchasing.',
-      );
-    }
-
     if (imageBytes.isEmpty) {
       throw const ApiException(
         statusCode: 400,
@@ -2092,20 +1633,6 @@ class ApiClient {
     String? imageBase64,
     String? filename,
   }) async {
-    if (useMock) {
-      return const PurchaseCheckResult(
-        redundancyScore: 35,
-        verdict: 'Consider Buying',
-        compatibilityScore: 85,
-        compatibilityScoreOrNull: 85,
-        explanation:
-            'This is a mock result. Connect the AI purchase-check API for real analysis.',
-        similarItems: ['White Shirt'],
-        recommendation:
-            'Compare this item with your existing wardrobe before purchasing.',
-      );
-    }
-
     Uint8List? resolvedBytes = imageBytes;
     if ((resolvedBytes == null || resolvedBytes.isEmpty) &&
         imageBase64 != null &&
@@ -2137,7 +1664,7 @@ class ApiClient {
     );
   }
 
-  /// Calls [purchaseCheckEndpoint] (`POST /purchase-checks`) as multipart
+  /// Calls [submitPurchaseCheck] (`POST /purchase-checks`) as multipart
   /// form-data with binary image upload in field `file`.
   Future<PurchaseCheckResult> checkPurchase({
     String? name,
@@ -2151,54 +1678,20 @@ class ApiClient {
     Uint8List? imageBytes,
     String? imageBase64,
     String? filename,
-    bool fallbackOnMissingRoute = false,
-  }) async {
-    PurchaseCheckResult mockResult() => const PurchaseCheckResult(
-      redundancyScore: 35,
-      verdict: 'Consider Buying',
-      compatibilityScore: 85,
-      compatibilityScoreOrNull: 85,
-      explanation:
-          'This is a mock result. Connect the AI purchase-check API for real analysis.',
-      similarItems: ['White Shirt'],
-      recommendation:
-          'Compare this item with your existing wardrobe before purchasing.',
+  }) {
+    return submitPurchaseCheck(
+      name: name,
+      category: category,
+      brand: brand,
+      price: price,
+      occasion: occasion,
+      season: season,
+      weatherCondition: weatherCondition,
+      temperatureC: temperatureC,
+      imageBytes: imageBytes,
+      imageBase64: imageBase64,
+      filename: filename,
     );
-
-    final endpoint = purchaseCheckEndpoint?.trim();
-    if (useMock) {
-      return mockResult();
-    }
-    if (endpoint == null || endpoint.isEmpty) {
-      if (fallbackOnMissingRoute) {
-        return mockResult();
-      }
-      throw const ApiException(
-        statusCode: 501,
-        message: 'Purchase check endpoint is pending backend implementation.',
-      );
-    }
-
-    try {
-      return await submitPurchaseCheck(
-        name: name,
-        category: category,
-        brand: brand,
-        price: price,
-        occasion: occasion,
-        season: season,
-        weatherCondition: weatherCondition,
-        temperatureC: temperatureC,
-        imageBytes: imageBytes,
-        imageBase64: imageBase64,
-        filename: filename,
-      );
-    } on ApiException catch (e) {
-      if (e.statusCode == 404 && fallbackOnMissingRoute) {
-        return mockResult();
-      }
-      rethrow;
-    }
   }
 
   /// Lists persisted purchase checks via `GET /purchase-checks`.
@@ -2209,15 +1702,6 @@ class ApiClient {
   }) async {
     final safeSkip = skip < 0 ? 0 : skip;
     final safeLimit = limit.clamp(1, 100);
-
-    if (useMock) {
-      return PurchaseCheckListResponse(
-        total: 0,
-        skip: safeSkip,
-        limit: safeLimit,
-        items: const [],
-      );
-    }
 
     final query = <String, String>{
       'skip': safeSkip.toString(),
@@ -2238,17 +1722,6 @@ class ApiClient {
 
   /// Retrieves a single persisted purchase check via `GET /purchase-checks/{check_id}`.
   Future<PurchaseCheckResult> getPurchaseCheck(String checkId) async {
-    if (useMock) {
-      return PurchaseCheckResult(
-        id: checkId,
-        itemName: 'Mock Item',
-        redundancyScore: 35,
-        verdict: 'unique',
-        compatibilityScore: 85,
-        compatibilityScoreOrNull: 85,
-      );
-    }
-
     final data = await _request(
       'GET',
       '$_resolvedPurchaseChecksBase/$checkId',
@@ -2260,13 +1733,6 @@ class ApiClient {
 
   /// Retrieves private candidate image bytes via `GET /purchase-checks/{check_id}/image`.
   Future<Uint8List> getPurchaseCheckImage(String checkId) async {
-    if (useMock) {
-      throw const ApiException(
-        statusCode: 404,
-        message: 'No private remote image available in mock mode.',
-      );
-    }
-
     final trimmedId = checkId.trim();
     if (trimmedId.isEmpty) {
       throw const ApiException(
@@ -2280,10 +1746,175 @@ class ApiClient {
 
   /// Deletes a persisted purchase check via `DELETE /purchase-checks/{check_id}`.
   Future<bool> deletePurchaseCheck(String checkId) async {
-    if (useMock) return true;
     await _request('DELETE', '$_resolvedPurchaseChecksBase/$checkId');
     PrivateImageCache.instance.evictItem('pc:$checkId');
     return true;
+  }
+
+  // --------------------------------------------------
+  // 8. VIRTUAL TRY-ON (`POST /try-on`)
+  // --------------------------------------------------
+
+  static const int _maxTryOnUploadBytes = 5 * 1024 * 1024;
+
+  /// Requests a local non-generative 2D garment fitting preview via
+  /// authenticated multipart `POST /try-on`.
+  Future<VirtualTryOnResult> requestVirtualTryOn({
+    required Uint8List personImageBytes,
+    String? personFilename,
+    String? garmentItemId,
+    Uint8List? garmentImageBytes,
+    String? garmentFilename,
+    String? garmentCategory,
+    required bool consent,
+    String outputFormat = 'PNG',
+    Duration? timeout,
+  }) async {
+    if (!consent) {
+      throw const ApiException(
+        statusCode: 400,
+        message: 'Explicit user consent is required before running Virtual Try-On.',
+      );
+    }
+
+    final token = authToken?.trim() ?? '';
+    if (token.isEmpty) {
+      throw const ApiException(
+        statusCode: 401,
+        message: 'Authentication is required for Virtual Try-On.',
+      );
+    }
+
+    if (personImageBytes.isEmpty) {
+      throw const ApiException(
+        statusCode: 400,
+        message: 'Please upload your photo before running Virtual Try-On.',
+      );
+    }
+    if (personImageBytes.length > _maxTryOnUploadBytes) {
+      throw const ApiException(
+        statusCode: 413,
+        message: 'Person photo exceeds the 5 MB upload limit.',
+      );
+    }
+
+    final trimmedItemId = garmentItemId?.trim() ?? '';
+    final hasItemId = trimmedItemId.isNotEmpty;
+    final hasGarmentBytes =
+        garmentImageBytes != null && garmentImageBytes.isNotEmpty;
+    if (hasItemId && hasGarmentBytes) {
+      throw const ApiException(
+        statusCode: 400,
+        message: 'Select either a wardrobe item or a garment photo, not both.',
+      );
+    }
+    if (!hasItemId && !hasGarmentBytes) {
+      throw const ApiException(
+        statusCode: 400,
+        message: 'Please select a wardrobe item or upload a garment photo.',
+      );
+    }
+
+    final (personMediaType, personExt) =
+        detectImageMimeAndExtension(personImageBytes);
+    final effectivePersonFilename =
+        (personFilename != null && personFilename.trim().isNotEmpty)
+            ? personFilename.trim()
+            : 'person.$personExt';
+
+    final request = http.MultipartRequest('POST', _buildUri('/try-on'));
+    request.headers['Authorization'] = 'Bearer $token';
+    request.fields['consent'] = 'true';
+    request.fields['output_format'] =
+        outputFormat.trim().isEmpty ? 'PNG' : outputFormat.trim().toUpperCase();
+
+    final cleanCategory = garmentCategory?.trim();
+    if (cleanCategory != null && cleanCategory.isNotEmpty) {
+      request.fields['garment_category'] = cleanCategory;
+    }
+
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'person_image',
+        personImageBytes,
+        filename: effectivePersonFilename,
+        contentType: personMediaType,
+      ),
+    );
+
+    if (hasItemId) {
+      request.fields['garment_item_id'] = trimmedItemId;
+    } else {
+      final gBytes = garmentImageBytes!;
+      if (gBytes.length > _maxTryOnUploadBytes) {
+        throw const ApiException(
+          statusCode: 413,
+          message: 'Garment photo exceeds the 5 MB upload limit.',
+        );
+      }
+      final (garmentMediaType, garmentExt) =
+          detectImageMimeAndExtension(gBytes);
+      final effectiveGarmentFilename =
+          (garmentFilename != null && garmentFilename.trim().isNotEmpty)
+              ? garmentFilename.trim()
+              : 'garment.$garmentExt';
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'garment_image',
+          gBytes,
+          filename: effectiveGarmentFilename,
+          contentType: garmentMediaType,
+        ),
+      );
+    }
+
+    final effectiveTimeout = timeout ?? const Duration(seconds: 45);
+    late http.Response response;
+    try {
+      final streamed = await _client.send(request).timeout(effectiveTimeout);
+      response =
+          await http.Response.fromStream(streamed).timeout(effectiveTimeout);
+    } on TimeoutException {
+      throw ApiException(
+        statusCode: 408,
+        message:
+            'Virtual Try-On timed out after ${effectiveTimeout.inSeconds}s.',
+        isNetworkError: true,
+        isTimeout: true,
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        message: 'Network error reaching $baseUrl: ${e.message}',
+        isNetworkError: true,
+      );
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      try {
+        final decoded = jsonDecode(response.body);
+        final parsed = VirtualTryOnResult.fromJson(
+          _requireMap(decoded, context: 'virtual try-on preview'),
+        );
+        if (parsed.decodedImageBytes() == null) {
+          throw const FormatException('Malformed preview data URI.');
+        }
+        return parsed;
+      } on FormatException {
+        throw const ApiException(
+          statusCode: 502,
+          message: 'Server returned an invalid or unreadable try-on preview.',
+        );
+      }
+    }
+
+    _notifyUnauthorized(response.statusCode, '/try-on');
+
+    throw ApiException(
+      statusCode: response.statusCode,
+      message: _extractErrorMessage(response.statusCode, response.body),
+      responseBody: response.body,
+    );
   }
 
   // --------------------------------------------------

@@ -68,6 +68,19 @@ class PurchaseCheckResult {
 
   bool get hasCompatibilityScore => compatibilityScoreOrNull != null;
 
+  String get formattedVerdict {
+    switch (verdict.trim().toLowerCase()) {
+      case 'redundant':
+        return 'Redundant';
+      case 'unique':
+        return 'Unique Addition';
+      case 'consider_buying':
+        return 'Consider Buying';
+      default:
+        return verdict.trim().isEmpty ? 'Unknown' : verdict;
+    }
+  }
+
   /// Scales unit-interval (`0.0-1.0`) scores returned by FastAPI to `0-100%`
   /// for UI rendering while preserving explicit null compatibility scores.
   PurchaseCheckResult withNormalizedPercentages() {

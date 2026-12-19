@@ -6,12 +6,6 @@ class ApiConfig {
 
   static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
 
-  /// Enables mock/fallback API responses globally via `--dart-define=USE_MOCK_API=true`.
-  static const bool defaultUseMock = bool.fromEnvironment(
-    'USE_MOCK_API',
-    defaultValue: false,
-  );
-
   /// Default HTTP timeout for JSON API calls.
   static const Duration requestTimeout = Duration(seconds: 15);
 

@@ -49,7 +49,7 @@ class _AuthPageState extends State<AuthPage> {
       _apiClient = widget.apiClient!;
       _ownsApiClient = false;
     } else {
-      _apiClient = ApiClient(useMock: false);
+      _apiClient = ApiClient();
       _ownsApiClient = true;
     }
   }

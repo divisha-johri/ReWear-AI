@@ -18,6 +18,7 @@ class DailyWearPage extends StatefulWidget {
   final bool isAuthenticated;
   final int syncVersion;
   final FutureOr<void> Function()? onWearLogged;
+  final Future<void> Function()? onSessionExpired;
 
   const DailyWearPage({
     super.key,
@@ -25,6 +26,7 @@ class DailyWearPage extends StatefulWidget {
     this.isAuthenticated = false,
     this.syncVersion = 0,
     this.onWearLogged,
+    this.onSessionExpired,
   });
 
   @override
@@ -67,15 +69,40 @@ class _DailyWearPageState extends State<DailyWearPage> {
 
   Future<void> _loadWardrobeAndTodayLog() async {
     try {
+      var items = await LocalWardrobeStorage.loadWardrobe();
+
       if (widget.isAuthenticated && widget.apiClient != null) {
         try {
-          await OfflineSyncService.instance.syncAll(widget.apiClient!);
+          final report = await OfflineSyncService.instance.syncAll(
+            widget.apiClient!,
+            onUnauthorized: widget.onSessionExpired,
+          );
+          items = await LocalWardrobeStorage.loadWardrobe();
+          if (!report.pausedDueToAuth) {
+            final remoteItems = await widget.apiClient!.getWardrobe(limit: 100);
+            items = await OfflineSyncService.instance.mergeRemoteWardrobe(
+              remoteItems,
+              items,
+            );
+            await LocalWardrobeStorage.saveWardrobe(items);
+
+            final wearLogs = await widget.apiClient!.getWearLogs(limit: 200);
+            await LocalWardrobeStorage.syncDailyLogsFromWearLogs(
+              wearLogs,
+              wardrobeItems: items,
+            );
+          }
+        } on ApiException catch (e) {
+          if (e.isUnauthorized) {
+            await widget.onSessionExpired?.call();
+          } else {
+            debugPrint('DailyWearPage remote load skipped while offline: $e');
+          }
         } catch (e) {
           debugPrint('DailyWearPage sync skipped while offline: $e');
         }
       }
 
-      final items = await LocalWardrobeStorage.loadWardrobe();
       final savedToday = await LocalWardrobeStorage.loadWornIdsForDate();
       final allLogs = await LocalWardrobeStorage.loadAllDailyLogs();
 
@@ -131,6 +158,9 @@ class _DailyWearPageState extends State<DailyWearPage> {
           await widget.apiClient!.createWearLog(clothingItemId: itemId);
         } catch (e) {
           debugPrint('Backend wear log failed, queueing offline: $e');
+          if (e is ApiException && e.isUnauthorized) {
+            await widget.onSessionExpired?.call();
+          }
           if (OfflineSyncService.isTransientFailure(e) ||
               (e is ApiException && e.isUnauthorized) ||
               e is! ApiException) {
@@ -164,7 +194,6 @@ class _DailyWearPageState extends State<DailyWearPage> {
         context,
         '${item['name'] ?? 'Item'} marked as worn!',
       );
-      widget.onWearLogged?.call();
     } catch (error) {
       if (!mounted) return;
       AppFeedback.showError(context, 'Could not log wear: $error');

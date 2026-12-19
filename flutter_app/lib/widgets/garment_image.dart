@@ -67,7 +67,6 @@ class _GarmentImageState extends State<GarmentImage> {
   int _requestGeneration = 0;
   String? _lastAuthToken;
   String? _lastBaseUrl;
-  bool? _lastUseMock;
 
   PrivateImageCache get _cache =>
       widget.imageCache ?? PrivateImageCache.instance;
@@ -83,7 +82,6 @@ class _GarmentImageState extends State<GarmentImage> {
     super.didUpdateWidget(oldWidget);
     final authChanged = widget.apiClient?.authToken != _lastAuthToken;
     final baseChanged = widget.apiClient?.baseUrl != _lastBaseUrl;
-    final mockChanged = widget.apiClient?.useMock != _lastUseMock;
     if (oldWidget.itemId != widget.itemId ||
         oldWidget.purchaseCheckId != widget.purchaseCheckId ||
         oldWidget.imageUrl != widget.imageUrl ||
@@ -91,8 +89,7 @@ class _GarmentImageState extends State<GarmentImage> {
         oldWidget.apiClient != widget.apiClient ||
         oldWidget.imageCache != widget.imageCache ||
         authChanged ||
-        baseChanged ||
-        mockChanged) {
+        baseChanged) {
       _syncSource();
     }
   }
@@ -153,7 +150,6 @@ class _GarmentImageState extends State<GarmentImage> {
     _requestGeneration++;
     _lastAuthToken = widget.apiClient?.authToken;
     _lastBaseUrl = widget.apiClient?.baseUrl;
-    _lastUseMock = widget.apiClient?.useMock;
 
     if (widget.imageBase64.isNotEmpty) {
       _status = _PrivateImageStatus.idle;
@@ -173,7 +169,6 @@ class _GarmentImageState extends State<GarmentImage> {
     final cacheItemKey = isPurchaseCheck ? 'pc:$effectiveId' : effectiveId;
     final canFetchPrivate =
         client != null &&
-        !client.useMock &&
         (client.authToken?.isNotEmpty ?? false) &&
         effectiveId.isNotEmpty &&
         !effectiveId.startsWith('wardrobe_');

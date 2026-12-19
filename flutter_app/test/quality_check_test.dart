@@ -2,10 +2,13 @@ import 'dart:convert';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+// ignore: depend_on_referenced_packages
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_app/main.dart';
@@ -13,6 +16,19 @@ import 'package:flutter_app/models/clothing_item.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/local_wardrobe_storage.dart';
 import 'package:flutter_app/virtual_try_on_page.dart';
+
+class _QcPickerPlatform extends ImagePickerPlatform {
+  final XFile file;
+  _QcPickerPlatform(this.file);
+
+  @override
+  Future<XFile?> getImageFromSource({
+    required ImageSource source,
+    ImagePickerOptions options = const ImagePickerOptions(),
+  }) async {
+    return file;
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -61,14 +77,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Profile'));
       await tester.pumpAndSettle();
-      expect(find.text('Mock API Mode'), findsOneWidget);
-
-      // Toggle Mock API Mode switch
-      final mockSwitch = find.byType(Switch);
-      await tester.ensureVisible(mockSwitch);
-      await tester.tap(mockSwitch);
-      await tester.pumpAndSettle();
-      expect(find.text('Switched to Mock API Mode.'), findsOneWidget);
+      expect(find.text('Profile & Settings'), findsOneWidget);
+      expect(find.text('Mock API Mode'), findsNothing);
+      expect(find.byType(Switch), findsNothing);
 
       // Navigate Profile -> PurchaseCheckPage
       final buyCheckBtn = find.text('Check Before You Buy');
@@ -282,7 +293,6 @@ void main() {
       );
 
       final api = ApiClient(
-        useMock: false,
         authToken: 'tok',
         purchaseCheckEndpoint: '/purchase-checks',
         client: MockClient(
@@ -313,6 +323,39 @@ void main() {
       await tester.ensureVisible(analyseBtn);
       await tester.tap(analyseBtn);
       await tester.pumpAndSettle();
+      expect(
+        find.text('Upload a garment photo before running a purchase check.'),
+        findsWidgets,
+      );
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      final validPng = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]);
+      final prevPicker = ImagePickerPlatform.instance;
+      ImagePickerPlatform.instance = _QcPickerPlatform(
+        XFile.fromData(validPng, name: 'cotton_shirt.png'),
+      );
+      addTearDown(() => ImagePickerPlatform.instance = prevPicker);
+
+      await tester.ensureVisible(find.text('Upload purchase photo'));
+      await tester.tap(find.text('Upload purchase photo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Choose from Gallery'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(analyseBtn);
+      await tester.tap(analyseBtn);
+      await tester.pumpAndSettle();
 
       expect(find.text('Your Purchase Analysis'), findsNothing);
       expect(find.textContaining('Purchase-check ML service unavailable'), findsWidgets);
@@ -332,29 +375,112 @@ void main() {
       expect(find.textContaining('Please upload your photo'), findsOneWidget);
     });
 
-    test('ApiClient mock mode covers wardrobe, outfits, wear logs, purchase check, and analytics', () async {
-      final api = ApiClient(useMock: true);
+    test('ApiClient live FastAPI requests cover wardrobe, outfits, wear logs, purchase check, and analytics using configured baseUrl', () async {
+      final requestedUrls = <String>[];
+      final validPng = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]);
+
+      final mockHttp = MockClient((request) async {
+        requestedUrls.add('${request.method} ${request.url}');
+        if (request.method == 'POST' && request.url.path == '/wardrobe/items') {
+          return http.Response(
+            jsonEncode({
+              'id': 'item-live-1',
+              'name': 'Live Dress',
+              'category': 'dress',
+              'wear_count': 0,
+            }),
+            201,
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/outfits') {
+          return http.Response(
+            jsonEncode({
+              'id': 'outfit-live-1',
+              'name': 'Live Look',
+              'clothing_item_ids': ['item-live-1'],
+            }),
+            201,
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/wear-logs') {
+          return http.Response(
+            jsonEncode({
+              'id': 'log-live-1',
+              'clothing_item_id': 'item-live-1',
+              'worn_at': '2026-03-01T10:00:00Z',
+            }),
+            201,
+          );
+        }
+        if (request.method == 'POST' && request.url.path == '/purchase-checks') {
+          return http.Response(
+            jsonEncode({
+              'id': 'pc-live-1',
+              'item_name': 'Live Scarf',
+              'redundancy_score': 0.25,
+              'verdict': 'Unique',
+              'compatibility_score': 0.88,
+            }),
+            201,
+          );
+        }
+        if (request.method == 'GET' && request.url.path == '/analytics/overview') {
+          return http.Response(
+            jsonEncode({
+              'total_wardrobe_items': 1,
+              'total_outfits': 1,
+              'total_wear_logs': 1,
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final api = ApiClient(
+        authToken: 'live-tok',
+        baseUrl: 'http://127.0.0.1:8001',
+        purchaseCheckEndpoint: '/purchase-checks',
+        client: mockHttp,
+      );
       addTearDown(api.dispose);
 
       final item = await api.addClothing(
-        const ClothingItem(id: '', name: 'Mock Dress', category: 'Dresses'),
+        const ClothingItem(id: '', name: 'Live Dress', category: 'Dresses'),
       );
-      expect(item.id, isNotEmpty);
+      expect(item.id, 'item-live-1');
 
       final outfit = await api.createOutfit(
-        name: 'Mock Look',
+        name: 'Live Look',
         clothingItemIds: [item.id],
       );
-      expect(outfit.name, 'Mock Look');
+      expect(outfit.name, 'Live Look');
 
       final wearLogged = await api.logWear(item.id);
       expect(wearLogged, isTrue);
 
-      final purchase = await api.checkPurchase(name: 'Mock Scarf');
-      expect(purchase.verdict, isNotEmpty);
+      final purchase = await api.checkPurchase(
+        name: 'Live Scarf',
+        imageBytes: validPng,
+      );
+      expect(purchase.verdict, 'Unique');
 
       final overview = await api.getAnalyticsOverview();
-      expect(overview.totalWardrobeItems, greaterThan(0));
+      expect(overview.totalWardrobeItems, 1);
+      expect(
+        requestedUrls,
+        everyElement(contains('http://127.0.0.1:8001/')),
+      );
     });
   });
 }

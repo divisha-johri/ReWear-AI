@@ -23,8 +23,6 @@ class ProfilePage extends StatelessWidget {
   final double averageCostPerWear;
   final UserProfile? currentUser;
   final ApiClient? apiClient;
-  final bool useMockApi;
-  final ValueChanged<bool>? onToggleMockApi;
   final VoidCallback? onSignIn;
   final VoidCallback? onCreateAccount;
   final Future<void> Function()? onLogout;
@@ -42,8 +40,6 @@ class ProfilePage extends StatelessWidget {
     this.averageCostPerWear = 0,
     this.currentUser,
     this.apiClient,
-    this.useMockApi = false,
-    this.onToggleMockApi,
     this.onSignIn,
     this.onCreateAccount,
     this.onLogout,
@@ -105,8 +101,6 @@ class ProfilePage extends StatelessWidget {
           averageCostPerWear: averageCostPerWear,
           currentUser: currentUser,
           apiClient: apiClient,
-          useMockApi: useMockApi,
-          onToggleMockApi: onToggleMockApi,
           onSignIn: onSignIn,
           onCreateAccount: onCreateAccount,
           onLogout: onLogout != null ? () => _confirmSignOut(context) : null,
@@ -129,8 +123,6 @@ class ProfileContent extends StatelessWidget {
   final double averageCostPerWear;
   final UserProfile? currentUser;
   final ApiClient? apiClient;
-  final bool useMockApi;
-  final ValueChanged<bool>? onToggleMockApi;
   final VoidCallback? onSignIn;
   final VoidCallback? onCreateAccount;
   final Future<void> Function()? onLogout;
@@ -147,8 +139,6 @@ class ProfileContent extends StatelessWidget {
     this.averageCostPerWear = 0,
     this.currentUser,
     this.apiClient,
-    this.useMockApi = false,
-    this.onToggleMockApi,
     this.onSignIn,
     this.onCreateAccount,
     this.onLogout,
@@ -490,6 +480,7 @@ class ProfileContent extends StatelessWidget {
                           builder: (context) => PurchaseCheckPage(
                             apiClient: apiClient,
                             isAuthenticated: user != null,
+                            onSessionExpired: onSessionExpired,
                           ),
                         ),
                       );
@@ -506,6 +497,7 @@ class ProfileContent extends StatelessWidget {
                           builder: (context) => WardrobeAnalyticsPage(
                             apiClient: apiClient,
                             isAuthenticated: user != null,
+                            onSessionExpired: onSessionExpired,
                           ),
                         ),
                       );
@@ -525,6 +517,7 @@ class ProfileContent extends StatelessWidget {
                                 builder: (_) => DailyWearPage(
                                   apiClient: apiClient,
                                   isAuthenticated: user != null,
+                                  onSessionExpired: onSessionExpired,
                                 ),
                               ),
                             );
@@ -540,7 +533,11 @@ class ProfileContent extends StatelessWidget {
                             Navigator.push(
                               context,
                               AppPageRoute<void>(
-                                builder: (_) => const VirtualTryOnPage(),
+                                builder: (_) => VirtualTryOnPage(
+                                  apiClient: apiClient,
+                                  isAuthenticated: user != null,
+                                  onSessionExpired: onSessionExpired,
+                                ),
                               ),
                             );
                           },
@@ -612,42 +609,6 @@ class ProfileContent extends StatelessWidget {
                       label: const Text('Delete Account'),
                     ),
                   ],
-                ),
-              ),
-            ],
-            if (onToggleMockApi != null) ...[
-              const SizedBox(height: 16),
-              EditorialCard(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: SwitchListTile(
-                  title: Text(
-                    'Mock API Mode',
-                    style: AppTypography.cardTitle(
-                      color: AppColors.charcoal,
-                      fontSize: 14.5,
-                    ),
-                  ),
-                  subtitle: Text(
-                    useMockApi
-                        ? 'Using simulated API responses'
-                        : 'Live FastAPI (${apiClient?.baseUrl ?? ''})',
-                    style: AppTypography.body(
-                      color: AppColors.mutedText,
-                      fontSize: 12.5,
-                    ),
-                  ),
-                  value: useMockApi,
-                  activeThumbColor: AppColors.deepForest,
-                  onChanged: (value) {
-                    onToggleMockApi!(value);
-                    AppFeedback.showInfo(
-                      context,
-                      value
-                          ? 'Switched to Mock API Mode.'
-                          : 'Switched to Live FastAPI Mode.',
-                    );
-                  },
                 ),
               ),
             ],

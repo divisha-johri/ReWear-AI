@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_profile.dart';
 import 'api_client.dart';
 import 'local_wardrobe_storage.dart';
+import 'offline_sync_service.dart';
 import 'private_image_cache.dart';
 
 /// Persists JWT authentication tokens in platform-encrypted
@@ -144,7 +145,7 @@ class AuthSessionService {
       await saveSession(token: token, user: freshUser);
       return freshUser;
     } on ApiException catch (e) {
-      if (e.statusCode == 401 || e.statusCode == 403) {
+      if (e.isUnauthorized) {
         apiClient.setAuthToken(null);
         await clearSession();
         return null;
@@ -231,14 +232,18 @@ class AuthSessionService {
   }
 
   /// Permanently deletes the signed-in account (`DELETE /auth/me`) and clears
-  /// tokens, private image cache, and local account data upon completion.
+  /// tokens, private image cache, and all user-specific local state including
+  /// gender preferences.
   static Future<void> deleteAccount({
     required ApiClient apiClient,
     required String password,
   }) async {
     try {
       await apiClient.deleteCurrentUser(password: password, confirm: true);
-      await logout(apiClient);
+      apiClient.setAuthToken(null);
+      PrivateImageCache.instance.clear();
+      await clearSession();
+      await LocalWardrobeStorage.clearAllUserState();
     } on ApiException catch (e) {
       if (e.isUnauthorized) {
         apiClient.setAuthToken(null);
@@ -248,10 +253,32 @@ class AuthSessionService {
     }
   }
 
-  static Future<void> logout(ApiClient apiClient) async {
+  /// Signs out cleanly by clearing auth tokens, private image cache, and
+  /// cached session state while preserving pending offline mutations alongside
+  /// their original authenticated user ID.
+  static Future<void> logout(
+    ApiClient apiClient, {
+    String? ownerUserId,
+  }) async {
+    final cleanedOwner = ownerUserId?.trim();
+    final existingOwnerId =
+        (cleanedOwner != null && cleanedOwner.isNotEmpty)
+            ? cleanedOwner
+            : ((await loadCachedUser())?.id ??
+                await LocalWardrobeStorage.loadLastAuthenticatedUserId());
+    final hasQueuedOps =
+        (await OfflineSyncService.instance.loadQueue()).isNotEmpty;
+
     apiClient.setAuthToken(null);
     PrivateImageCache.instance.clear();
     await clearSession();
-    await LocalWardrobeStorage.clearAllLocalData();
+    await LocalWardrobeStorage.clearAllLocalData(
+      preserveOfflineQueue: hasQueuedOps,
+    );
+    if (hasQueuedOps &&
+        existingOwnerId != null &&
+        existingOwnerId.isNotEmpty) {
+      await LocalWardrobeStorage.saveLastAuthenticatedUserId(existingOwnerId);
+    }
   }
 }

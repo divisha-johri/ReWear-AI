@@ -37,6 +37,7 @@ class LocalWardrobeStorage {
   static const String offlineSyncSeqKey = 'offline_sync_seq_v1';
   static const String genderPreferenceKey = 'user_style_gender_preference';
   static const String wornLookbooksPrefix = 'worn_lookbooks_';
+  static const String lastAuthUserIdKey = 'last_authenticated_user_id';
 
   /// Formats a [DateTime] into the daily storage key `worn_items_YYYY-MM-DD`.
   static String dailyWearKey([DateTime? date]) {
@@ -53,10 +54,13 @@ class LocalWardrobeStorage {
     return '$wornLookbooksPrefix$formatted';
   }
 
-  /// Clears all user-scoped cached wardrobe, outfit, wear-log, and preference
-  /// entries on logout or account switch so two accounts never bleed state.
-  static Future<void> clearAllUserState() async {
-    await clearAllLocalData();
+  /// Clears user-scoped cached wardrobe, outfit, wear-log, and preference
+  /// entries. Set [preserveOfflineQueue] to true to keep pending offline
+  /// mutations and owner tracking intact across ordinary sign-out.
+  static Future<void> clearAllUserState({
+    bool preserveOfflineQueue = false,
+  }) async {
+    await clearAllLocalData(preserveOfflineQueue: preserveOfflineQueue);
     await clearGenderPreference();
   }
 
@@ -359,18 +363,27 @@ class LocalWardrobeStorage {
     }
   }
 
-  /// Removes all locally cached wardrobe, outfit, daily wear log, and
-  /// offline synchronization queue data belonging to the signed-in session.
-  static Future<void> clearAllLocalData() async {
+  /// Removes locally cached wardrobe, outfit, and daily wear log data
+  /// belonging to the signed-in session.
+  ///
+  /// When [preserveOfflineQueue] is true, the offline sync queue, ID map,
+  /// conflicts, sequence counter, and last authenticated user ID are retained
+  /// so pending operations can resume safely if the same user signs back in.
+  static Future<void> clearAllLocalData({
+    bool preserveOfflineQueue = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(wardrobeKey);
     await prefs.remove(reusedItemsKey);
     await prefs.remove(favoriteOutfitsKey);
     await prefs.remove(plannedOutfitsKey);
-    await prefs.remove(offlineSyncQueueKey);
-    await prefs.remove(offlineSyncIdMapKey);
-    await prefs.remove(offlineSyncConflictsKey);
-    await prefs.remove(offlineSyncSeqKey);
+    if (!preserveOfflineQueue) {
+      await prefs.remove(offlineSyncQueueKey);
+      await prefs.remove(offlineSyncIdMapKey);
+      await prefs.remove(offlineSyncConflictsKey);
+      await prefs.remove(offlineSyncSeqKey);
+      await prefs.remove(lastAuthUserIdKey);
+    }
     final wearKeys =
         prefs.getKeys().where((k) => k.startsWith(wornItemsPrefix)).toList();
     for (final key in wearKeys) {
@@ -381,6 +394,27 @@ class LocalWardrobeStorage {
     for (final key in lookbookKeys) {
       await prefs.remove(key);
     }
+  }
+
+  static Future<String?> loadLastAuthenticatedUserId() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(lastAuthUserIdKey)?.trim();
+    return (raw != null && raw.isNotEmpty) ? raw : null;
+  }
+
+  static Future<void> saveLastAuthenticatedUserId(String userId) async {
+    final cleaned = userId.trim();
+    final prefs = await SharedPreferences.getInstance();
+    if (cleaned.isEmpty) {
+      await prefs.remove(lastAuthUserIdKey);
+      return;
+    }
+    await prefs.setString(lastAuthUserIdKey, cleaned);
+  }
+
+  static Future<void> clearLastAuthenticatedUserId() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(lastAuthUserIdKey);
   }
 
   static Future<StyleGenderPreference?> loadGenderPreference() async {

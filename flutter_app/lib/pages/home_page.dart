@@ -28,6 +28,7 @@ class HomePage extends StatefulWidget {
   final VoidCallback onDiscover;
   final VoidCallback? onOpenDailyWear;
   final VoidCallback? onOpenPurchaseCheck;
+  final Future<void> Function()? onSessionExpired;
   final Future<void> Function() onRefreshWardrobe;
 
   const HomePage({
@@ -43,6 +44,7 @@ class HomePage extends StatefulWidget {
     required this.onDiscover,
     this.onOpenDailyWear,
     this.onOpenPurchaseCheck,
+    this.onSessionExpired,
     required this.onRefreshWardrobe,
   });
 
@@ -101,6 +103,7 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => DailyWearPage(
           apiClient: widget.apiClient,
           isAuthenticated: widget.currentUser != null,
+          onSessionExpired: widget.onSessionExpired,
         ),
       ),
     );
@@ -119,6 +122,7 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => PurchaseCheckPage(
           apiClient: widget.apiClient,
           isAuthenticated: widget.currentUser != null,
+          onSessionExpired: widget.onSessionExpired,
         ),
       ),
     );
@@ -128,7 +132,11 @@ class _HomePageState extends State<HomePage> {
     Navigator.push<void>(
       context,
       AppPageRoute<void>(
-        builder: (_) => const VirtualTryOnPage(),
+        builder: (_) => VirtualTryOnPage(
+          apiClient: widget.apiClient,
+          isAuthenticated: widget.currentUser != null,
+          onSessionExpired: widget.onSessionExpired,
+        ),
       ),
     );
   }
@@ -140,6 +148,7 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => WardrobeAnalyticsPage(
           apiClient: widget.apiClient,
           isAuthenticated: widget.currentUser != null,
+          onSessionExpired: widget.onSessionExpired,
         ),
       ),
     );
