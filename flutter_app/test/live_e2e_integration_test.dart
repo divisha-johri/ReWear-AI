@@ -17,6 +17,7 @@ import 'package:flutter_app/models/clothing_item.dart';
 import 'package:flutter_app/models/style_preference.dart';
 import 'package:flutter_app/services/api_client.dart';
 import 'package:flutter_app/services/auth_session_service.dart';
+import 'package:flutter_app/widgets/ui_feedback.dart';
 
 const bool _runLiveE2e = bool.fromEnvironment(
   'RUN_LIVE_E2E',
@@ -67,8 +68,24 @@ Future<void> _pumpUntil(
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 120)),
     );
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 20));
   }
+}
+
+Future<void> _yieldForLiveHttp(
+  WidgetTester tester, {
+  Duration delay = const Duration(milliseconds: 900),
+}) async {
+  await tester.runAsync(() => Future<void>.delayed(delay));
+  await tester.pump(const Duration(milliseconds: 20));
+}
+
+Future<void> _pumpTransitions(WidgetTester tester) async {
+  await tester.runAsync(
+    () => Future<void>.delayed(const Duration(milliseconds: 120)),
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 350));
 }
 
 File _findRealTestJacketImage() {
@@ -96,8 +113,8 @@ void main() {
 
   group(
     'Live Flutter + FastAPI E2E Integration',
-    skip: !_runLiveE2e
-        ? 'Pass --dart-define=RUN_LIVE_E2E=true with live FastAPI on $_liveBaseUrl'
+    skip: !(_runLiveE2e && !_runLiveMl)
+        ? 'Pass --dart-define=RUN_LIVE_E2E=true with RUN_LIVE_ML=false against ML_ENABLED=false FastAPI on $_liveBaseUrl'
         : false,
     () {
       late Directory tempDir;
@@ -190,6 +207,7 @@ void main() {
             tester,
             () => find.text('Hello, $fullName').evaluate().isNotEmpty,
           );
+          await _yieldForLiveHttp(tester);
           expect(find.text('Synced'), findsOneWidget);
 
           final storedToken = await AuthSessionService.loadToken();
@@ -210,14 +228,14 @@ void main() {
 
             // 2. Wardrobe Upload, ResNet50 Preview Classification, Palette, Save & 2048d Embedding
             await tester.tap(find.text('Wardrobe'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
 
             await tester.tap(find.text('Add Clothes'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
 
             fakePicker.queue.add(XFile(realJacketFile.path, name: 'jacket.jpg'));
             await tester.tap(find.text('Upload clothing photo'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Choose from Gallery'));
             await tester.pump(const Duration(milliseconds: 350));
 
@@ -238,7 +256,7 @@ void main() {
             );
 
             await tester.ensureVisible(find.text('Save Clothing Item'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Save Clothing Item'));
 
             await _pumpUntil(
@@ -247,6 +265,7 @@ void main() {
                   find.text('Add to Your Wardrobe').evaluate().isEmpty &&
                   find.text('ResNet50 Test Jacket').evaluate().isNotEmpty,
             );
+            await _yieldForLiveHttp(tester);
 
             // Retrieve items directly from backend to confirm persistence
             final remoteItems = await tester.runAsync(() => probeClient.getWardrobe());
@@ -281,15 +300,15 @@ void main() {
 
             // Dismiss Edit sheet
             Navigator.of(tester.element(find.text('Edit & Review Clothing'))).pop();
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
 
             // 3. Purchase-Check Workflow through PurchaseCheckPage UI
             await tester.tap(find.text('Purchase Check'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
 
             fakePicker.queue.add(XFile(realJacketFile.path, name: 'candidate_jacket.jpg'));
             await tester.tap(find.text('Upload purchase photo'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Choose from Gallery'));
             await _pumpUntil(
               tester,
@@ -301,7 +320,7 @@ void main() {
               'Candidate Jacket',
             );
             await tester.ensureVisible(find.text('Analyse Purchase'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Analyse Purchase'));
             await tester.pump(const Duration(milliseconds: 50));
 
@@ -314,10 +333,12 @@ void main() {
             expect(find.text('Compatibility Score'), findsOneWidget);
             expect(find.text('N/A'), findsOneWidget);
             expect(
-              find.text('Outfit compatibility scoring skipped while ML service is disabled.'),
+              find.text(
+                'Outfit compatibility scoring unavailable while ML recommendations are disabled or insufficient.',
+              ),
               findsOneWidget,
             );
-            expect(find.text('redundant'), findsOneWidget);
+            expect(find.text('Redundant'), findsOneWidget);
             expect(find.text('Similar Items in Your Wardrobe'), findsOneWidget);
             expect(find.textContaining('ResNet50 Test Jacket'), findsWidgets);
             expect(find.text('Recent Purchase Checks'), findsOneWidget);
@@ -325,7 +346,7 @@ void main() {
             // 4. Other features: Outfits, Wear logs, Recommendations (503 ML disabled), Analytics, Predictions
             // Daily Wear UI log wear
             await tester.tap(find.text('Daily Wear'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             expect(find.text('ResNet50 Test Jacket'), findsOneWidget);
 
             // Live Outfit creation + Wear log + Analytics + Usage Prediction + Recommendations (503)
@@ -358,22 +379,19 @@ void main() {
 
             // Discover UI with live FastAPI (shows ML disabled error banner gracefully if generated)
             await tester.tap(find.text('Discover'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             expect(find.byType(DiscoverPage), findsOneWidget);
 
             // Open Analytics page from Home
             await tester.tap(find.text('Home'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.ensureVisible(find.text('Wardrobe Analytics'));
             await tester.tap(find.text('Wardrobe Analytics'));
             await _pumpUntil(
               tester,
               () => find.byType(WardrobeAnalyticsPage).evaluate().isNotEmpty,
             );
-            await tester.runAsync(
-              () => Future<void>.delayed(const Duration(milliseconds: 800)),
-            );
-            await tester.pumpAndSettle();
+            await _yieldForLiveHttp(tester);
 
             // Verify Purchase Check history & Usage Predictions (ml->503 vs baseline->200)
             final pcHistory = await tester.runAsync(
@@ -399,11 +417,11 @@ void main() {
 
             // Return Home
             Navigator.of(tester.element(find.byType(WardrobeAnalyticsPage))).pop();
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
 
             // 5. Logout & Re-login & Delete Account UI
             await tester.ensureVisible(find.text('Profile'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Profile'));
             await _pumpUntil(
               tester,
@@ -432,9 +450,9 @@ void main() {
 
             // Sign back in via UI and delete account via UI Delete Account dialog
             await tester.ensureVisible(find.text('Sign In').first);
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Sign In').first);
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.enterText(
               find.widgetWithText(TextFormField, 'Email address'),
               email,
@@ -444,24 +462,25 @@ void main() {
               password,
             );
             await tester.ensureVisible(find.widgetWithText(ElevatedButton, 'Sign In'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.widgetWithText(ElevatedButton, 'Sign In'));
             await _pumpUntil(
               tester,
               () => find.text('Hello, $fullName').evaluate().isNotEmpty,
             );
+            await _yieldForLiveHttp(tester);
 
             await tester.ensureVisible(find.text('Profile'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Profile'));
             await _pumpUntil(
               tester,
               () => find.text('Delete Account').evaluate().isNotEmpty,
             );
             await tester.ensureVisible(find.text('Delete Account'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Delete Account'));
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
 
             await tester.enterText(
               find.widgetWithText(TextField, 'Confirm Password'),
@@ -470,13 +489,17 @@ void main() {
             await tester.tap(
               find.text('I understand this action cannot be undone.'),
             );
-            await tester.pumpAndSettle();
+            await _pumpTransitions(tester);
             await tester.tap(find.text('Confirm Delete'));
             await _pumpUntil(
               tester,
               () => find.text('Sign In').evaluate().isNotEmpty,
             );
             deletedViaUi = true;
+            await _yieldForLiveHttp(
+              tester,
+              delay: const Duration(milliseconds: 500),
+            );
             await tester.pumpWidget(const SizedBox.shrink());
             await tester.pump(const Duration(seconds: 32));
           } finally {
@@ -662,8 +685,13 @@ void main() {
             await tester.tap(find.text('Analyse Purchase'));
             await _pumpUntil(
               tester,
-              () => find.textContaining('Local Wardrobe Fallback').evaluate().isNotEmpty,
+              () => find
+                  .textContaining('Network error analyzing purchase:')
+                  .evaluate()
+                  .isNotEmpty,
             );
+            expect(find.textContaining('Local Wardrobe Fallback'), findsNothing);
+            expect(find.text('Your Purchase Analysis'), findsNothing);
           } finally {
             await tester.runAsync(
               () => client.deleteCurrentUser(password: password, confirm: true),
@@ -824,8 +852,15 @@ void main() {
             );
             expect(recsAfterPassiveOpen!.total, 0);
 
-            await tester.ensureVisible(find.text('Generate AI Looks'));
-            await tester.tap(find.text('Generate AI Looks'));
+            final generateAiLooksButton = find.descendant(
+              of: find.widgetWithText(
+                AppSectionHeader,
+                'AI Outfit Recommendations',
+              ),
+              matching: find.text('Generate AI Looks'),
+            );
+            await tester.ensureVisible(generateAiLooksButton);
+            await tester.tap(generateAiLooksButton);
             await _pumpUntil(
               tester,
               () => find.textContaining('Not enough compatible wardrobe items').evaluate().isNotEmpty,
@@ -917,8 +952,8 @@ void main() {
             );
             expect(beforeExplicitCount!.total, 0);
 
-            await tester.ensureVisible(find.text('Generate AI Looks'));
-            await tester.tap(find.text('Generate AI Looks'));
+            await tester.ensureVisible(generateAiLooksButton);
+            await tester.tap(generateAiLooksButton);
             await _pumpUntil(
               tester,
               () => find.text('Work Outfit #1').evaluate().isNotEmpty,
@@ -1063,7 +1098,7 @@ void main() {
             expect(find.text('Redundancy Score'), findsOneWidget);
             expect(find.text('Compatibility Score'), findsOneWidget);
             expect(find.text('N/A'), findsNothing);
-            expect(find.text('redundant'), findsOneWidget);
+            expect(find.text('Redundant'), findsOneWidget);
             expect(find.text('How well this item matches your existing wardrobe.'), findsOneWidget);
           } finally {
             for (final c in [client, sparseClient]) {
