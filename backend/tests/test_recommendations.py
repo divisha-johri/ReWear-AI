@@ -565,3 +565,178 @@ class RecommendationsApiTests(unittest.TestCase):
         self.assertEqual(captured_kwargs.get("gender_preference"), "male")
         self.assertEqual(captured_kwargs.get("occasion"), "college")
         self.assertEqual(res.json()["recommendations"][0]["context"]["occasion"], "college")
+
+    def test_list_recommendations_filters_by_context_and_paginates(self) -> None:
+        alice_headers = self._register_and_login("alice-filter@example.com", "Alice")
+        shirt = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Blue Oxford", "category": "shirt", "color": "blue"},
+        ).json()
+        jeans = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Slim Jeans", "category": "jeans", "color": "navy"},
+        ).json()
+
+        async def _fake_recommend(*args, **kwargs):
+            return [
+                {
+                    "title": f"{kwargs.get('occasion', 'casual')} Pick",
+                    "rationale": "Test combo",
+                    "item_ids": [shirt["id"], jeans["id"]],
+                    "roles": {"top": {"id": shirt["id"]}, "bottom": {"id": jeans["id"]}},
+                    "score": 0.85,
+                    "breakdown": {"C": 0.85},
+                    "weights": {"C": 1.0},
+                    "rank": 1,
+                },
+                {
+                    "title": f"{kwargs.get('occasion', 'casual')} Pick 2",
+                    "rationale": "Test combo 2",
+                    "item_ids": [shirt["id"], jeans["id"]],
+                    "roles": {"top": {"id": shirt["id"]}, "bottom": {"id": jeans["id"]}},
+                    "score": 0.80,
+                    "breakdown": {"C": 0.80},
+                    "weights": {"C": 1.0},
+                    "rank": 2,
+                },
+            ]
+
+        with patch("app.api.routes.recommendations.recommend_outfits", side_effect=_fake_recommend):
+            r1 = self.client.post(
+                "/recommendations/outfits",
+                headers=alice_headers,
+                json={"occasion": "work", "weather_condition": "cool", "gender_preference": "male"},
+            )
+            self.assertEqual(r1.status_code, 200)
+            r2 = self.client.post(
+                "/recommendations/outfits",
+                headers=alice_headers,
+                json={"occasion": "ethnic", "weather_condition": "hot", "gender_preference": "female"},
+            )
+            self.assertEqual(r2.status_code, 200)
+
+        # Filter by occasion + weather alias ("cold" -> "cool") + gender_preference + pagination
+        work_page = self.client.get(
+            "/recommendations?occasion=Work&weather_condition=Cold&gender_preference=male&skip=1&limit=1",
+            headers=alice_headers,
+        )
+        self.assertEqual(work_page.status_code, 200)
+        work_data = work_page.json()
+        self.assertEqual(work_data["total"], 2)
+        self.assertEqual(work_data["skip"], 1)
+        self.assertEqual(work_data["limit"], 1)
+        self.assertEqual(len(work_data["items"]), 1)
+        self.assertEqual(work_data["items"][0]["context"]["occasion"], "work")
+
+        # Filter by female + hot + ethnic
+        ethnic_res = self.client.get(
+            "/recommendations?occasion=ethnic&weather_condition=hot&gender_preference=female",
+            headers=alice_headers,
+        )
+        self.assertEqual(ethnic_res.status_code, 200)
+        self.assertEqual(ethnic_res.json()["total"], 2)
+        self.assertTrue(
+            all(
+                item["context"]["gender_preference"] == "female"
+                for item in ethnic_res.json()["items"]
+            )
+        )
+
+        # "all" / "Any weather" treat filters as unconstrained
+        unconstrained = self.client.get(
+            "/recommendations?occasion=All&weather_condition=Any%20weather&gender_preference=all",
+            headers=alice_headers,
+        )
+        self.assertEqual(unconstrained.status_code, 200)
+        self.assertEqual(unconstrained.json()["total"], 4)
+
+        # Invalid gender_preference value returns 422
+        bad_gender = self.client.get(
+            "/recommendations?gender_preference=invalid_choice",
+            headers=alice_headers,
+        )
+        self.assertEqual(bad_gender.status_code, 422)
+
+        # Existing-client compatibility (no context filters) + invalid status/pagination 422
+        no_filters = self.client.get("/recommendations", headers=alice_headers)
+        self.assertEqual(no_filters.status_code, 200)
+        self.assertEqual(no_filters.json()["total"], 4)
+
+        self.assertEqual(
+            self.client.get("/recommendations?status=unknown", headers=alice_headers).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.get("/recommendations?skip=-1", headers=alice_headers).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.get("/recommendations?limit=101", headers=alice_headers).status_code,
+            422,
+        )
+
+    def test_save_outfit_concurrent_conditional_update_prevents_orphan_outfits_and_status_rollback(self) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy import func
+        from sqlalchemy.exc import OperationalError
+
+        from app.models.outfit import Outfit
+        from app.models.outfit_item import OutfitItem
+
+        alice_headers = self._register_and_login("alice-rec-race@example.com", "Alice")
+        shirt = self._create_item(alice_headers, name="White Tee", category="tops", color="white")
+        jeans = self._create_item(alice_headers, name="Blue Jeans", category="bottoms", color="blue")
+
+        gen_res = self.client.post(
+            "/recommendations/outfits",
+            headers=alice_headers,
+            json={"occasion": "casual", "top_k": 1},
+        )
+        self.assertEqual(gen_res.status_code, 200)
+        rec_id = gen_res.json()["recommendations"][0]["id"]
+
+        # Simulate conditional UPDATE matching 0 rows because another concurrent transaction won
+        class _ZeroRowResult:
+            rowcount = 0
+
+        orig_execute = Session.execute
+        intercepted = False
+
+        def _losing_race_execute(session_self: Session, statement, *args, **kwargs):
+            nonlocal intercepted
+            sql_text = str(statement)
+            if not intercepted and "UPDATE recommendations" in sql_text and "outfit_id" in sql_text:
+                intercepted = True
+                return _ZeroRowResult()
+            return orig_execute(session_self, statement, *args, **kwargs)
+
+        with patch.object(Session, "execute", new=_losing_race_execute):
+            conflict_res = self.client.post(
+                f"/recommendations/{rec_id}/save-outfit",
+                headers=alice_headers,
+            )
+        self.assertTrue(intercepted)
+        self.assertEqual(conflict_res.status_code, 409)
+
+        # Verify rollback removed flushed Outfit and OutfitItem records cleanly (zero orphans)
+        with self.SessionLocal() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(Outfit)), 0)
+            self.assertEqual(db.scalar(select(func.count()).select_from(OutfitItem)), 0)
+
+        # Patch status update rolls back cleanly on commit error
+        with (
+            patch.object(Session, "commit", side_effect=OperationalError("UPDATE", {}, Exception("db locked"))),
+            patch.object(Session, "rollback", wraps=Session.rollback, autospec=True) as mock_rollback,
+        ):
+            with self.assertRaises(OperationalError):
+                self.client.patch(
+                    f"/recommendations/{rec_id}",
+                    headers=alice_headers,
+                    json={"status": "dismissed"},
+                )
+        self.assertGreaterEqual(mock_rollback.call_count, 1)
+        detail = self.client.get(f"/recommendations/{rec_id}", headers=alice_headers).json()
+        self.assertEqual(detail["status"], "pending")

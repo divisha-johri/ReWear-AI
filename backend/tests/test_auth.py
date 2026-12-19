@@ -769,3 +769,75 @@ class AuthModuleTests(unittest.TestCase):
         self.assertTrue(any("Failed to remove private storage directory" in msg for msg in log_ctx.output))
         with self.SessionLocal() as db:
             self.assertIsNone(db.get(User, bob_id))
+
+    def test_patch_me_gender_preference_lifecycle(self) -> None:
+        self.client.post(
+            "/auth/register",
+            json={"email": "gender-life@example.com", "full_name": "Original Name", "password": "Password!123"},
+        )
+        token = self.client.post(
+            "/auth/login",
+            json={"email": "gender-life@example.com", "password": "Password!123"},
+        ).json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Updating gender_preference independently
+        res1 = self.client.patch("/auth/me", headers=headers, json={"gender_preference": "female"})
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res1.json()["gender_preference"], "female")
+        self.assertEqual(res1.json()["style_preferences"], {"gender_preference": "female"})
+
+        # 3. Updating style_preferences independently preserves gender_preference
+        res2 = self.client.patch(
+            "/auth/me",
+            headers=headers,
+            json={"style_preferences": {"styles": ["minimal"]}},
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json()["gender_preference"], "female")
+        self.assertEqual(
+            res2.json()["style_preferences"],
+            {"styles": ["minimal"], "gender_preference": "female"},
+        )
+
+        # Updating style_preferences to null independently also preserves gender_preference
+        res2b = self.client.patch("/auth/me", headers=headers, json={"style_preferences": None})
+        self.assertEqual(res2b.status_code, 200)
+        self.assertEqual(res2b.json()["gender_preference"], "female")
+        self.assertEqual(res2b.json()["style_preferences"], {"gender_preference": "female"})
+
+        # 5. Omitting both fields preserves both
+        res3 = self.client.patch("/auth/me", headers=headers, json={"full_name": "Renamed User"})
+        self.assertEqual(res3.status_code, 200)
+        self.assertEqual(res3.json()["full_name"], "Renamed User")
+        self.assertEqual(res3.json()["gender_preference"], "female")
+        self.assertEqual(res3.json()["style_preferences"], {"gender_preference": "female"})
+
+        # 4. Updating both fields together
+        res4 = self.client.patch(
+            "/auth/me",
+            headers=headers,
+            json={"style_preferences": {"styles": ["streetwear"]}, "gender_preference": "male"},
+        )
+        self.assertEqual(res4.status_code, 200)
+        self.assertEqual(res4.json()["gender_preference"], "male")
+        self.assertEqual(
+            res4.json()["style_preferences"],
+            {"styles": ["streetwear"], "gender_preference": "male"},
+        )
+
+        # 2. Explicitly clearing gender_preference via null preserves remaining style_preferences
+        res5 = self.client.patch("/auth/me", headers=headers, json={"gender_preference": None})
+        self.assertEqual(res5.status_code, 200)
+        self.assertIsNone(res5.json()["gender_preference"])
+        self.assertEqual(res5.json()["style_preferences"], {"styles": ["streetwear"]})
+
+        # Explicitly clearing both style_preferences and gender_preference clears everything
+        res6 = self.client.patch(
+            "/auth/me",
+            headers=headers,
+            json={"style_preferences": None, "gender_preference": None},
+        )
+        self.assertEqual(res6.status_code, 200)
+        self.assertIsNone(res6.json()["gender_preference"])
+        self.assertIsNone(res6.json()["style_preferences"])

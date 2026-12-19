@@ -1,3 +1,4 @@
+import logging
 import math
 import uuid
 from collections import defaultdict
@@ -50,11 +51,14 @@ from app.services.storage import (
     ImageStorageBackend,
     validate_image_upload,
 )
+
+logger = logging.getLogger(__name__)
 from app.services.vision_integration import (
     EMBEDDING_DIMENSION,
     VisionCheckpointError,
     VisionDependencyError,
     VisionInferenceError,
+    VisionInvalidImageError,
     VisionServiceDisabledError,
     evaluate_purchase_candidate_image,
 )
@@ -281,15 +285,34 @@ async def create_purchase_check(
             color_clusters=options.color_clusters,
             settings=settings,
         )
-    except (
-        VisionServiceDisabledError,
-        VisionCheckpointError,
-        VisionDependencyError,
-        VisionInferenceError,
-    ) as exc:
+    except VisionInvalidImageError as exc:
+        logger.warning("Purchase check uploaded image invalid (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image is corrupt or unreadable.",
+        ) from exc
+    except VisionServiceDisabledError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except VisionCheckpointError as exc:
+        logger.warning("Purchase check vision checkpoint error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision model checkpoint is missing or invalid.",
+        ) from exc
+    except VisionDependencyError as exc:
+        logger.warning("Purchase check vision dependency error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision service dependencies are unavailable.",
+        ) from exc
+    except VisionInferenceError as exc:
+        logger.warning("Purchase check vision inference error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Purchase image analysis is currently unavailable.",
         ) from exc
 
     vision_pc = vision_res.get("purchase_check")
@@ -396,10 +419,20 @@ async def create_purchase_check(
                 top_k=3,
                 settings=settings,
             )
-        except (MLServiceDisabledError, MLDependencyError, MLInferenceError) as exc:
+        except MLServiceDisabledError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=str(exc),
+            ) from exc
+        except (MLDependencyError, MLInferenceError) as exc:
+            logger.warning(
+                "Purchase compatibility scoring error (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Purchase compatibility scoring is currently unavailable.",
             ) from exc
 
         if not isinstance(compat_res, Mapping):
@@ -634,8 +667,12 @@ def delete_purchase_check(
     chk = _get_owned_purchase_check(db, check_id=check_id, user_id=current_user.id)
     old_image_ref = chk.image_url
 
-    db.delete(chk)
-    db.commit()
+    try:
+        db.delete(chk)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     storage.delete_image(
         old_image_ref,
         user_id=current_user.id,

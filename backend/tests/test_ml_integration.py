@@ -1,8 +1,12 @@
+import asyncio
+import json
 import os
 import secrets
+import subprocess
 import sys
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -39,14 +43,46 @@ class MLIntegrationTests(unittest.IsolatedAsyncioTestCase):
             os.environ["JWT_SECRET_KEY"] = self._prev_secret
         get_settings.cache_clear()
 
+    def _run_isolated_probe(self, script: str) -> dict[str, object]:
+        backend_dir = Path(__file__).resolve().parents[1]
+        env = os.environ.copy()
+        env["JWT_SECRET_KEY"] = secrets.token_hex(32)
+        env["VISION_ENABLED"] = "false"
+        env.pop("ML_ENABLED", None)
+
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(backend_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"Isolated ML probe failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+        )
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
     def test_ml_enabled_defaults_to_false_and_no_heavy_vision_imports_on_startup(self) -> None:
         settings = Settings(_env_file=None)
         self.assertFalse(settings.ML_ENABLED)
 
-        import app.main  # noqa: F401 - ensure app startup avoids heavy vision imports
-
-        for heavy_pkg in ("torch", "torchvision", "cv2", "PIL"):
-            self.assertNotIn(heavy_pkg, sys.modules)
+        probe = (
+            "import json, sys\n"
+            "from fastapi.testclient import TestClient\n"
+            "from app.core.config import Settings\n"
+            "assert Settings(_env_file=None).ML_ENABLED is False\n"
+            "import app.main\n"
+            "with TestClient(app.main.app) as client:\n"
+            "    response = client.get('/')\n"
+            "    assert response.status_code == 200, response.text\n"
+            "heavy = [m for m in ('torch', 'torchvision', 'cv2', 'PIL') if m in sys.modules]\n"
+            "print(json.dumps({'loaded_heavy': heavy}))\n"
+        )
+        payload = self._run_isolated_probe(probe)
+        self.assertEqual(payload["loaded_heavy"], [])
 
     async def test_disabled_configuration_blocks_all_ml_calls_without_importing(self) -> None:
         disabled_settings = Settings(_env_file=None, ML_ENABLED=False)
@@ -136,24 +172,39 @@ class MLIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await score_purchase_compatibility({}, [], settings=enabled_settings)
 
     async def test_real_pure_python_ml_service_runs_without_heavy_vision_imports(self) -> None:
-        enabled_settings = Settings(_env_file=None, ML_ENABLED=True)
-        items = [
-            {"id": "top-1", "name": "White Shirt", "category": "shirt", "color": "white"},
-            {"id": "bot-1", "name": "Blue Jeans", "category": "jeans", "color": "blue"},
-        ]
-
-        recs = await recommend_outfits(items, [], occasion="casual", top_k=2, settings=enabled_settings)
-        preds = await predict_usage("u-1", items, [], mode="baseline", settings=enabled_settings)
-        compat = await score_purchase_compatibility(
-            {"name": "Navy Jacket", "category": "jacket", "color": "navy"},
-            items,
-            top_k=2,
-            settings=enabled_settings,
+        probe = (
+            "import asyncio, json, sys\n"
+            "from app.core.config import Settings\n"
+            "from app.services.ml_integration import (\n"
+            "    predict_usage, recommend_outfits, score_purchase_compatibility\n"
+            ")\n"
+            "async def main():\n"
+            "    enabled_settings = Settings(_env_file=None, ML_ENABLED=True)\n"
+            "    items = [\n"
+            "        {'id': 'top-1', 'name': 'White Shirt', 'category': 'shirt', 'color': 'white'},\n"
+            "        {'id': 'bot-1', 'name': 'Blue Jeans', 'category': 'jeans', 'color': 'blue'},\n"
+            "    ]\n"
+            "    recs = await recommend_outfits(items, [], occasion='casual', top_k=2, settings=enabled_settings)\n"
+            "    preds = await predict_usage('u-1', items, [], mode='baseline', settings=enabled_settings)\n"
+            "    compat = await score_purchase_compatibility(\n"
+            "        {'name': 'Navy Jacket', 'category': 'jacket', 'color': 'navy'},\n"
+            "        items,\n"
+            "        top_k=2,\n"
+            "        settings=enabled_settings,\n"
+            "    )\n"
+            "    heavy = [m for m in ('torch', 'torchvision', 'cv2', 'PIL') if m in sys.modules]\n"
+            "    return {\n"
+            "        'recs_is_list': isinstance(recs, list),\n"
+            "        'recs_count': len(recs),\n"
+            "        'preds_mode': preds.get('mode'),\n"
+            "        'has_compat': 'compatibility_score' in compat,\n"
+            "        'loaded_heavy': heavy,\n"
+            "    }\n"
+            "print(json.dumps(asyncio.run(main())))\n"
         )
-
-        self.assertIsInstance(recs, list)
-        self.assertGreaterEqual(len(recs), 1)
-        self.assertEqual(preds["mode"], "baseline")
-        self.assertIn("compatibility_score", compat)
-        for heavy_pkg in ("torch", "torchvision", "cv2", "PIL"):
-            self.assertNotIn(heavy_pkg, sys.modules)
+        payload = await asyncio.to_thread(self._run_isolated_probe, probe)
+        self.assertTrue(payload["recs_is_list"])
+        self.assertGreaterEqual(payload["recs_count"], 1)
+        self.assertEqual(payload["preds_mode"], "baseline")
+        self.assertTrue(payload["has_compat"])
+        self.assertEqual(payload["loaded_heavy"], [])

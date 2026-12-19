@@ -56,6 +56,7 @@ from app.schemas.recommendation import (
     RecommendationStatusUpdate,
     RecommendationUpdate,
 )
+from app.schemas.try_on import VirtualTryOnResponse
 from app.schemas.usage_prediction import (
     UsagePredictionCreate,
     UsagePredictionDetailRead,
@@ -134,6 +135,7 @@ __all__ = [
     "UserProfileUpdate",
     "UserRead",
     "UserUpdate",
+    "VirtualTryOnResponse",
     "VisionTopPrediction",
     "WardrobeDistributionResponse",
     "WardrobeImageAnalysisResponse",

@@ -1,3 +1,4 @@
+import logging
 import uuid
 from collections import defaultdict
 from typing import Any
@@ -13,7 +14,7 @@ from fastapi import (
     Response,
     status,
 )
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import get_current_active_user
@@ -37,12 +38,16 @@ from app.schemas.recommendation import (
     RecommendationStatus,
     RecommendationStatusUpdate,
 )
+from app.schemas.user import normalize_gender_preference_value
 from app.services.ml_integration import (
     MLDependencyError,
     MLInferenceError,
     MLServiceDisabledError,
     recommend_outfits,
 )
+from app.services.wear_tracking import _supports_row_locking
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/recommendations",
@@ -222,12 +227,17 @@ async def generate_outfit_recommendations(
             gender_preference=payload.gender_preference,
             top_k=payload.top_k,
         )
-    except (MLServiceDisabledError, MLDependencyError) as exc:
+    except MLServiceDisabledError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    except MLInferenceError as exc:
+    except (MLDependencyError, MLInferenceError) as exc:
+        logger.warning(
+            "Recommendation generation failed (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Outfit recommendation inference is currently unavailable.",
@@ -328,6 +338,77 @@ async def generate_outfit_recommendations(
     )
 
 
+def _normalize_occasion_filter(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    return cleaned
+
+
+def _normalize_weather_filter(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "any weather":
+        return None
+    if cleaned in {"cold", "cool", "winter"}:
+        return "cool"
+    if cleaned in {"hot", "warm", "summer"}:
+        return "hot"
+    if cleaned in {"rainy", "monsoon"}:
+        return "rainy"
+    if cleaned in {"all-season", "all_season"}:
+        return "all_season"
+    return cleaned
+
+
+def _normalize_gender_filter(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    normalized = normalize_gender_preference_value(cleaned)
+    if normalized not in {"male", "female", "unisex"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="gender_preference must be one of: male, female, unisex.",
+        )
+    return str(normalized)
+
+
+def _matches_recommendation_filters(
+    rec: Recommendation,
+    *,
+    occasion_filter: str | None,
+    weather_filter: str | None,
+    gender_filter: str | None,
+) -> bool:
+    ctx = rec.context if isinstance(rec.context, dict) else {}
+    if occasion_filter is not None:
+        rec_occasion = str(ctx.get("occasion") or "").strip().lower()
+        if rec_occasion != occasion_filter:
+            return False
+    if weather_filter is not None:
+        rec_weather = _normalize_weather_filter(
+            str(ctx.get("weather_condition") or ctx.get("weather") or "")
+        )
+        if rec_weather != weather_filter:
+            return False
+    if gender_filter is not None:
+        raw_gender = ctx.get("gender_preference") or ctx.get("gender")
+        rec_gender = (
+            str(normalize_gender_preference_value(raw_gender) or "").strip().lower()
+            if raw_gender is not None
+            else ""
+        )
+        if rec_gender != gender_filter:
+            return False
+    return True
+
+
 @router.get(
     "",
     response_model=RecommendationListResponse,
@@ -344,6 +425,18 @@ def list_recommendations(
         default=None,
         description="Filter by recommendation type (case-insensitive).",
     ),
+    occasion: str | None = Query(
+        default=None,
+        description="Filter by recommendation context occasion (case-insensitive).",
+    ),
+    weather_condition: str | None = Query(
+        default=None,
+        description="Filter by recommendation context weather condition.",
+    ),
+    gender_preference: str | None = Query(
+        default=None,
+        description="Filter by recommendation context gender preference (male, female, unisex).",
+    ),
     skip: int = Query(
         default=0,
         ge=0,
@@ -359,6 +452,10 @@ def list_recommendations(
     db: Session = Depends(get_db),
 ) -> RecommendationListResponse:
     """List the authenticated user's recommendations ordered newest first."""
+    occasion_filter = _normalize_occasion_filter(occasion)
+    weather_filter = _normalize_weather_filter(weather_condition)
+    gender_filter = _normalize_gender_filter(gender_preference)
+
     stmt = select(Recommendation).where(Recommendation.user_id == current_user.id)
     count_stmt = select(func.count(Recommendation.id)).where(
         Recommendation.user_id == current_user.id
@@ -375,14 +472,25 @@ def list_recommendations(
             func.lower(Recommendation.recommendation_type) == cleaned_type
         )
 
-    total = db.scalar(count_stmt) or 0
-    records = list(
-        db.scalars(
-            stmt.order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
-            .offset(skip)
-            .limit(limit)
-        ).all()
-    )
+    ordered_stmt = stmt.order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
+    if occasion_filter is None and weather_filter is None and gender_filter is None:
+        total = db.scalar(count_stmt) or 0
+        records = list(db.scalars(ordered_stmt.offset(skip).limit(limit)).all())
+    else:
+        all_candidates = list(db.scalars(ordered_stmt).all())
+        filtered = [
+            rec
+            for rec in all_candidates
+            if _matches_recommendation_filters(
+                rec,
+                occasion_filter=occasion_filter,
+                weather_filter=weather_filter,
+                gender_filter=gender_filter,
+            )
+        ]
+        total = len(filtered)
+        records = filtered[skip : skip + limit]
+
     return RecommendationListResponse(
         total=total,
         skip=skip,
@@ -440,7 +548,11 @@ def update_recommendation_status(
         user_id=current_user.id,
     )
     rec.status = payload.status
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(rec)
     return _hydrate_recommendations(
         db,
@@ -494,11 +606,22 @@ def save_recommendation_as_outfit(
     db: Session = Depends(get_db),
 ) -> Outfit:
     """Materialize an owned recommendation into a persisted Outfit and OutfitItems."""
-    rec = _get_owned_recommendation(
-        db,
-        recommendation_id=recommendation_id,
-        user_id=current_user.id,
+    rec_stmt = (
+        select(Recommendation)
+        .where(
+            Recommendation.id == recommendation_id,
+            Recommendation.user_id == current_user.id,
+        )
+        .execution_options(populate_existing=True)
     )
+    if _supports_row_locking(db):
+        rec_stmt = rec_stmt.with_for_update()
+    rec = db.scalar(rec_stmt)
+    if rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recommendation not found",
+        )
     if rec.outfit_id is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -576,9 +699,24 @@ def save_recommendation_as_outfit(
                 )
             )
 
-        rec.outfit_id = outfit.id
-        rec.status = "saved"
+        update_result = db.execute(
+            update(Recommendation)
+            .where(
+                Recommendation.id == rec.id,
+                Recommendation.user_id == current_user.id,
+                Recommendation.outfit_id.is_(None),
+            )
+            .values(outfit_id=outfit.id, status="saved")
+        )
+        if update_result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Recommendation has already been saved as an outfit",
+            )
         db.commit()
+    except HTTPException:
+        raise
     except Exception:
         db.rollback()
         raise

@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from fastapi import (
@@ -15,6 +16,7 @@ from fastapi import (
 )
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_active_user, get_storage_backend
@@ -45,14 +47,18 @@ from app.services.storage import (
     ImageStorageBackend,
     validate_image_upload,
 )
+from app.services.wear_tracking import _supports_row_locking
 from app.services.vision_integration import (
     EMBEDDING_DIMENSION,
     VisionCheckpointError,
     VisionDependencyError,
     VisionInferenceError,
+    VisionInvalidImageError,
     VisionServiceDisabledError,
     analyze_wardrobe_item_image,
 )
+
+logger = logging.getLogger(__name__)
 from app.services.wear_tracking import sync_clothing_items_wear_stats
 
 router = APIRouter(
@@ -559,15 +565,34 @@ async def analyze_wardrobe_upload_preview(
             color_clusters=color_clusters,
             settings=settings,
         )
-    except (
-        VisionServiceDisabledError,
-        VisionCheckpointError,
-        VisionDependencyError,
-        VisionInferenceError,
-    ) as exc:
+    except VisionInvalidImageError as exc:
+        logger.warning("Wardrobe preview uploaded image invalid (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image is corrupt or unreadable.",
+        ) from exc
+    except VisionServiceDisabledError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except VisionCheckpointError as exc:
+        logger.warning("Wardrobe preview vision checkpoint error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision model checkpoint is missing or invalid.",
+        ) from exc
+    except VisionDependencyError as exc:
+        logger.warning("Wardrobe preview vision dependency error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision service dependencies are unavailable.",
+        ) from exc
+    except VisionInferenceError as exc:
+        logger.warning("Wardrobe preview vision inference error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision analysis is currently unavailable.",
         ) from exc
 
     classification_details = analysis.get("classification_details")
@@ -618,6 +643,7 @@ async def analyze_wardrobe_upload_preview(
         "visual embedding extraction on an owned clothing item's privately stored image."
     ),
     responses={
+        400: {"description": "Stored image is corrupt or unreadable."},
         404: {"description": "Clothing item or privately stored image not found."},
         422: {"description": "Invalid analysis request options."},
         429: {"description": "Rate limit exceeded."},
@@ -667,15 +693,34 @@ async def analyze_wardrobe_item_stored_image(
             color_clusters=payload.color_clusters,
             settings=settings,
         )
-    except (
-        VisionServiceDisabledError,
-        VisionCheckpointError,
-        VisionDependencyError,
-        VisionInferenceError,
-    ) as exc:
+    except VisionInvalidImageError as exc:
+        logger.warning("Wardrobe stored image invalid (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stored clothing item image is corrupt or unreadable.",
+        ) from exc
+    except VisionServiceDisabledError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except VisionCheckpointError as exc:
+        logger.warning("Wardrobe analyze vision checkpoint error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision model checkpoint is missing or invalid.",
+        ) from exc
+    except VisionDependencyError as exc:
+        logger.warning("Wardrobe analyze vision dependency error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision service dependencies are unavailable.",
+        ) from exc
+    except VisionInferenceError as exc:
+        logger.warning("Wardrobe analyze vision inference error (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vision analysis is currently unavailable.",
         ) from exc
 
     classification_details = analysis.get("classification_details")
@@ -731,18 +776,46 @@ async def analyze_wardrobe_item_stored_image(
             detail="Vision analysis returned an invalid payload.",
         ) from exc
 
-    embedding_record: ClothingItemEmbedding | None = None
-    embedding_vector = analysis.get("embedding") if payload.include_embedding else None
-    if payload.include_embedding and isinstance(embedding_vector, list):
-        model_version = _configured_embedding_model_version(settings)
-        now_dt = utc_now()
-        embedding_record = db.scalar(
-            select(ClothingItemEmbedding).where(
+    def _apply_vision_suggestions(target_item: ClothingItem) -> None:
+        if not preview_response.is_uncertain and preview_response.category != "uncertain":
+            target_item.category = preview_response.category[:60]
+        if preview_response.color:
+            target_item.color = preview_response.color[:50]
+        existing_attrs = dict(target_item.attributes) if isinstance(target_item.attributes, dict) else {}
+        existing_attrs["vision_analysis"] = {
+            "category": preview_response.category,
+            "predicted_category": preview_response.predicted_category,
+            "confidence": preview_response.confidence,
+            "is_uncertain": preview_response.is_uncertain,
+            "backbone": preview_response.backbone,
+            "color_palette_names": preview_response.color_palette_names,
+            "dominant_hex_codes": preview_response.dominant_hex_codes,
+        }
+        target_item.attributes = existing_attrs
+
+    def _query_embedding_record(model_version: str) -> ClothingItemEmbedding | None:
+        stmt = (
+            select(ClothingItemEmbedding)
+            .where(
                 ClothingItemEmbedding.clothing_item_id == item.id,
                 ClothingItemEmbedding.user_id == current_user.id,
                 ClothingItemEmbedding.model_version == model_version,
             )
+            .execution_options(populate_existing=True)
         )
+        if _supports_row_locking(db):
+            stmt = stmt.with_for_update()
+        return db.scalar(stmt)
+
+    embedding_record: ClothingItemEmbedding | None = None
+    embedding_vector = analysis.get("embedding") if payload.include_embedding else None
+    has_embedding = payload.include_embedding and isinstance(embedding_vector, list)
+    model_version = _configured_embedding_model_version(settings) if has_embedding else ""
+    now_dt = utc_now() if has_embedding else None
+
+    if has_embedding:
+        assert isinstance(embedding_vector, list) and now_dt is not None
+        embedding_record = _query_embedding_record(model_version)
         if embedding_record is None:
             embedding_record = ClothingItemEmbedding(
                 user_id=current_user.id,
@@ -764,26 +837,33 @@ async def analyze_wardrobe_item_stored_image(
 
     applied = False
     if payload.apply_suggestions:
-        if not preview_response.is_uncertain and preview_response.category != "uncertain":
-            item.category = preview_response.category[:60]
-        if preview_response.color:
-            item.color = preview_response.color[:50]
-        existing_attrs = dict(item.attributes) if isinstance(item.attributes, dict) else {}
-        existing_attrs["vision_analysis"] = {
-            "category": preview_response.category,
-            "predicted_category": preview_response.predicted_category,
-            "confidence": preview_response.confidence,
-            "is_uncertain": preview_response.is_uncertain,
-            "backbone": preview_response.backbone,
-            "color_palette_names": preview_response.color_palette_names,
-            "dominant_hex_codes": preview_response.dominant_hex_codes,
-        }
-        item.attributes = existing_attrs
+        _apply_vision_suggestions(item)
         applied = True
 
     if embedding_record is not None or applied:
         try:
             db.commit()
+        except IntegrityError:
+            db.rollback()
+            if not has_embedding:
+                raise
+            assert isinstance(embedding_vector, list) and now_dt is not None
+            item = _get_owned_item(db, item_id=item_id, user_id=current_user.id)
+            embedding_record = _query_embedding_record(model_version)
+            if embedding_record is None:
+                raise
+            embedding_record.model_name = "resnet50"
+            embedding_record.embedding_dim = EMBEDDING_DIMENSION
+            embedding_record.embedding = embedding_vector
+            embedding_record.source_image_ref = item.image_url
+            embedding_record.extracted_at = now_dt
+            if payload.apply_suggestions:
+                _apply_vision_suggestions(item)
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         except Exception:
             db.rollback()
             raise

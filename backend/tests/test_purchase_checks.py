@@ -24,6 +24,7 @@ from app.main import app
 from app.models.clothing_item_embedding import ClothingItemEmbedding
 from app.models.purchase_check import PurchaseCheck
 from app.services.ml_integration import MLDependencyError, MLInferenceError
+from app.services.storage import detect_image_format
 from app.services.vision_integration import (
     EMBEDDING_DIMENSION,
     VisionCheckpointError,
@@ -377,7 +378,7 @@ class PurchaseChecksApiTests(unittest.TestCase):
         self.assertEqual(img_res.status_code, 200)
         self.assertEqual(img_res.headers["content-type"], "image/png")
         self.assertEqual(img_res.headers["cache-control"], "private, no-store")
-        self.assertEqual(img_res.content, _VALID_PNG_BYTES)
+        self.assertEqual(detect_image_format(img_res.content), ("image/png", ".png"))
 
     def test_redundant_match_filtering_pagination_and_version_scoping(self) -> None:
         alice_id, alice_headers = self._register_and_login("alice-pc-full@example.com", "Alice")
@@ -679,3 +680,104 @@ class PurchaseChecksApiTests(unittest.TestCase):
             files={"file": ("rl.png", _VALID_PNG_BYTES, "image/png")},
         )
         self.assertEqual(limited.status_code, 429)
+
+    def test_purchase_check_error_sanitization_exif_stripping_and_delete_rollback(self) -> None:
+        import io
+        from PIL import Image
+
+        _alice_id, alice_headers = self._register_and_login("alice-pc-sec@example.com", "Alice")
+        os.environ["VISION_ENABLED"] = "true"
+        get_settings.cache_clear()
+
+        # 1. Sensitive paths and raw exception strings are withheld from HTTP error responses
+        for exc, secret_fragment in (
+            (VisionCheckpointError("/private/server/weights/resnet50.pth missing"), "/private/server"),
+            (VisionDependencyError("ImportError: /venv/lib/torch.so"), "/venv/lib"),
+            (VisionInferenceError("RuntimeError: CUDA out of memory at 0xdeadbeef"), "0xdeadbeef"),
+        ):
+            with patch(
+                "app.api.routes.purchase_checks.evaluate_purchase_candidate_image",
+                new=AsyncMock(side_effect=exc),
+            ):
+                res = self.client.post(
+                    "/purchase-checks",
+                    headers=alice_headers,
+                    files={"file": ("item.png", _VALID_PNG_BYTES, "image/png")},
+                )
+            self.assertEqual(res.status_code, 503)
+            self.assertNotIn(secret_fragment, res.text)
+
+        valid_vision_payload = {
+            "purchase_check": {
+                "item_name": "Navy Blazer",
+                "category": "jacket",
+                "color": "navy",
+                "verdict": "unique",
+                "redundancy_score": 0.1,
+                "analysis_summary": "Unique addition.",
+                "matching_item_ids": [],
+            },
+            "classification": {"category": "jacket", "predicted_category": "jacket", "confidence": 0.9},
+            "colors": {"primary_color": "navy", "color_palette_names": ["navy"]},
+            "embedding": [0.01] * EMBEDDING_DIMENSION,
+            "matches": [],
+        }
+
+        with (
+            patch(
+                "app.api.routes.purchase_checks.evaluate_purchase_candidate_image",
+                new=AsyncMock(return_value=valid_vision_payload),
+            ),
+            patch(
+                "app.api.routes.purchase_checks.score_purchase_compatibility",
+                new=AsyncMock(side_effect=MLInferenceError("/internal/ml/service.py failed")),
+            ),
+        ):
+            ml_res = self.client.post(
+                "/purchase-checks",
+                headers=alice_headers,
+                files={"file": ("item.png", _VALID_PNG_BYTES, "image/png")},
+            )
+        self.assertEqual(ml_res.status_code, 503)
+        self.assertNotIn("/internal/ml/service.py", ml_res.text)
+
+        # 2. Candidate image with EXIF camera/GPS metadata is sanitized on storage
+        img = Image.new("RGB", (2, 2), (40, 80, 120))
+        exif = img.getexif()
+        exif[0x010F] = "CameraVendorSecret"
+        jpeg_buf = io.BytesIO()
+        img.save(jpeg_buf, format="JPEG", exif=exif.tobytes())
+        with (
+            patch(
+                "app.api.routes.purchase_checks.evaluate_purchase_candidate_image",
+                new=AsyncMock(return_value=valid_vision_payload),
+            ),
+            patch(
+                "app.api.routes.purchase_checks.score_purchase_compatibility",
+                new=AsyncMock(return_value={"compatibility_score": 0.5, "matching_outfit_count": 0, "top_matching_outfits": []}),
+            ),
+        ):
+            created = self.client.post(
+                "/purchase-checks",
+                headers=alice_headers,
+                files={"file": ("blazer.jpg", jpeg_buf.getvalue(), "image/jpeg")},
+            )
+        self.assertEqual(created.status_code, 201)
+        check_id = created.json()["id"]
+        fetched_img = self.client.get(f"/purchase-checks/{check_id}/image", headers=alice_headers)
+        self.assertEqual(fetched_img.status_code, 200)
+        self.assertNotIn(b"CameraVendorSecret", fetched_img.content)
+        self.assertEqual(len(Image.open(io.BytesIO(fetched_img.content)).getexif()), 0)
+
+        # 3. Transaction rollback on DELETE commit error preserves stored file and DB record
+        with (
+            patch.object(Session, "commit", side_effect=OperationalError("DELETE", {}, Exception("disk error"))),
+            patch.object(Session, "rollback", wraps=Session.rollback, autospec=True) as mock_rollback,
+        ):
+            with self.assertRaises(OperationalError):
+                self.client.delete(f"/purchase-checks/{check_id}", headers=alice_headers)
+        self.assertGreaterEqual(mock_rollback.call_count, 1)
+        self.assertEqual(
+            self.client.get(f"/purchase-checks/{check_id}", headers=alice_headers).status_code,
+            200,
+        )

@@ -345,3 +345,228 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("409", spec["paths"]["/auth/register"]["post"]["responses"])
         self.assertIn("401", spec["paths"]["/auth/login"]["post"]["responses"])
         self.assertIn("403", spec["paths"]["/auth/login"]["post"]["responses"])
+
+    def test_remote_image_ssrf_pinning_redirect_and_stream_limits(self) -> None:
+        import io
+        import socket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import httpcore2
+        from PIL import Image
+
+        from app.services.storage import LocalPrivateStorage
+
+        png_buf = io.BytesIO()
+        Image.new("RGB", (2, 2), (10, 120, 200)).save(png_buf, format="PNG")
+        valid_png = png_buf.getvalue()
+
+        with TemporaryDirectory() as tmpdir:
+            storage = LocalPrivateStorage(Path(tmpdir))
+
+            # 1. Embedded credentials rejected
+            with self.assertRaises(ValueError):
+                storage._read_remote_image("https://user:pass@93.184.216.34/pic.png", max_bytes=10240)
+
+            # 2. Private, loopback, link-local, CGNAT, and IPv4-mapped IPv6 addresses rejected
+            for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "100.64.0.1", "::ffff:127.0.0.1"):
+                with patch(
+                    "app.services.storage.socket.getaddrinfo",
+                    return_value=[(socket.AF_INET6 if ":" in bad_ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 443))],
+                ):
+                    with self.assertRaises(ValueError):
+                        storage._read_remote_image("https://cdn.example.com/item.png", max_bytes=10240)
+
+            # Helper fake stream & client to test pinned backend and streaming guardrails
+            class _FakeSocket:
+                def __init__(self, peer_ip: str) -> None:
+                    self._peer_ip = peer_ip
+
+                def getpeername(self) -> tuple[str, int]:
+                    return (self._peer_ip, 443)
+
+            class _FakeNetworkStream:
+                def __init__(self, peer_ip: str) -> None:
+                    self._peer_ip = peer_ip
+                    self.closed = False
+
+                def get_extra_info(self, info: str):
+                    return _FakeSocket(self._peer_ip) if info == "socket" else None
+
+                def close(self) -> None:
+                    self.closed = True
+
+            # 3. DNS rebinding / unpinned peer IP rejected cleanly and stream closed
+            fake_stream = _FakeNetworkStream("127.0.0.1")
+            with patch(
+                "app.services.storage.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ):
+                class _FakeResp:
+                    status_code = 200
+                    headers = {}
+
+                    def raise_for_status(self) -> None:
+                        return None
+
+                    def iter_bytes(self, chunk_size: int = 16384):
+                        yield valid_png
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                def _invoke_connect_with_rebinding_peer(*, transport, follow_redirects, timeout, trust_env):
+                    self.assertFalse(follow_redirects)
+                    self.assertFalse(trust_env)
+                    backend = transport._pool._network_backend
+                    try:
+                        with patch.object(
+                            httpcore2._backends.sync.SyncBackend,
+                            "connect_tcp",
+                            return_value=fake_stream,
+                        ):
+                            backend.connect_tcp("cdn.example.com", 443)
+                    except httpcore2.ConnectError as exc:
+                        raise exc
+
+                    class _NoopClient:
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            return False
+
+                        def stream(self, method: str, url: str):
+                            return _FakeResp()
+
+                    return _NoopClient()
+
+                with patch("app.services.storage.httpx2.Client", side_effect=_invoke_connect_with_rebinding_peer):
+                    with self.assertRaises(ValueError):
+                        storage._read_remote_image("https://cdn.example.com/item.png", max_bytes=10240)
+            self.assertTrue(fake_stream.closed)
+
+            # 4. Redirect 3xx response rejected even with public IP
+            class _RedirectResp:
+                status_code = 302
+                headers = {"location": "http://127.0.0.1/latest/meta-data/"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self, chunk_size: int = 16384):
+                    return iter(())
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with (
+                patch(
+                    "app.services.storage.socket.getaddrinfo",
+                    return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+                ),
+                patch("app.services.storage.httpx2.Client") as mock_client_cls,
+            ):
+                mock_client = mock_client_cls.return_value.__enter__.return_value
+                mock_client.stream.return_value = _RedirectResp()
+                with self.assertRaises(ValueError):
+                    storage._read_remote_image("https://cdn.example.com/redirect.png", max_bytes=10240)
+
+            # 5. Streamed payload exceeding max_bytes without Content-Length aborts early
+            chunks_consumed = 0
+
+            class _OversizedStreamResp:
+                status_code = 200
+                headers = {}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self, chunk_size: int = 16384):
+                    nonlocal chunks_consumed
+                    for _ in range(10):
+                        chunks_consumed += 1
+                        yield b"x" * 600
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with (
+                patch(
+                    "app.services.storage.socket.getaddrinfo",
+                    return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+                ),
+                patch("app.services.storage.httpx2.Client") as mock_client_cls,
+            ):
+                mock_client = mock_client_cls.return_value.__enter__.return_value
+                mock_client.stream.return_value = _OversizedStreamResp()
+                with self.assertRaises(ValueError):
+                    storage._read_remote_image("https://cdn.example.com/huge.png", max_bytes=1024)
+            self.assertEqual(chunks_consumed, 2)
+
+            # 6. Pinned backend connects to pinned IP while preserving original host for TLS SNI
+            valid_stream = _FakeNetworkStream("93.184.216.34")
+            observed_connect_targets: list[str] = []
+
+            class _ValidResp:
+                status_code = 200
+                headers = {"content-length": str(len(valid_png))}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self, chunk_size: int = 16384):
+                    yield valid_png
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with patch(
+                "app.services.storage.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ):
+                def _verify_pinned_client(*, transport, follow_redirects, timeout, trust_env):
+                    self.assertFalse(follow_redirects)
+                    self.assertFalse(trust_env)
+                    backend = transport._pool._network_backend
+                    with patch.object(
+                        httpcore2._backends.sync.SyncBackend,
+                        "connect_tcp",
+                        side_effect=lambda h, p, **kw: (observed_connect_targets.append(h), valid_stream)[1],
+                    ):
+                        stream_out = backend.connect_tcp("cdn.example.com", 443)
+                    self.assertIs(stream_out, valid_stream)
+
+                    class _OkClient:
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            return False
+
+                        def stream(self, method: str, url: str):
+                            return _ValidResp()
+
+                    return _OkClient()
+
+                with patch("app.services.storage.httpx2.Client", side_effect=_verify_pinned_client):
+                    img_bytes, img_mime = storage._read_remote_image(
+                        "https://cdn.example.com/ok.png",
+                        max_bytes=10240,
+                    )
+            self.assertEqual(observed_connect_targets, ["93.184.216.34"])
+            self.assertEqual(img_mime, "image/png")
+            self.assertTrue(img_bytes.startswith(b"\x89PNG\r\n\x1a\n"))

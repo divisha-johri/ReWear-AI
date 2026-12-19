@@ -200,10 +200,16 @@ async def generate_usage_predictions(
             mode=payload.mode,
             cutoff_time=payload.cutoff_time,
         )
-    except (MLServiceDisabledError, MLDependencyError) as exc:
+    except MLServiceDisabledError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except MLDependencyError as exc:
+        logger.warning("Usage prediction dependency failure (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Usage prediction inference is currently unavailable.",
         ) from exc
     except MLInferenceError as exc:
         if payload.mode == "ml" and isinstance(exc.__cause__, FileNotFoundError):
@@ -222,11 +228,17 @@ async def generate_usage_predictions(
                 )
                 fallback_applied = True
             except (MLServiceDisabledError, MLDependencyError, MLInferenceError) as fallback_exc:
+                logger.warning(
+                    "Fallback baseline usage prediction failed (%s): %s",
+                    type(fallback_exc).__name__,
+                    fallback_exc,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Usage prediction inference is currently unavailable.",
                 ) from fallback_exc
         else:
+            logger.warning("Usage prediction inference failure (%s): %s", type(exc).__name__, exc)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Usage prediction inference is currently unavailable.",

@@ -1,5 +1,7 @@
+import json
 import os
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,7 +25,7 @@ from app.core.config import Settings, get_settings
 from app.core.rate_limit import limiter
 from app.db.base import Base
 from app.db.session import get_db
-from app.main import app
+from app.main import app, create_app
 from app.models.clothing_item import ClothingItem
 from app.models.clothing_item_embedding import ClothingItemEmbedding
 from app.models.user import User
@@ -32,12 +34,14 @@ from app.services.vision_integration import (
     VisionCheckpointError,
     VisionDependencyError,
     VisionInferenceError,
+    VisionInvalidImageError,
     VisionServiceDisabledError,
     analyze_wardrobe_item_image,
     classify_garment_image,
     evaluate_purchase_candidate_image,
     extract_garment_image_colors,
     extract_garment_image_embedding,
+    warmup_vision_models,
 )
 
 # Minimal valid 1x1 PNG header + IDAT + IEND bytes for storage upload tests
@@ -55,16 +59,22 @@ class VisionIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._prev_vision_enabled = os.environ.get("VISION_ENABLED")
         self._prev_ckpt = os.environ.get("VISION_CHECKPOINT_PATH")
+        self._prev_backbone = os.environ.get("VISION_BACKBONE")
+        self._prev_pretrained = os.environ.get("VISION_PRETRAINED")
         self._prev_secret = os.environ.get("JWT_SECRET_KEY")
         os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
         os.environ.pop("VISION_ENABLED", None)
         os.environ.pop("VISION_CHECKPOINT_PATH", None)
+        os.environ.pop("VISION_BACKBONE", None)
+        os.environ.pop("VISION_PRETRAINED", None)
         get_settings.cache_clear()
 
     def tearDown(self) -> None:
         for key, prev in (
             ("VISION_ENABLED", self._prev_vision_enabled),
             ("VISION_CHECKPOINT_PATH", self._prev_ckpt),
+            ("VISION_BACKBONE", self._prev_backbone),
+            ("VISION_PRETRAINED", self._prev_pretrained),
             ("JWT_SECRET_KEY", self._prev_secret),
         ):
             if prev is None:
@@ -76,18 +86,47 @@ class VisionIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
     def test_vision_disabled_by_default_and_no_heavy_imports_on_startup(self) -> None:
         settings = Settings(_env_file=None)
         self.assertFalse(settings.VISION_ENABLED)
-        self.assertEqual(settings.VISION_BACKBONE, "mobilenet_v3_large")
+        self.assertEqual(settings.VISION_BACKBONE, "resnet50")
+        self.assertEqual(Settings(_env_file=None, VISION_BACKBONE="mobilenet_v3_large").VISION_BACKBONE, "mobilenet_v3_large")
         self.assertIsNone(settings.VISION_CHECKPOINT_PATH)
-        self.assertFalse(settings.VISION_PRETRAINED)
+        self.assertTrue(settings.VISION_PRETRAINED)
 
         with self.assertRaises(ValidationError):
             Settings(_env_file=None, VISION_BACKBONE="vgg16")
 
-        import app.main  # noqa: F401
-        import app.services.vision_integration  # noqa: F401
+        backend_dir = Path(__file__).resolve().parents[1]
+        env = os.environ.copy()
+        env["JWT_SECRET_KEY"] = secrets.token_hex(32)
+        env["VISION_ENABLED"] = "false"
+        env.pop("ML_ENABLED", None)
 
-        for mod_name in ("ml.vision_service", "torch", "torchvision", "cv2", "PIL", "sklearn"):
-            self.assertNotIn(mod_name, sys.modules)
+        startup_probe = (
+            "import json, sys\n"
+            "from fastapi.testclient import TestClient\n"
+            "import app.main\n"
+            "import app.services.vision_integration\n"
+            "import app.services.ml_integration\n"
+            "with TestClient(app.main.app) as client:\n"
+            "    response = client.get('/')\n"
+            "    assert response.status_code == 200, response.text\n"
+            "forbidden = ('ml.vision_service', 'ml.service', 'torch', 'torchvision', 'cv2', 'PIL', 'sklearn')\n"
+            "loaded = [mod for mod in forbidden if mod in sys.modules]\n"
+            "print(json.dumps(loaded))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", startup_probe],
+            cwd=str(backend_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Fresh startup subprocess failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+        )
+        self.assertEqual(json.loads(result.stdout.strip()), [])
 
     async def test_disabled_vision_blocks_all_wrappers_without_importing(self) -> None:
         disabled = Settings(_env_file=None, VISION_ENABLED=False)
@@ -105,6 +144,70 @@ class VisionIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 await evaluate_purchase_candidate_image(b"img", {}, settings=disabled)
 
         mock_import.assert_not_called()
+
+    async def test_startup_warmup_skips_when_disabled_warms_when_enabled_and_fails_safely(
+        self,
+    ) -> None:
+        disabled = Settings(_env_file=None, JWT_SECRET_KEY=secrets.token_hex(32), VISION_ENABLED=False)
+        with patch("app.services.vision_integration.importlib.import_module") as mock_import:
+            skipped = await warmup_vision_models(settings=disabled)
+            self.assertEqual(skipped["status"], "skipped")
+        mock_import.assert_not_called()
+
+        disabled_app = create_app(disabled)
+        with TestClient(disabled_app) as disabled_client:
+            self.assertEqual(disabled_client.get("/").status_code, 200)
+            self.assertFalse(disabled_app.state.vision_warmed)
+            self.assertIsNone(disabled_app.state.vision_warmup_error)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "resnet50.pth"
+            ckpt.write_bytes(b"mock-resnet-checkpoint")
+            enabled = Settings(
+                _env_file=None,
+                JWT_SECRET_KEY=secrets.token_hex(32),
+                VISION_ENABLED=True,
+                VISION_BACKBONE="resnet50",
+                VISION_CHECKPOINT_PATH=str(ckpt),
+                VISION_PRETRAINED=True,
+            )
+            mock_get_clf = MagicMock(return_value=SimpleNamespace(has_trained_head=True))
+            mock_get_sim = MagicMock(return_value=SimpleNamespace(has_pretrained_weights=True))
+            mock_mod = SimpleNamespace(
+                get_classifier=mock_get_clf,
+                get_similarity_engine=mock_get_sim,
+            )
+            with patch(
+                "app.services.vision_integration.importlib.import_module",
+                return_value=mock_mod,
+            ):
+                warm_app = create_app(enabled)
+                with TestClient(warm_app) as warm_client:
+                    self.assertEqual(warm_client.get("/").status_code, 200)
+                    self.assertTrue(warm_app.state.vision_warmed)
+                    self.assertIsNone(warm_app.state.vision_warmup_error)
+
+            mock_get_clf.assert_called_once_with(
+                backbone="resnet50",
+                checkpoint_path=str(ckpt.resolve()),
+                pretrained=True,
+            )
+            mock_get_sim.assert_called_once_with(pretrained=True)
+
+            broken = Settings(
+                _env_file=None,
+                JWT_SECRET_KEY=secrets.token_hex(32),
+                VISION_ENABLED=True,
+                VISION_BACKBONE="resnet50",
+                VISION_CHECKPOINT_PATH=str(Path(tmpdir) / "missing.pth"),
+                VISION_PRETRAINED=True,
+            )
+            broken_app = create_app(broken)
+            with TestClient(broken_app) as broken_client:
+                # Non-vision routes remain operational even if vision warmup fails.
+                self.assertEqual(broken_client.get("/").status_code, 200)
+                self.assertFalse(broken_app.state.vision_warmed)
+                self.assertIsNotNone(broken_app.state.vision_warmup_error)
 
     async def test_missing_checkpoint_and_missing_dependencies_and_bad_embeddings(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -164,8 +267,23 @@ class VisionIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 VISION_ENABLED=True,
                 VISION_BACKBONE="mobilenet_v3_large",
                 VISION_CHECKPOINT_PATH=str(ckpt_file),
+                VISION_PRETRAINED=True,
+            )
+
+            # VISION_PRETRAINED=False must never generate random similarity embeddings
+            no_pretrained = Settings(
+                _env_file=None,
+                VISION_ENABLED=True,
+                VISION_BACKBONE="resnet50",
+                VISION_CHECKPOINT_PATH=str(ckpt_file),
                 VISION_PRETRAINED=False,
             )
+            with self.assertRaises(VisionCheckpointError):
+                await extract_garment_image_embedding(b"png-bytes", settings=no_pretrained)
+            with self.assertRaises(VisionCheckpointError):
+                await analyze_wardrobe_item_image(b"png-bytes", include_embedding=True, settings=no_pretrained)
+            with self.assertRaises(VisionCheckpointError):
+                await evaluate_purchase_candidate_image(b"png-bytes", {}, settings=no_pretrained)
 
             def fake_analyze(image, **kwargs):
                 worker_tids.append(threading.get_ident())
@@ -215,7 +333,7 @@ class VisionIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             call_kwargs = fake_module.analyze_wardrobe_item.call_args.kwargs
             self.assertEqual(call_kwargs["backbone"], "mobilenet_v3_large")
             self.assertEqual(Path(call_kwargs["checkpoint_path"]).resolve(), ckpt_file.resolve())
-            self.assertFalse(call_kwargs["pretrained"])
+            self.assertTrue(call_kwargs["pretrained"])
 
 
 class WardrobeVisionApiAndEmbeddingTests(unittest.TestCase):
@@ -566,8 +684,10 @@ class WardrobeVisionApiAndEmbeddingTests(unittest.TestCase):
         # Metadata preserved when apply_suggestions=false
         self.assertEqual(body1["item"]["category"], "outerwear")
         self.assertEqual(body1["item"]["color"], "blue")
-        # Passed exact private image bytes read from LocalPrivateStorage
-        self.assertEqual(mock_analyze.await_args.args[0], _VALID_PNG_BYTES)
+        # Passed sanitized PNG bytes read from LocalPrivateStorage
+        from app.services.storage import detect_image_format
+
+        self.assertEqual(detect_image_format(mock_analyze.await_args.args[0]), ("image/png", ".png"))
 
         # Second call with apply_suggestions=true upserts embedding and updates item attributes
         mock_result_2 = dict(mock_result_1, embedding=vec_v2)
@@ -935,18 +1055,29 @@ class WardrobeVisionApiAndEmbeddingTests(unittest.TestCase):
         self.assertNotIn("embedding", status_schema["properties"])
 
     def test_analyze_preview_and_resnet50_checkpoint_and_patch_vision_sync(self) -> None:
-        from pathlib import Path
         from app.services.vision_integration import resolve_checkpoint_path
 
-        # 1. Explicit resnet50 backbone switches off mobilenet_v3_large.pth to resnet50.pth when present
+        # 1. Explicit resnet50 backbone switches off mobilenet_v3_large.pth to sibling resnet50.pth
         os.environ["VISION_ENABLED"] = "true"
-        os.environ["VISION_CHECKPOINT_PATH"] = "ml/weights/mobilenet_v3_large.pth"
-        get_settings.cache_clear()
-        mobilenet_resolved = resolve_checkpoint_path(None, backbone="mobilenet_v3_large")
-        self.assertEqual(Path(mobilenet_resolved).name, "mobilenet_v3_large.pth")
-        if (Path(mobilenet_resolved).parent / "resnet50.pth").is_file():
+        with tempfile.TemporaryDirectory() as weights_tmpdir:
+            weights_dir = Path(weights_tmpdir)
+            mobilenet_ckpt = weights_dir / "mobilenet_v3_large.pth"
+            resnet_ckpt = weights_dir / "resnet50.pth"
+            mobilenet_ckpt.write_bytes(b"test-mobilenet-checkpoint")
+            resnet_ckpt.write_bytes(b"test-resnet50-checkpoint")
+
+            os.environ["VISION_CHECKPOINT_PATH"] = str(mobilenet_ckpt)
+            get_settings.cache_clear()
+            mobilenet_resolved = resolve_checkpoint_path(None, backbone="mobilenet_v3_large")
+            self.assertEqual(mobilenet_resolved, mobilenet_ckpt.resolve())
+
             resnet_resolved = resolve_checkpoint_path(None, backbone="resnet50")
-            self.assertEqual(Path(resnet_resolved).name, "resnet50.pth")
+            self.assertEqual(resnet_resolved, resnet_ckpt.resolve())
+
+            os.environ["VISION_CHECKPOINT_PATH"] = str(weights_dir / "missing.pth")
+            get_settings.cache_clear()
+            with self.assertRaises(VisionCheckpointError):
+                resolve_checkpoint_path(None, backbone="mobilenet_v3_large")
 
         alice_headers = self._register_and_login("alice-preview@example.com", "Alice")
         mock_preview = {
@@ -1013,3 +1144,526 @@ class WardrobeVisionApiAndEmbeddingTests(unittest.TestCase):
         self.assertEqual(patched_body["attributes"]["vision_analysis"]["category"], "jeans")
         self.assertEqual(patched_body["attributes"]["vision_analysis"]["color"], "navy")
         self.assertFalse(patched_body["attributes"]["vision_analysis"]["is_uncertain"])
+
+
+class RealVisionPipelineApiTests(unittest.TestCase):
+    """End-to-end API tests exercising real trained checkpoints, embeddings, and image validation."""
+
+    def setUp(self) -> None:
+        self._repo_root = Path(__file__).resolve().parents[2]
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev_env = {
+            key: os.environ.get(key)
+            for key in (
+                "JWT_SECRET_KEY",
+                "MEDIA_STORAGE_DIR",
+                "MAX_IMAGE_UPLOAD_BYTES",
+                "VISION_ENABLED",
+                "VISION_BACKBONE",
+                "VISION_CHECKPOINT_PATH",
+                "VISION_PRETRAINED",
+                "VISION_EMBEDDING_MODEL_VERSION",
+                "ML_ENABLED",
+            )
+        }
+        os.environ["JWT_SECRET_KEY"] = secrets.token_hex(32)
+        os.environ["MEDIA_STORAGE_DIR"] = self._tmpdir.name
+        os.environ.pop("MAX_IMAGE_UPLOAD_BYTES", None)
+        os.environ["VISION_ENABLED"] = "true"
+        os.environ["VISION_BACKBONE"] = "resnet50"
+        os.environ["VISION_CHECKPOINT_PATH"] = "ml/weights/resnet50.pth"
+        os.environ["VISION_PRETRAINED"] = "true"
+        os.environ.pop("VISION_EMBEDDING_MODEL_VERSION", None)
+        os.environ["ML_ENABLED"] = "false"
+        get_settings.cache_clear()
+        limiter.reset()
+
+        self.engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+
+        @event.listens_for(self.engine, "connect")
+        def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(bind=self.engine)
+        self.SessionLocal = sessionmaker(
+            bind=self.engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+            class_=Session,
+        )
+
+        def override_get_db() -> Generator[Session, None, None]:
+            db = self.SessionLocal()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+        self.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        app.dependency_overrides.clear()
+        limiter.reset()
+        Base.metadata.drop_all(bind=self.engine)
+        self.engine.dispose()
+        self._tmpdir.cleanup()
+
+        for key, prev in self._prev_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        get_settings.cache_clear()
+
+    def _register_and_login(self, email: str, full_name: str) -> dict[str, str]:
+        reg = self.client.post(
+            "/auth/register",
+            json={"email": email, "full_name": full_name, "password": "StrongPassword!123"},
+        )
+        self.assertEqual(reg.status_code, 201)
+        login = self.client.post(
+            "/auth/login",
+            json={"email": email, "password": "StrongPassword!123"},
+        )
+        self.assertEqual(login.status_code, 200)
+        return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    def test_vision_endpoints_input_validation_corrupt_oversized_unsupported_invalid_ckpt_and_auth(
+        self,
+    ) -> None:
+        # 1. Unauthenticated requests rejected with 401
+        self.assertEqual(
+            self.client.post(
+                "/wardrobe/analyze-preview",
+                files={"file": ("a.png", _VALID_PNG_BYTES, "image/png")},
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/purchase-checks",
+                files={"file": ("a.png", _VALID_PNG_BYTES, "image/png")},
+            ).status_code,
+            401,
+        )
+
+        headers = self._register_and_login("alice-vision-edge@example.com", "Alice")
+
+        # 2. Unsupported MIME type -> 415
+        bad_mime = self.client.post(
+            "/wardrobe/analyze-preview",
+            headers=headers,
+            files={"file": ("bad.txt", b"hello", "text/plain")},
+        )
+        self.assertEqual(bad_mime.status_code, 415)
+
+        # 3. Oversized image -> 413
+        os.environ["MAX_IMAGE_UPLOAD_BYTES"] = "32"
+        get_settings.cache_clear()
+        oversized_preview = self.client.post(
+            "/wardrobe/analyze-preview",
+            headers=headers,
+            files={"file": ("big.png", _VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(oversized_preview.status_code, 413)
+        oversized_pc = self.client.post(
+            "/purchase-checks",
+            headers=headers,
+            files={"file": ("big.png", _VALID_PNG_BYTES, "image/png")},
+        )
+        self.assertEqual(oversized_pc.status_code, 413)
+        os.environ.pop("MAX_IMAGE_UPLOAD_BYTES", None)
+        get_settings.cache_clear()
+
+        # 4. Corrupt image payloads with valid JPEG/PNG magic headers -> 400 (never 503)
+        corrupt_jpeg = b"\xff\xd8\xff\xe0" + b"corrupt-jpeg-payload"
+        corrupt_png = b"\x89PNG\r\n\x1a\n" + b"truncated-png-payload"
+
+        resnet_ckpt = self._repo_root / "ml" / "weights" / "resnet50.pth"
+        if resnet_ckpt.is_file():
+            for name, payload, mime in (
+                ("corrupt.jpg", corrupt_jpeg, "image/jpeg"),
+                ("corrupt.png", corrupt_png, "image/png"),
+            ):
+                res_prev = self.client.post(
+                    "/wardrobe/analyze-preview",
+                    headers=headers,
+                    files={"file": (name, payload, mime)},
+                )
+                self.assertEqual(res_prev.status_code, 400)
+
+                res_pc = self.client.post(
+                    "/purchase-checks",
+                    headers=headers,
+                    files={"file": (name, payload, mime)},
+                    data={"item_name": "Corrupt Test"},
+                )
+                self.assertEqual(res_pc.status_code, 400)
+
+            with self.SessionLocal() as db:
+                from app.models.purchase_check import PurchaseCheck
+
+                self.assertEqual(len(db.scalars(select(PurchaseCheck)).all()), 0)
+
+            # Corrupt stored item image returns 400 cleanly on /items/{id}/analyze
+            item_res = self.client.post(
+                "/wardrobe/items",
+                headers=headers,
+                json={"name": "Bad Image Item", "category": "shirt"},
+            )
+            self.assertEqual(item_res.status_code, 201)
+            bad_item_id = item_res.json()["id"]
+            item_upload = self.client.post(
+                f"/wardrobe/items/{bad_item_id}/image",
+                headers=headers,
+                files={"file": ("good.png", _VALID_PNG_BYTES, "image/png")},
+            )
+            self.assertEqual(item_upload.status_code, 200)
+            from app.services.storage import LocalPrivateStorage
+
+            stored_path = LocalPrivateStorage(Path(self._tmpdir.name)).resolve_reference(
+                item_upload.json()["image_url"]
+            )
+            stored_path.write_bytes(corrupt_jpeg)
+            analyze_corrupt = self.client.post(
+                f"/wardrobe/items/{bad_item_id}/analyze",
+                headers=headers,
+                json={"include_embedding": False},
+            )
+            self.assertEqual(analyze_corrupt.status_code, 400)
+
+        # 5. Invalid/empty/corrupt/mismatched checkpoint -> 503 (never falls back to random weights)
+        empty_ckpt = Path(self._tmpdir.name) / "empty.pth"
+        empty_ckpt.write_bytes(b"")
+        os.environ["VISION_CHECKPOINT_PATH"] = str(empty_ckpt)
+        get_settings.cache_clear()
+        self.assertEqual(
+            self.client.post(
+                "/wardrobe/analyze-preview",
+                headers=headers,
+                files={"file": ("ok.png", _VALID_PNG_BYTES, "image/png")},
+            ).status_code,
+            503,
+        )
+
+        corrupt_ckpt = Path(self._tmpdir.name) / "corrupt.pth"
+        corrupt_ckpt.write_bytes(b"corrupt-pickle-bytes")
+        os.environ["VISION_CHECKPOINT_PATH"] = str(corrupt_ckpt)
+        get_settings.cache_clear()
+        self.assertEqual(
+            self.client.post(
+                "/wardrobe/analyze-preview",
+                headers=headers,
+                files={"file": ("ok.png", _VALID_PNG_BYTES, "image/png")},
+            ).status_code,
+            503,
+        )
+
+        # Mismatched checkpoint backbone (MobileNetV3 weights loaded as ResNet50) -> 503
+        mobilenet_ckpt = self._repo_root / "ml" / "weights" / "mobilenet_v3_large.pth"
+        if mobilenet_ckpt.is_file():
+            import shutil
+
+            renamed_mnv3 = Path(self._tmpdir.name) / "renamed_mnv3.pth"
+            shutil.copy2(mobilenet_ckpt, renamed_mnv3)
+            os.environ["VISION_BACKBONE"] = "resnet50"
+            os.environ["VISION_CHECKPOINT_PATH"] = str(renamed_mnv3)
+            get_settings.cache_clear()
+            self.assertEqual(
+                self.client.post(
+                    "/wardrobe/analyze-preview",
+                    headers=headers,
+                    files={"file": ("ok.png", _VALID_PNG_BYTES, "image/png")},
+                ).status_code,
+                503,
+            )
+            os.environ.pop("VISION_BACKBONE", None)
+            os.environ.pop("VISION_CHECKPOINT_PATH", None)
+            get_settings.cache_clear()
+
+        # Random untrained embeddings disabled -> 503 when VISION_PRETRAINED=false
+        if resnet_ckpt.is_file():
+            os.environ["VISION_CHECKPOINT_PATH"] = str(resnet_ckpt)
+            os.environ["VISION_PRETRAINED"] = "false"
+            get_settings.cache_clear()
+            item_ok = self.client.post(
+                "/wardrobe/items",
+                headers=headers,
+                json={"name": "Shirt", "category": "shirt"},
+            ).json()
+            self.client.post(
+                f"/wardrobe/items/{item_ok['id']}/image",
+                headers=headers,
+                files={"file": ("ok.png", _VALID_PNG_BYTES, "image/png")},
+            )
+            self.assertEqual(
+                self.client.post(
+                    f"/wardrobe/items/{item_ok['id']}/analyze",
+                    headers=headers,
+                    json={"include_embedding": True},
+                ).status_code,
+                503,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/purchase-checks",
+                    headers=headers,
+                    files={"file": ("ok.png", _VALID_PNG_BYTES, "image/png")},
+                    data={"item_name": "Should Fail"},
+                ).status_code,
+                503,
+            )
+
+    def test_real_checkpoints_all_nine_categories_embeddings_and_purchase_redundancy(self) -> None:
+        resnet_ckpt = self._repo_root / "ml" / "weights" / "resnet50.pth"
+        mobilenet_ckpt = self._repo_root / "ml" / "weights" / "mobilenet_v3_large.pth"
+        if not resnet_ckpt.is_file() or not mobilenet_ckpt.is_file():
+            self.skipTest("Trained classifier checkpoints not present locally.")
+
+        import io
+        import json
+        import math
+        from PIL import Image
+        from ml.config import MVP_CATEGORIES
+        from ml.similarity import has_cached_resnet50_weights
+
+        if not has_cached_resnet50_weights():
+            self.skipTest("Cached ImageNet ResNet50 weights not present locally.")
+
+        headers = self._register_and_login("alice-real-vis@example.com", "Alice")
+        limiter.reset()
+
+        # 1. Default ResNet50 + selectable MobileNetV3 on real valid PNG
+        import numpy as np  # noqa: F401 - ensure numpy available alongside PIL
+
+        flat_img = Image.new("RGB", (224, 224), (120, 120, 120))
+        flat_buf = io.BytesIO()
+        flat_img.save(flat_buf, format="PNG")
+        flat_png = flat_buf.getvalue()
+
+        res_default = self.client.post(
+            "/wardrobe/analyze-preview",
+            headers=headers,
+            files={"file": ("flat.png", flat_png, "image/png")},
+        )
+        self.assertEqual(res_default.status_code, 200)
+        body_def = res_default.json()
+        self.assertEqual(body_def["backbone"], "resnet50")
+        self.assertTrue(body_def["has_trained_head"])
+        self.assertIn(body_def["predicted_category"], MVP_CATEGORIES)
+        self.assertIn(body_def["category"], set(MVP_CATEGORIES) | {"uncertain"})
+        self.assertGreaterEqual(body_def["confidence"], 0.0)
+        self.assertLessEqual(body_def["confidence"], 1.0)
+        self.assertEqual(body_def["is_uncertain"], body_def["confidence"] < 0.40)
+
+        res_mnv3 = self.client.post(
+            "/wardrobe/analyze-preview?backbone=mobilenet_v3_large",
+            headers=headers,
+            files={"file": ("flat.png", flat_png, "image/png")},
+        )
+        self.assertEqual(res_mnv3.status_code, 200)
+        self.assertEqual(res_mnv3.json()["backbone"], "mobilenet_v3_large")
+        self.assertTrue(res_mnv3.json()["has_trained_head"])
+
+        # 2. Verify all 9 categories using held-out test images when tmp_garment_data is present
+        manifest_path = self._repo_root / "ml" / "split_manifest.json"
+        garment_root = self._repo_root / "tmp_garment_data"
+        sample_images_by_cat: dict[str, bytes] = {}
+        if manifest_path.is_file() and garment_root.is_dir():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for entry in manifest["splits"]["test"]:
+                cat = entry["category"]
+                if cat in sample_images_by_cat:
+                    continue
+                rel = entry["path"].replace("\\", "/").split("/", 1)[1]
+                candidate_file = garment_root / rel
+                if candidate_file.is_file():
+                    sample_images_by_cat[cat] = candidate_file.read_bytes()
+                if len(sample_images_by_cat) == len(MVP_CATEGORIES):
+                    break
+
+        if len(sample_images_by_cat) == len(MVP_CATEGORIES):
+            for cat in MVP_CATEGORIES:
+                res_cat = self.client.post(
+                    "/wardrobe/analyze-preview",
+                    headers=headers,
+                    files={"file": (f"{cat}.jpg", sample_images_by_cat[cat], "image/jpeg")},
+                )
+                self.assertEqual(res_cat.status_code, 200, f"Failed for category {cat}: {res_cat.text}")
+                cat_body = res_cat.json()
+                self.assertEqual(cat_body["backbone"], "resnet50")
+                self.assertTrue(cat_body["has_trained_head"])
+                self.assertIn(cat_body["predicted_category"], MVP_CATEGORIES)
+                self.assertTrue(cat_body["color_palette_names"])
+                self.assertTrue(cat_body["dominant_hex_codes"])
+
+        # 3. End-to-end wardrobe item analysis -> normalized 2048-d embedding -> redundant purchase check
+        probe_bytes = sample_images_by_cat.get("jacket") or sample_images_by_cat.get("shirt") or flat_png
+        probe_mime = "image/jpeg" if sample_images_by_cat else "image/png"
+        probe_name = "probe.jpg" if sample_images_by_cat else "probe.png"
+
+        item_create = self.client.post(
+            "/wardrobe/items",
+            headers=headers,
+            json={"name": "Real Vision Item", "category": "jacket", "color": "black"},
+        )
+        self.assertEqual(item_create.status_code, 201)
+        real_item_id = item_create.json()["id"]
+
+        upload_res = self.client.post(
+            f"/wardrobe/items/{real_item_id}/image",
+            headers=headers,
+            files={"file": (probe_name, probe_bytes, probe_mime)},
+        )
+        self.assertEqual(upload_res.status_code, 200)
+
+        analyze_res = self.client.post(
+            f"/wardrobe/items/{real_item_id}/analyze",
+            headers=headers,
+            json={"apply_suggestions": True, "include_embedding": True},
+        )
+        self.assertEqual(analyze_res.status_code, 200)
+        analyze_body = analyze_res.json()
+        self.assertEqual(analyze_body["backbone"], "resnet50")
+        self.assertTrue(analyze_body["has_trained_head"])
+        self.assertTrue(analyze_body["embedding_persisted"])
+        self.assertEqual(analyze_body["embedding_record"]["embedding_dim"], 2048)
+
+        with self.SessionLocal() as db:
+            emb_row = db.scalar(
+                select(ClothingItemEmbedding).where(
+                    ClothingItemEmbedding.clothing_item_id == uuid.UUID(real_item_id)
+                )
+            )
+            assert emb_row is not None
+            norm = math.sqrt(sum(v * v for v in emb_row.embedding))
+            self.assertAlmostEqual(norm, 1.0, places=4)
+
+        emb_status = self.client.get(
+            f"/wardrobe/items/{real_item_id}/embedding",
+            headers=headers,
+        )
+        self.assertEqual(emb_status.status_code, 200)
+        self.assertTrue(emb_status.json()["exists"])
+        self.assertEqual(emb_status.json()["embedding_dim"], 2048)
+
+        # Matching candidate image triggers real cosine similarity redundancy >= 0.82
+        pc_same = self.client.post(
+            "/purchase-checks",
+            headers=headers,
+            files={"file": (probe_name, probe_bytes, probe_mime)},
+            data={"item_name": "Candidate Duplicate", "similarity_threshold": "0.82"},
+        )
+        self.assertEqual(pc_same.status_code, 201)
+        pc_body = pc_same.json()
+        self.assertEqual(pc_body["verdict"], "redundant")
+        self.assertGreaterEqual(pc_body["redundancy_score"], 0.99)
+        self.assertIn(real_item_id, pc_body["matching_item_ids"])
+        self.assertEqual(pc_body["classification"]["backbone"], "resnet50")
+        self.assertTrue(pc_body["classification"]["has_trained_head"])
+
+        # 4. Deterministic low-confidence prediction surfaces "uncertain" through the API
+        import torch
+        from ml.vision_service import get_classifier
+
+        classifier = get_classifier(
+            backbone="resnet50",
+            checkpoint_path=resnet_ckpt,
+            pretrained=True,
+        )
+        # Stub the classifier head temporarily so uniform logits guarantee < 0.40 confidence
+        orig_forward = classifier.model.forward
+        try:
+            classifier.model.forward = lambda x: torch.zeros((x.shape[0], len(MVP_CATEGORIES)))
+            res_uncertain = self.client.post(
+                "/wardrobe/analyze-preview",
+                headers=headers,
+                files={"file": ("uncertain.png", flat_png, "image/png")},
+            )
+        finally:
+            classifier.model.forward = orig_forward
+
+        self.assertEqual(res_uncertain.status_code, 200)
+        unc_body = res_uncertain.json()
+        self.assertEqual(unc_body["category"], "uncertain")
+        self.assertTrue(unc_body["is_uncertain"])
+        self.assertLess(unc_body["confidence"], 0.40)
+        self.assertIn(unc_body["predicted_category"], MVP_CATEGORIES)
+
+    def test_real_lifespan_startup_prewarms_resnet50_models(self) -> None:
+        resnet_ckpt = self._repo_root / "ml" / "weights" / "resnet50.pth"
+        if not resnet_ckpt.is_file():
+            self.skipTest("Trained ResNet50 checkpoint not present locally.")
+
+        from ml.similarity import has_cached_resnet50_weights
+
+        if not has_cached_resnet50_weights():
+            self.skipTest("Cached ImageNet ResNet50 weights not present locally.")
+
+        real_settings = Settings(
+            _env_file=None,
+            JWT_SECRET_KEY=secrets.token_hex(32),
+            VISION_ENABLED=True,
+            VISION_BACKBONE="resnet50",
+            VISION_CHECKPOINT_PATH=str(resnet_ckpt),
+            VISION_PRETRAINED=True,
+        )
+        warmed_app = create_app(real_settings)
+        with TestClient(warmed_app) as client:
+            self.assertTrue(warmed_app.state.vision_warmed)
+            self.assertIsNone(warmed_app.state.vision_warmup_error)
+            self.assertEqual(client.get("/").status_code, 200)
+
+    def test_vision_error_responses_withhold_filesystem_paths_and_raw_exceptions(self) -> None:
+        from app.services.vision_integration import resolve_checkpoint_path
+
+        secret_dir = Path("/srv/hidden_model_dir/weights/secret_model.pth")
+        with self.assertRaises(VisionCheckpointError) as cp_ctx:
+            resolve_checkpoint_path(secret_dir, backbone="resnet50")
+        self.assertNotIn("hidden_model_dir", str(cp_ctx.exception))
+        self.assertNotIn("secret_model.pth", str(cp_ctx.exception))
+
+        headers = self._register_and_login("alice-vis-sanitize@example.com", "Alice")
+        item_res = self.client.post(
+            "/wardrobe/items",
+            headers=headers,
+            json={"name": "Black Tee", "category": "T-shirt"},
+        )
+        self.assertEqual(item_res.status_code, 201)
+        item_id = item_res.json()["id"]
+        self.assertEqual(
+            self.client.post(
+                f"/wardrobe/items/{item_id}/image",
+                headers=headers,
+                files={"file": ("tee.png", _VALID_PNG_BYTES, "image/png")},
+            ).status_code,
+            200,
+        )
+
+        for exc, leaked in (
+            (VisionCheckpointError("/srv/private/checkpoints/resnet50.pth not found"), "/srv/private"),
+            (VisionDependencyError("ImportError: /root/.venv/lib/python3.14/torch.so"), "/root/.venv"),
+            (VisionInferenceError("Traceback in /app/ml/vision_service.py line 99"), "/app/ml/vision_service.py"),
+            (VisionInvalidImageError("PIL low-level decoder frame offset 12345"), "frame offset 12345"),
+        ):
+            with patch(
+                "app.api.routes.wardrobe.analyze_wardrobe_item_image",
+                new=AsyncMock(side_effect=exc),
+            ):
+                res_item = self.client.post(f"/wardrobe/items/{item_id}/analyze", headers=headers)
+                res_prev = self.client.post(
+                    "/wardrobe/analyze-preview",
+                    headers=headers,
+                    files={"file": ("tee.png", _VALID_PNG_BYTES, "image/png")},
+                )
+            self.assertNotIn(leaked, res_item.text)
+            self.assertNotIn(leaked, res_prev.text)

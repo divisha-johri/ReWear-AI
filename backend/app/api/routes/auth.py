@@ -154,24 +154,67 @@ def update_current_user(
                 detail="Email is already registered",
             )
 
+    gender_provided = "gender_preference" in updates
     gender_pref = updates.pop("gender_preference", None)
+    existing_prefs_raw = (
+        dict(current_user.style_preferences)
+        if isinstance(current_user.style_preferences, dict)
+        else None
+    )
+    existing_gender: str | None = None
+    if existing_prefs_raw is not None:
+        raw_existing_gender = (
+            existing_prefs_raw.get("gender_preference")
+            or existing_prefs_raw.get("gender")
+        )
+        if isinstance(raw_existing_gender, str) and raw_existing_gender.strip():
+            normalized_existing = raw_existing_gender.strip().lower()
+            existing_gender = (
+                "unisex"
+                if normalized_existing == "prefer_not_to_say"
+                else normalized_existing
+            )
+
     if "style_preferences" in updates:
         raw_prefs = updates["style_preferences"]
-        if raw_prefs is None and gender_pref is None:
-            updates["style_preferences"] = None
+        if raw_prefs is None:
+            if gender_provided:
+                updates["style_preferences"] = (
+                    {"gender_preference": gender_pref}
+                    if gender_pref is not None
+                    else None
+                )
+            elif existing_gender is not None:
+                updates["style_preferences"] = {"gender_preference": existing_gender}
+            else:
+                updates["style_preferences"] = None
         else:
             merged_prefs = dict(raw_prefs) if isinstance(raw_prefs, dict) else {}
-            if gender_pref is not None:
-                merged_prefs["gender_preference"] = gender_pref
+            if gender_provided:
+                if gender_pref is not None:
+                    merged_prefs["gender_preference"] = gender_pref
+                    merged_prefs.pop("gender", None)
+                else:
+                    merged_prefs.pop("gender_preference", None)
+                    merged_prefs.pop("gender", None)
+            elif (
+                "gender_preference" not in merged_prefs
+                and "gender" not in merged_prefs
+                and existing_gender is not None
+            ):
+                merged_prefs["gender_preference"] = existing_gender
             updates["style_preferences"] = merged_prefs
-    elif gender_pref is not None:
-        existing_prefs = (
-            dict(current_user.style_preferences)
-            if isinstance(current_user.style_preferences, dict)
-            else {}
-        )
-        existing_prefs["gender_preference"] = gender_pref
-        updates["style_preferences"] = existing_prefs
+    elif gender_provided:
+        if gender_pref is not None:
+            next_prefs = dict(existing_prefs_raw) if existing_prefs_raw is not None else {}
+            next_prefs["gender_preference"] = gender_pref
+            next_prefs.pop("gender", None)
+            updates["style_preferences"] = next_prefs
+        elif existing_prefs_raw is not None:
+            next_prefs = dict(existing_prefs_raw)
+            next_prefs.pop("gender_preference", None)
+            next_prefs.pop("gender", None)
+            updates["style_preferences"] = next_prefs if next_prefs else None
 
     for field, value in updates.items():
         setattr(current_user, field, value)

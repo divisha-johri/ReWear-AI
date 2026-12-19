@@ -12,6 +12,7 @@ from app.models.user import User
 from app.models.wear_log import WearLog
 from app.schemas.wear_log import WearLogCreateRequest, WearLogRead, WearLogUpdate
 from app.services.wear_tracking import (
+    _supports_row_locking,
     get_affected_clothing_item_ids,
     normalize_utc,
     sync_clothing_items_wear_stats,
@@ -27,18 +28,53 @@ router = APIRouter(
 )
 
 
+def _lock_owned_outfits(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    outfit_ids: set[uuid.UUID],
+) -> None:
+    if not outfit_ids or not _supports_row_locking(db):
+        return
+    ordered_ids = sorted(outfit_ids)
+    db.scalars(
+        select(Outfit.id)
+        .where(
+            Outfit.user_id == user_id,
+            Outfit.id.in_(ordered_ids),
+        )
+        .order_by(Outfit.id.asc())
+        .with_for_update(key_share=True)
+    ).all()
+
+
 def _validate_wear_targets(
     db: Session,
     *,
     user_id: uuid.UUID,
     clothing_item_id: uuid.UUID | None,
     outfit_id: uuid.UUID | None,
+    lock_outfit: bool = False,
 ) -> None:
     if clothing_item_id is None and outfit_id is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Either clothing_item_id or outfit_id must be provided.",
         )
+
+    if outfit_id is not None:
+        outfit_stmt = select(Outfit.id).where(
+            Outfit.id == outfit_id,
+            Outfit.user_id == user_id,
+        )
+        if lock_outfit and _supports_row_locking(db):
+            outfit_stmt = outfit_stmt.with_for_update(key_share=True)
+        outfit = db.scalar(outfit_stmt)
+        if outfit is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Outfit not found",
+            )
 
     if clothing_item_id is not None:
         item = db.scalar(
@@ -53,32 +89,25 @@ def _validate_wear_targets(
                 detail="Clothing item not found",
             )
 
-    if outfit_id is not None:
-        outfit = db.scalar(
-            select(Outfit.id).where(
-                Outfit.id == outfit_id,
-                Outfit.user_id == user_id,
-            )
-        )
-        if outfit is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Outfit not found",
-            )
-
 
 def _get_owned_wear_log(
     db: Session,
     *,
     log_id: uuid.UUID,
     user_id: uuid.UUID,
+    for_update: bool = False,
 ) -> WearLog:
-    wear_log = db.scalar(
-        select(WearLog).where(
+    stmt = (
+        select(WearLog)
+        .where(
             WearLog.id == log_id,
             WearLog.user_id == user_id,
         )
+        .execution_options(populate_existing=True)
     )
+    if for_update and _supports_row_locking(db):
+        stmt = stmt.with_for_update()
+    wear_log = db.scalar(stmt)
     if wear_log is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -109,6 +138,7 @@ def create_wear_log(
         user_id=current_user.id,
         clothing_item_id=payload.clothing_item_id,
         outfit_id=payload.outfit_id,
+        lock_outfit=True,
     )
 
     wear_log = WearLog(
@@ -121,22 +151,22 @@ def create_wear_log(
         temperature_c=payload.temperature_c,
         notes=payload.notes,
     )
-    db.add(wear_log)
-    db.flush()
-
-    affected_item_ids = get_affected_clothing_item_ids(
-        db,
-        user_id=current_user.id,
-        clothing_item_id=wear_log.clothing_item_id,
-        outfit_id=wear_log.outfit_id,
-    )
-    sync_clothing_items_wear_stats(
-        db,
-        user_id=current_user.id,
-        item_ids=affected_item_ids,
-    )
-
     try:
+        db.add(wear_log)
+        db.flush()
+
+        affected_item_ids = get_affected_clothing_item_ids(
+            db,
+            user_id=current_user.id,
+            clothing_item_id=wear_log.clothing_item_id,
+            outfit_id=wear_log.outfit_id,
+        )
+        sync_clothing_items_wear_stats(
+            db,
+            user_id=current_user.id,
+            item_ids=affected_item_ids,
+        )
+
         db.commit()
     except Exception:
         db.rollback()
@@ -229,17 +259,30 @@ def update_wear_log(
     db: Session = Depends(get_db),
 ) -> WearLog:
     """Update an owned wear log and keep clothing item wear stats consistent."""
-    wear_log = _get_owned_wear_log(db, log_id=log_id, user_id=current_user.id)
+    wear_log = _get_owned_wear_log(
+        db,
+        log_id=log_id,
+        user_id=current_user.id,
+        for_update=True,
+    )
+    old_outfit_id = wear_log.outfit_id
+    updates = payload.model_dump(exclude_unset=True)
+    if "worn_at" in updates and updates["worn_at"] is not None:
+        updates["worn_at"] = normalize_utc(updates["worn_at"])
+
+    candidate_outfit_id = updates.get("outfit_id", old_outfit_id)
+    _lock_owned_outfits(
+        db,
+        user_id=current_user.id,
+        outfit_ids={oid for oid in (old_outfit_id, candidate_outfit_id) if oid is not None},
+    )
+
     old_affected_ids = get_affected_clothing_item_ids(
         db,
         user_id=current_user.id,
         clothing_item_id=wear_log.clothing_item_id,
         outfit_id=wear_log.outfit_id,
     )
-
-    updates = payload.model_dump(exclude_unset=True)
-    if "worn_at" in updates and updates["worn_at"] is not None:
-        updates["worn_at"] = normalize_utc(updates["worn_at"])
 
     for field, value in updates.items():
         setattr(wear_log, field, value)
@@ -250,21 +293,21 @@ def update_wear_log(
         clothing_item_id=wear_log.clothing_item_id,
         outfit_id=wear_log.outfit_id,
     )
-    db.flush()
-
-    new_affected_ids = get_affected_clothing_item_ids(
-        db,
-        user_id=current_user.id,
-        clothing_item_id=wear_log.clothing_item_id,
-        outfit_id=wear_log.outfit_id,
-    )
-    sync_clothing_items_wear_stats(
-        db,
-        user_id=current_user.id,
-        item_ids=old_affected_ids | new_affected_ids,
-    )
-
     try:
+        db.flush()
+
+        new_affected_ids = get_affected_clothing_item_ids(
+            db,
+            user_id=current_user.id,
+            clothing_item_id=wear_log.clothing_item_id,
+            outfit_id=wear_log.outfit_id,
+        )
+        sync_clothing_items_wear_stats(
+            db,
+            user_id=current_user.id,
+            item_ids=old_affected_ids | new_affected_ids,
+        )
+
         db.commit()
     except Exception:
         db.rollback()
@@ -289,7 +332,18 @@ def delete_wear_log(
     db: Session = Depends(get_db),
 ) -> Response:
     """Delete an owned wear log and reconcile clothing item wear stats."""
-    wear_log = _get_owned_wear_log(db, log_id=log_id, user_id=current_user.id)
+    wear_log = _get_owned_wear_log(
+        db,
+        log_id=log_id,
+        user_id=current_user.id,
+        for_update=True,
+    )
+    if wear_log.outfit_id is not None:
+        _lock_owned_outfits(
+            db,
+            user_id=current_user.id,
+            outfit_ids={wear_log.outfit_id},
+        )
     affected_item_ids = get_affected_clothing_item_ids(
         db,
         user_id=current_user.id,
@@ -297,15 +351,15 @@ def delete_wear_log(
         outfit_id=wear_log.outfit_id,
     )
 
-    db.delete(wear_log)
-    db.flush()
-
-    sync_clothing_items_wear_stats(
-        db,
-        user_id=current_user.id,
-        item_ids=affected_item_ids,
-    )
     try:
+        db.delete(wear_log)
+        db.flush()
+
+        sync_clothing_items_wear_stats(
+            db,
+            user_id=current_user.id,
+            item_ids=affected_item_ids,
+        )
         db.commit()
     except Exception:
         db.rollback()

@@ -13,6 +13,10 @@ SUPPORTED_VISION_BACKBONES = {
     "resnet_50": "resnet50",
 }
 
+SUPPORTED_TRY_ON_ENGINES = {
+    "pose_composite": "pose_composite",
+}
+
 
 def _is_valid_cors_origin(origin: str) -> bool:
     if origin == "*":
@@ -48,10 +52,14 @@ class Settings(BaseSettings):
     CORS_ALLOW_CREDENTIALS: bool = True
     ML_ENABLED: bool = False
     VISION_ENABLED: bool = False
-    VISION_BACKBONE: str = "mobilenet_v3_large"
+    VISION_BACKBONE: str = "resnet50"
     VISION_CHECKPOINT_PATH: str | None = None
-    VISION_PRETRAINED: bool = False
+    VISION_PRETRAINED: bool = True
     VISION_EMBEDDING_MODEL_VERSION: str = "resnet50-imagenet-v1"
+    TRY_ON_ENABLED: bool = False
+    TRY_ON_ENGINE: str = "pose_composite"
+    TRY_ON_MAX_IMAGE_DIMENSION: int = 1024
+    TRY_ON_TIMEOUT_SECONDS: float = 30.0
     STORAGE_BACKEND: str = "local"
     MEDIA_STORAGE_DIR: str = "storage/private/wardrobe"
     MAX_IMAGE_UPLOAD_BYTES: int = 5 * 1024 * 1024
@@ -66,6 +74,34 @@ class Settings(BaseSettings):
                 "VISION_BACKBONE must be one of: mobilenet_v3_large, resnet50."
             )
         return canonical
+
+    @field_validator("TRY_ON_ENGINE")
+    @classmethod
+    def _validate_try_on_engine(cls, value: str) -> str:
+        normalized = value.strip().lower().replace("-", "_")
+        canonical = SUPPORTED_TRY_ON_ENGINES.get(normalized)
+        if canonical is None:
+            supported = ", ".join(sorted(set(SUPPORTED_TRY_ON_ENGINES.values())))
+            raise ValueError(f"TRY_ON_ENGINE must be one of: {supported}.")
+        return canonical
+
+    @field_validator("TRY_ON_MAX_IMAGE_DIMENSION")
+    @classmethod
+    def _validate_try_on_max_dimension(cls, value: int) -> int:
+        if not 64 <= value <= 4096:
+            raise ValueError(
+                "TRY_ON_MAX_IMAGE_DIMENSION must be between 64 and 4096."
+            )
+        return value
+
+    @field_validator("TRY_ON_TIMEOUT_SECONDS")
+    @classmethod
+    def _validate_try_on_timeout_seconds(cls, value: float) -> float:
+        if not 1.0 <= value <= 120.0:
+            raise ValueError(
+                "TRY_ON_TIMEOUT_SECONDS must be between 1.0 and 120.0."
+            )
+        return value
 
     model_config = SettingsConfigDict(
         env_file=".env",

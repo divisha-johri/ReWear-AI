@@ -1,4 +1,5 @@
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -17,6 +18,7 @@ from app.api.routes import (
     outfits_router,
     purchase_checks_router,
     recommendations_router,
+    try_on_router,
     usage_predictions_router,
     wardrobe_router,
     wear_logs_router,
@@ -25,6 +27,9 @@ from app.core.config import Settings, get_settings
 from app.core.rate_limit import limiter
 from app.core.security import get_jwt_secret
 from app.db.session import get_db
+from app.services.vision_integration import VisionIntegrationError, warmup_vision_models
+
+logger = logging.getLogger(__name__)
 
 
 def validate_startup_config(settings: Settings | None = None) -> None:
@@ -44,8 +49,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         validate_startup_config(settings)
+        app_instance.state.vision_warmed = False
+        app_instance.state.vision_warmup_error = None
+        try:
+            warmup_result = await warmup_vision_models(settings=settings)
+            app_instance.state.vision_warmed = warmup_result.get("status") == "warmed"
+        except VisionIntegrationError as exc:
+            app_instance.state.vision_warmup_error = str(exc)
+            logger.error("Vision startup warmup failed safely: %s", exc)
+        except Exception as exc:
+            app_instance.state.vision_warmup_error = str(exc)
+            logger.exception("Unexpected failure during vision startup warmup: %s", exc)
         yield
 
     application = FastAPI(
@@ -92,6 +108,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(recommendations_router)
     application.include_router(usage_predictions_router)
     application.include_router(purchase_checks_router)
+    application.include_router(try_on_router)
 
     @application.get(
         "/",

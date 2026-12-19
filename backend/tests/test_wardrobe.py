@@ -1,3 +1,4 @@
+import io
 import os
 import secrets
 import tempfile
@@ -5,11 +6,11 @@ import unittest
 import uuid
 from collections.abc import Generator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -21,12 +22,49 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
 from app.models.clothing_item import ClothingItem
-from app.services.storage import LocalPrivateStorage
+from app.models.clothing_item_embedding import ClothingItemEmbedding
+from app.services.storage import LocalPrivateStorage, detect_image_format
 
-# Minimal valid image headers/signatures for magic-byte validation tests
-VALID_PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4"
-VALID_JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
-VALID_WEBP_BYTES = b"RIFF\x18\x00\x00\x00WEBP" + (b"\x00" * 16)
+# Minimal valid decodable 1x1 images for upload validation and retrieval tests
+VALID_PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xe0\x12\x91"
+    b"\x03\x00\x00h\x00=T\x08\xa3\xf7\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+VALID_JPEG_BYTES = (
+    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    b"\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n"
+    b"\x0c\x14\r\x0c\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d"
+    b"\x1a\x1c\x1c $.' \",#\x1c\x1c(7),01444\x1f'9=82<.342\xff\xdb\x00C"
+    b"\x01\t\t\t\x0c\x0b\x0c\x18\r\r\x182!\x1c!2222222222222222222222222"
+    b"2222222222222222222222222\xff\xc0\x00\x11\x08\x00\x01\x00\x01\x03"
+    b"\x01\"\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x1f\x00\x00\x01\x05"
+    b"\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03"
+    b"\x04\x05\x06\x07\x08\t\n\x0b\xff\xc4\x00\xb5\x10\x00\x02\x01\x03\x03"
+    b"\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01}\x01\x02\x03\x00\x04\x11\x05"
+    b"\x12!1A\x06\x13Qa\x07\"q\x142\x81\x91\xa1\x08#B\xb1\xc1\x15R\xd1\xf0"
+    b"$3br\x82\t\n\x16\x17\x18\x19\x1a&'()*456789:CDEFGHIJSTUVWXYZcdefghij"
+    b"stuvwxyz\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98"
+    b"\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7"
+    b"\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6"
+    b"\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3"
+    b"\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff\xc4\x00\x1f\x01\x00\x03\x01\x01\x01"
+    b"\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05"
+    b"\x06\x07\x08\t\n\x0b\xff\xc4\x00\xb5\x11\x00\x02\x01\x02\x04\x04\x03"
+    b"\x04\x07\x05\x04\x04\x00\x01\x02w\x00\x01\x02\x03\x11\x04\x05!1\x06"
+    b"\x12AQ\x07aq\x13\"2\x81\x08\x14B\x91\xa1\xb1\xc1\t#3R\xf0\x15br\xd1"
+    b"\n\x16$4\xe1%\xf1\x17\x18\x19\x1a&'()*56789:CDEFGHIJSTUVWXYZcdefghij"
+    b"stuvwxyz\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97"
+    b"\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6"
+    b"\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5"
+    b"\xd6\xd7\xd8\xd9\xda\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf2\xf3\xf4"
+    b"\xf5\xf6\xf7\xf8\xf9\xfa\xff\xda\x00\x0c\x03\x01\x00\x02\x11\x03\x11"
+    b"\x00?\x00\xf1\x1a(\xa2\xb62?\xff\xd9"
+)
+VALID_WEBP_BYTES = (
+    b"RIFF.\x00\x00\x00WEBPVP8 \"\x00\x00\x00p\x01\x00\x9d\x01*\x01\x00\x01"
+    b"\x00\x01@&%\x94\x02t\x01@\x00\x00\xfe\xfc7\x81W\xf7\xd4\xe8>+\xe0\x00\x00"
+)
 
 
 class WardrobeApiTests(unittest.TestCase):
@@ -564,11 +602,13 @@ class WardrobeApiTests(unittest.TestCase):
             404,
         )
 
-        # Upload PNG, JPEG, WebP and verify owner retrieval returns exact bytes and MIME type
-        for filename, payload, expected_mime in (
-            ("scarf.png", VALID_PNG_BYTES, "image/png"),
-            ("scarf.jpg", VALID_JPEG_BYTES, "image/jpeg"),
-            ("scarf.webp", VALID_WEBP_BYTES, "image/webp"),
+        # Upload PNG, JPEG, WebP and verify owner retrieval returns valid sanitized bytes and MIME type
+        from PIL import Image
+
+        for filename, payload, expected_mime, expected_format in (
+            ("scarf.png", VALID_PNG_BYTES, "image/png", "PNG"),
+            ("scarf.jpg", VALID_JPEG_BYTES, "image/jpeg", "JPEG"),
+            ("scarf.webp", VALID_WEBP_BYTES, "image/webp", "WEBP"),
         ):
             upload = self.client.post(
                 f"/wardrobe/items/{item_id}/image",
@@ -584,7 +624,11 @@ class WardrobeApiTests(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.headers["content-type"], expected_mime)
             self.assertEqual(res.headers.get("x-content-type-options"), "nosniff")
-            self.assertEqual(res.content, payload)
+            self.assertEqual(detect_image_format(res.content)[0], expected_mime)
+            with Image.open(io.BytesIO(res.content)) as decoded:
+                self.assertEqual(decoded.format, expected_format)
+                self.assertEqual(decoded.size, (1, 1))
+                self.assertEqual(len(decoded.getexif()), 0)
             # Ensure private filesystem paths are never leaked in headers
             header_dump = " ".join(f"{k}:{v}" for k, v in res.headers.items())
             self.assertNotIn(str(self.storage.base_dir), header_dump)
@@ -858,3 +902,188 @@ class WardrobeApiTests(unittest.TestCase):
         self.assertEqual(clear_err_res.status_code, 200)
         self.assertIsNone(clear_err_res.json()["image_url"])
         self.assertTrue(any("Failed to remove private image file" in msg for msg in log_ctx.output))
+
+    def test_upload_image_sanitizes_metadata_preserves_orientation_alpha_and_blocks_bombs(self) -> None:
+        from PIL import Image, PngImagePlugin
+
+        os.environ["MAX_IMAGE_UPLOAD_BYTES"] = str(5 * 1024 * 1024)
+        get_settings.cache_clear()
+        _uid, alice_headers = self._register_and_login("alice-exif@example.com", "Alice")
+        item_id = self.client.post(
+            "/wardrobe/items",
+            headers=alice_headers,
+            json={"name": "Silk Blouse", "category": "shirt"},
+        ).json()["id"]
+
+        # 1. JPEG with EXIF Orientation=6 (rotated 90 deg CW: raw 2x4 -> transposed 4x2) + GPS tag
+        raw_jpeg_img = Image.new("RGB", (2, 4), (120, 40, 200))
+        exif = raw_jpeg_img.getexif()
+        exif[0x0112] = 6  # Orientation: Rotate 270 CW
+        exif[0x010F] = "SecretPhoneMaker"
+        exif[0x8825] = {2: (37.0, 46.0, 0.0)}  # GPSInfo IFD
+        jpeg_buf = io.BytesIO()
+        raw_jpeg_img.save(jpeg_buf, format="JPEG", exif=exif.tobytes())
+        jpeg_with_exif = jpeg_buf.getvalue()
+        self.assertGreater(len(Image.open(io.BytesIO(jpeg_with_exif)).getexif()), 0)
+
+        res_jpeg = self.client.post(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+            files={"file": ("photo.jpg", jpeg_with_exif, "image/jpeg")},
+        )
+        self.assertEqual(res_jpeg.status_code, 200)
+        fetched_jpeg = self.client.get(f"/wardrobe/items/{item_id}/image", headers=alice_headers)
+        self.assertEqual(fetched_jpeg.status_code, 200)
+        with Image.open(io.BytesIO(fetched_jpeg.content)) as stored_jpeg:
+            self.assertEqual(stored_jpeg.format, "JPEG")
+            self.assertEqual(stored_jpeg.size, (4, 2))
+            self.assertEqual(len(stored_jpeg.getexif()), 0)
+            self.assertNotIn("exif", stored_jpeg.info)
+            self.assertNotIn(b"SecretPhoneMaker", fetched_jpeg.content)
+
+        # 2. PNG with alpha channel and tEXt metadata preserves alpha and strips text chunks
+        png_info = PngImagePlugin.PngInfo()
+        png_info.add_text("Author", "PrivateGPSLocation")
+        png_buf = io.BytesIO()
+        Image.new("RGBA", (3, 2), (10, 20, 30, 128)).save(png_buf, format="PNG", pnginfo=png_info)
+        res_png = self.client.post(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+            files={"file": ("alpha.png", png_buf.getvalue(), "image/png")},
+        )
+        self.assertEqual(res_png.status_code, 200)
+        fetched_png = self.client.get(f"/wardrobe/items/{item_id}/image", headers=alice_headers)
+        with Image.open(io.BytesIO(fetched_png.content)) as stored_png:
+            self.assertEqual(stored_png.format, "PNG")
+            self.assertEqual(stored_png.mode, "RGBA")
+            self.assertEqual(stored_png.getpixel((0, 0))[3], 128)
+            self.assertNotIn("Author", stored_png.info)
+            self.assertNotIn(b"PrivateGPSLocation", fetched_png.content)
+
+        # 3. Malformed / truncated magic-byte payload returns 400
+        malformed_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4"
+        bad_res = self.client.post(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+            files={"file": ("broken.png", malformed_png, "image/png")},
+        )
+        self.assertEqual(bad_res.status_code, 400)
+
+        # 4. Decompression-bomb / oversized pixel dimension (> 25M pixels) rejected before decoding
+        import struct
+        import zlib
+
+        ihdr_data = struct.pack(">IIBBBBB", 6000, 6000, 8, 2, 0, 0, 0)
+        ihdr_chunk = (
+            struct.pack(">I", len(ihdr_data))
+            + b"IHDR"
+            + ihdr_data
+            + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
+        )
+        bomb_png = b"\x89PNG\r\n\x1a\n" + ihdr_chunk + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        bomb_res = self.client.post(
+            f"/wardrobe/items/{item_id}/image",
+            headers=alice_headers,
+            files={"file": ("bomb.png", bomb_png, "image/png")},
+        )
+        self.assertEqual(bomb_res.status_code, 400)
+
+    def test_analyze_wardrobe_embedding_integrity_error_race_retries_cleanly(self) -> None:
+        os.environ["VISION_ENABLED"] = "true"
+        get_settings.cache_clear()
+        try:
+            _uid, alice_headers = self._register_and_login("alice-emb-race@example.com", "Alice")
+            item = self.client.post(
+                "/wardrobe/items",
+                headers=alice_headers,
+                json={"name": "Denim Jacket", "category": "outerwear"},
+            ).json()
+            item_id = item["id"]
+            self.assertEqual(
+                self.client.post(
+                    f"/wardrobe/items/{item_id}/image",
+                    headers=alice_headers,
+                    files={"file": ("jacket.png", VALID_PNG_BYTES, "image/png")},
+                ).status_code,
+                200,
+            )
+
+            vec_winner = [0.01] * 2048
+            vec_loser = [0.02] * 2048
+            analysis_payload = {
+                "category": "jacket",
+                "predicted_category": "jacket",
+                "confidence": 0.91,
+                "is_uncertain": False,
+                "color": "indigo",
+                "color_palette_names": ["indigo"],
+                "dominant_hex_codes": ["#203050"],
+                "embedding": vec_loser,
+                "classification_details": {
+                    "backbone": "resnet50",
+                    "has_trained_head": True,
+                    "top_predictions": [],
+                },
+            }
+
+            orig_commit = Session.commit
+            race_triggered = False
+
+            def _racing_commit(session_self: Session) -> None:
+                nonlocal race_triggered
+                if not race_triggered:
+                    pending_embs = [
+                        obj for obj in session_self.new if isinstance(obj, ClothingItemEmbedding)
+                    ]
+                    if pending_embs:
+                        race_triggered = True
+                        pending = pending_embs[0]
+                        # Simulate a concurrent worker inserting the same (item, model_version) row first.
+                        with self.SessionLocal() as competitor_db:
+                            competitor_db.add(
+                                ClothingItemEmbedding(
+                                    user_id=pending.user_id,
+                                    clothing_item_id=pending.clothing_item_id,
+                                    model_name="resnet50",
+                                    model_version=pending.model_version,
+                                    embedding_dim=2048,
+                                    embedding=vec_winner,
+                                    source_image_ref=pending.source_image_ref,
+                                )
+                            )
+                            competitor_db.commit()
+                        raise IntegrityError("INSERT INTO clothing_item_embeddings", {}, Exception("unique"))
+                return orig_commit(session_self)
+
+            with (
+                patch(
+                    "app.api.routes.wardrobe.analyze_wardrobe_item_image",
+                    new=AsyncMock(return_value=analysis_payload),
+                ),
+                patch.object(Session, "commit", new=_racing_commit),
+            ):
+                res = self.client.post(
+                    f"/wardrobe/items/{item_id}/analyze",
+                    headers=alice_headers,
+                    json={"include_embedding": True, "apply_suggestions": True},
+                )
+
+            self.assertTrue(race_triggered)
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body["embedding_persisted"])
+            self.assertTrue(body["applied"])
+            self.assertEqual(body["item"]["category"], "jacket")
+            with self.SessionLocal() as verify_db:
+                from sqlalchemy import select
+
+                rows = verify_db.scalars(
+                    select(ClothingItemEmbedding).where(
+                        ClothingItemEmbedding.clothing_item_id == uuid.UUID(item_id)
+                    )
+                ).all()
+                self.assertEqual(len(rows), 1)
+                self.assertAlmostEqual(float(rows[0].embedding[0]), 0.02, places=5)
+        finally:
+            os.environ.pop("VISION_ENABLED", None)
+            get_settings.cache_clear()

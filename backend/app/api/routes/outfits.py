@@ -13,7 +13,7 @@ from app.models.recommendation import Recommendation
 from app.models.user import User
 from app.models.wear_log import WearLog
 from app.schemas.outfit import OutfitCreateRequest, OutfitDetailRead, OutfitUpdate
-from app.services.wear_tracking import sync_clothing_items_wear_stats
+from app.services.wear_tracking import _supports_row_locking, sync_clothing_items_wear_stats
 
 router = APIRouter(
     prefix="/outfits",
@@ -89,8 +89,9 @@ def _get_owned_outfit(
     *,
     outfit_id: uuid.UUID,
     user_id: uuid.UUID,
+    for_update: bool = False,
 ) -> Outfit:
-    outfit = db.scalar(
+    stmt = (
         select(Outfit)
         .options(
             selectinload(Outfit.outfit_items).selectinload(OutfitItem.clothing_item),
@@ -99,7 +100,11 @@ def _get_owned_outfit(
             Outfit.id == outfit_id,
             Outfit.user_id == user_id,
         )
+        .execution_options(populate_existing=True)
     )
+    if for_update and _supports_row_locking(db):
+        stmt = stmt.with_for_update()
+    outfit = db.scalar(stmt)
     if outfit is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -253,7 +258,12 @@ def update_outfit(
     db: Session = Depends(get_db),
 ) -> Outfit:
     """Partially update an owned outfit and optionally replace its items."""
-    outfit = _get_owned_outfit(db, outfit_id=outfit_id, user_id=current_user.id)
+    outfit = _get_owned_outfit(
+        db,
+        outfit_id=outfit_id,
+        user_id=current_user.id,
+        for_update=True,
+    )
 
     scalar_updates = payload.model_dump(
         exclude_unset=True,
@@ -267,35 +277,39 @@ def update_outfit(
         new_item_ids = [entry.clothing_item_id for entry in assignments]
         _validate_owned_clothing_items(db, user_id=current_user.id, item_ids=new_item_ids)
         old_item_ids = {entry.clothing_item_id for entry in outfit.outfit_items}
-
-        db.execute(
-            delete(OutfitItem).where(
-                OutfitItem.outfit_id == outfit.id,
-                OutfitItem.user_id == current_user.id,
-            )
-        )
-        db.flush()
-
-        for entry in assignments:
-            db.add(
-                OutfitItem(
-                    user_id=current_user.id,
-                    outfit_id=outfit.id,
-                    clothing_item_id=entry.clothing_item_id,
-                    role=entry.role,
-                    sort_order=entry.sort_order,
-                )
-            )
-        db.flush()
-        db.expire(outfit, ["outfit_items"])
-
-        sync_clothing_items_wear_stats(
-            db,
-            user_id=current_user.id,
-            item_ids=old_item_ids | set(new_item_ids),
-        )
+    else:
+        new_item_ids = []
+        old_item_ids = set()
 
     try:
+        if assignments is not None:
+            db.execute(
+                delete(OutfitItem).where(
+                    OutfitItem.outfit_id == outfit.id,
+                    OutfitItem.user_id == current_user.id,
+                )
+            )
+            db.flush()
+
+            for entry in assignments:
+                db.add(
+                    OutfitItem(
+                        user_id=current_user.id,
+                        outfit_id=outfit.id,
+                        clothing_item_id=entry.clothing_item_id,
+                        role=entry.role,
+                        sort_order=entry.sort_order,
+                    )
+                )
+            db.flush()
+            db.expire(outfit, ["outfit_items"])
+
+            sync_clothing_items_wear_stats(
+                db,
+                user_id=current_user.id,
+                item_ids=old_item_ids | set(new_item_ids),
+            )
+
         db.commit()
     except Exception:
         db.rollback()
@@ -316,56 +330,61 @@ def delete_outfit(
     db: Session = Depends(get_db),
 ) -> Response:
     """Delete an owned outfit and reconcile any linked wear logs."""
-    outfit = _get_owned_outfit(db, outfit_id=outfit_id, user_id=current_user.id)
+    outfit = _get_owned_outfit(
+        db,
+        outfit_id=outfit_id,
+        user_id=current_user.id,
+        for_update=True,
+    )
     affected_item_ids = {entry.clothing_item_id for entry in outfit.outfit_items}
 
-    # Remove outfit-only wear logs (which would violate ck_wear_logs_target_present if set NULL)
-    # and detach outfit_id from logs that also reference an individual clothing item.
-    db.execute(
-        delete(WearLog).where(
-            WearLog.user_id == current_user.id,
-            WearLog.outfit_id == outfit.id,
-            WearLog.clothing_item_id.is_(None),
-        )
-    )
-    db.execute(
-        update(WearLog)
-        .where(
-            WearLog.user_id == current_user.id,
-            WearLog.outfit_id == outfit.id,
-            WearLog.clothing_item_id.is_not(None),
-        )
-        .values(outfit_id=None)
-    )
-
-    db.execute(
-        update(Recommendation)
-        .where(
-            Recommendation.user_id == current_user.id,
-            Recommendation.outfit_id == outfit.id,
-            Recommendation.status == "saved",
-        )
-        .values(outfit_id=None, status="accepted")
-    )
-    db.execute(
-        update(Recommendation)
-        .where(
-            Recommendation.user_id == current_user.id,
-            Recommendation.outfit_id == outfit.id,
-            Recommendation.status != "saved",
-        )
-        .values(outfit_id=None)
-    )
-
-    db.delete(outfit)
-    db.flush()
-
-    sync_clothing_items_wear_stats(
-        db,
-        user_id=current_user.id,
-        item_ids=affected_item_ids,
-    )
     try:
+        # Remove outfit-only wear logs (which would violate ck_wear_logs_target_present if set NULL)
+        # and detach outfit_id from logs that also reference an individual clothing item.
+        db.execute(
+            delete(WearLog).where(
+                WearLog.user_id == current_user.id,
+                WearLog.outfit_id == outfit.id,
+                WearLog.clothing_item_id.is_(None),
+            )
+        )
+        db.execute(
+            update(WearLog)
+            .where(
+                WearLog.user_id == current_user.id,
+                WearLog.outfit_id == outfit.id,
+                WearLog.clothing_item_id.is_not(None),
+            )
+            .values(outfit_id=None)
+        )
+
+        db.execute(
+            update(Recommendation)
+            .where(
+                Recommendation.user_id == current_user.id,
+                Recommendation.outfit_id == outfit.id,
+                Recommendation.status == "saved",
+            )
+            .values(outfit_id=None, status="accepted")
+        )
+        db.execute(
+            update(Recommendation)
+            .where(
+                Recommendation.user_id == current_user.id,
+                Recommendation.outfit_id == outfit.id,
+                Recommendation.status != "saved",
+            )
+            .values(outfit_id=None)
+        )
+
+        db.delete(outfit)
+        db.flush()
+
+        sync_clothing_items_wear_stats(
+            db,
+            user_id=current_user.id,
+            item_ids=affected_item_ids,
+        )
         db.commit()
     except Exception:
         db.rollback()

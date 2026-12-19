@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -11,6 +12,8 @@ from typing import Any
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _ML_SERVICE_MODULE = "ml.service"
@@ -44,18 +47,20 @@ def _load_ml_service_module() -> ModuleType:
     try:
         return importlib.import_module(_ML_SERVICE_MODULE)
     except Exception as exc:
-        raise MLDependencyError(
-            f"Unable to import ML service module '{_ML_SERVICE_MODULE}'."
-        ) from exc
+        logger.warning("Unable to import ML service module '%s': %s", _ML_SERVICE_MODULE, exc)
+        raise MLDependencyError("ML service dependencies or module are unavailable.") from exc
 
 
 def _get_ml_callable(function_name: str) -> Any:
     module = _load_ml_service_module()
     target = getattr(module, function_name, None)
     if target is None or not callable(target):
-        raise MLDependencyError(
-            f"ML service module '{_ML_SERVICE_MODULE}' does not expose callable '{function_name}'."
+        logger.warning(
+            "ML service module '%s' does not expose callable '%s'.",
+            _ML_SERVICE_MODULE,
+            function_name,
         )
+        raise MLDependencyError("ML service entrypoint is unavailable.")
     return target
 
 
@@ -78,9 +83,8 @@ def _invoke_ml_function(
     except MLIntegrationError:
         raise
     except Exception as exc:
-        raise MLInferenceError(
-            f"ML inference failed in '{function_name}': {exc}"
-        ) from exc
+        logger.warning("ML inference failure in '%s' (%s): %s", function_name, type(exc).__name__, exc)
+        raise MLInferenceError("ML inference failed.") from exc
 
 
 async def recommend_outfits(
