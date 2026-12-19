@@ -5,7 +5,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from sqlalchemy.orm import Session
 
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token, extract_token_version
 from app.db.session import get_db
 from app.models.user import User
 from app.services.storage import ImageStorageBackend, get_image_storage
@@ -32,11 +32,12 @@ def get_current_user(
     try:
         payload = decode_access_token(credentials.credentials)
         user_id = uuid.UUID(str(payload["sub"]))
+        token_version = extract_token_version(payload)
     except (InvalidTokenError, KeyError, ValueError, TypeError) as exc:
         raise _unauthorized("Invalid or expired authentication token") from exc
 
     user = db.get(User, user_id)
-    if user is None:
+    if user is None or token_version != user.token_version:
         raise _unauthorized("Invalid or expired authentication token")
     return user
 

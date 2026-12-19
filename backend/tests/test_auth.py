@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 import app.models  # noqa: F401
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
-from app.core.security import create_access_token, verify_password
+from app.core.security import create_access_token, decode_access_token, verify_password
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -272,6 +272,16 @@ class AuthModuleTests(unittest.TestCase):
         )
         self.assertEqual(expired_res.status_code, 401)
 
+        # Malformed or invalid token version claims rejected with 401
+        for bad_tv in ("1", "0", -1, None, True, False, 1.5, [0], {"tv": 0}):
+            with self.subTest(bad_tv=bad_tv):
+                bad_tv_token = create_access_token(user_id, extra_claims={"tv": bad_tv})
+                bad_tv_res = self.client.get(
+                    "/auth/me",
+                    headers={"Authorization": f"Bearer {bad_tv_token}"},
+                )
+                self.assertEqual(bad_tv_res.status_code, 401)
+
     def test_inactive_user_rejected(self) -> None:
         register_res = self.client.post(
             "/auth/register",
@@ -486,15 +496,20 @@ class AuthModuleTests(unittest.TestCase):
             422,
         )
 
-        # Wrong current_password rejected cleanly with 400
+        # Wrong current_password rejected cleanly with 400 and preserves token_version
         wrong_res = self.client.post(
             "/auth/change-password",
             headers=headers,
             json={"current_password": "WrongPassword!999", "new_password": "NewPassword!456"},
         )
         self.assertEqual(wrong_res.status_code, 400)
+        with self.SessionLocal() as db:
+            db_user = db.get(User, uuid.UUID(user_id))
+            assert db_user is not None
+            self.assertEqual(db_user.token_version, 0)
+        self.assertEqual(self.client.get("/auth/me", headers=headers).status_code, 200)
 
-        # Successful password change hashes with Argon2 and invalidates old login password
+        # Successful password change hashes with Argon2, increments token_version, and invalidates old tokens
         ok_res = self.client.post(
             "/auth/change-password",
             headers=headers,
@@ -508,6 +523,18 @@ class AuthModuleTests(unittest.TestCase):
             assert db_user is not None
             self.assertTrue(db_user.password_hash.startswith("$argon2"))
             self.assertTrue(verify_password("NewPassword!456", db_user.password_hash))
+            self.assertEqual(db_user.token_version, 1)
+
+        # Old token must be rejected immediately with 401
+        self.assertEqual(self.client.get("/auth/me", headers=headers).status_code, 401)
+        self.assertEqual(
+            self.client.post(
+                "/auth/change-password",
+                headers=headers,
+                json={"current_password": "NewPassword!456", "new_password": "AnotherPassword!789"},
+            ).status_code,
+            401,
+        )
 
         self.assertEqual(
             self.client.post(
@@ -516,27 +543,29 @@ class AuthModuleTests(unittest.TestCase):
             ).status_code,
             401,
         )
-        self.assertEqual(
-            self.client.post(
-                "/auth/login",
-                json={"email": "alice-pw@example.com", "password": "NewPassword!456"},
-            ).status_code,
-            200,
+        new_login = self.client.post(
+            "/auth/login",
+            json={"email": "alice-pw@example.com", "password": "NewPassword!456"},
         )
+        self.assertEqual(new_login.status_code, 200)
+        new_token = new_login.json()["access_token"]
+        self.assertEqual(decode_access_token(new_token)["tv"], 1)
+        new_headers = {"Authorization": f"Bearer {new_token}"}
+        self.assertEqual(self.client.get("/auth/me", headers=new_headers).status_code, 200)
 
         # Rate limit (5/minute) triggers 429 on 6th active request
         limiter.reset()
         for _ in range(5):
             r = self.client.post(
                 "/auth/change-password",
-                headers=headers,
+                headers=new_headers,
                 json={"current_password": "WrongPassword!999", "new_password": "AnotherPassword!789"},
             )
             self.assertEqual(r.status_code, 400)
         self.assertEqual(
             self.client.post(
                 "/auth/change-password",
-                headers=headers,
+                headers=new_headers,
                 json={"current_password": "WrongPassword!999", "new_password": "AnotherPassword!789"},
             ).status_code,
             429,
@@ -552,10 +581,125 @@ class AuthModuleTests(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/auth/change-password",
-                headers=headers,
+                headers=new_headers,
                 json={"current_password": "NewPassword!456", "new_password": "AnotherPassword!789"},
             ).status_code,
             403,
+        )
+
+    def test_password_change_invalidates_all_sessions_while_profile_update_preserves_them(self) -> None:
+        reg = self.client.post(
+            "/auth/register",
+            json={
+                "email": "tv-lifecycle@example.com",
+                "full_name": "TV Lifecycle",
+                "password": "FirstPassword!123",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        user_id = reg.json()["id"]
+
+        # Two concurrent sessions issued at token_version=0
+        login_one = self.client.post(
+            "/auth/login",
+            json={"email": "tv-lifecycle@example.com", "password": "FirstPassword!123"},
+        )
+        login_two = self.client.post(
+            "/auth/login",
+            json={"email": "tv-lifecycle@example.com", "password": "FirstPassword!123"},
+        )
+        self.assertEqual(login_one.status_code, 200)
+        self.assertEqual(login_two.status_code, 200)
+        token_one = login_one.json()["access_token"]
+        token_two = login_two.json()["access_token"]
+        self.assertEqual(decode_access_token(token_one)["tv"], 0)
+        self.assertEqual(decode_access_token(token_two)["tv"], 0)
+
+        headers_one = {"Authorization": f"Bearer {token_one}"}
+        headers_two = {"Authorization": f"Bearer {token_two}"}
+
+        # Legacy token without explicit tv claim works while token_version == 0
+        import jwt as pyjwt
+
+        settings = get_settings()
+        legacy_token = pyjwt.encode(
+            {
+                "sub": user_id,
+                "type": "access",
+                "iat": datetime.now(timezone.utc),
+                "exp": datetime.now(timezone.utc) + timedelta(minutes=15),
+            },
+            os.environ["JWT_SECRET_KEY"],
+            algorithm=settings.JWT_ALGORITHM,
+        )
+        legacy_headers = {"Authorization": f"Bearer {legacy_token}"}
+        self.assertEqual(self.client.get("/auth/me", headers=legacy_headers).status_code, 200)
+
+        # Ordinary profile update does not increment token_version or invalidate sessions
+        patch_res = self.client.patch(
+            "/auth/me",
+            headers=headers_one,
+            json={"full_name": "Updated Name", "climate_zone": "temperate"},
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        with self.SessionLocal() as db:
+            db_user = db.get(User, uuid.UUID(user_id))
+            assert db_user is not None
+            self.assertEqual(db_user.token_version, 0)
+        self.assertEqual(self.client.get("/auth/me", headers=headers_one).status_code, 200)
+        self.assertEqual(self.client.get("/auth/me", headers=headers_two).status_code, 200)
+        self.assertEqual(self.client.get("/auth/me", headers=legacy_headers).status_code, 200)
+
+        # Password change on session 1 invalidates session 1, session 2, and legacy v0 token
+        pw_res = self.client.post(
+            "/auth/change-password",
+            headers=headers_one,
+            json={"current_password": "FirstPassword!123", "new_password": "SecondPassword!456"},
+        )
+        self.assertEqual(pw_res.status_code, 200)
+
+        for stale_headers in (headers_one, headers_two, legacy_headers):
+            self.assertEqual(self.client.get("/auth/me", headers=stale_headers).status_code, 401)
+            self.assertEqual(self.client.get("/wardrobe/items", headers=stale_headers).status_code, 401)
+
+        # Fresh login with new password issues token_version=1 and works normally
+        fresh_login = self.client.post(
+            "/auth/login",
+            json={"email": "tv-lifecycle@example.com", "password": "SecondPassword!456"},
+        )
+        self.assertEqual(fresh_login.status_code, 200)
+        fresh_token = fresh_login.json()["access_token"]
+        self.assertEqual(decode_access_token(fresh_token)["tv"], 1)
+        fresh_headers = {"Authorization": f"Bearer {fresh_token}"}
+        me_res = self.client.get("/auth/me", headers=fresh_headers)
+        self.assertEqual(me_res.status_code, 200)
+        self.assertEqual(me_res.json()["full_name"], "Updated Name")
+
+        # Second password change increments token_version to 2 and invalidates v1 token
+        pw_res_2 = self.client.post(
+            "/auth/change-password",
+            headers=fresh_headers,
+            json={"current_password": "SecondPassword!456", "new_password": "ThirdPassword!789"},
+        )
+        self.assertEqual(pw_res_2.status_code, 200)
+        self.assertEqual(self.client.get("/auth/me", headers=fresh_headers).status_code, 401)
+        with self.SessionLocal() as db:
+            db_user = db.get(User, uuid.UUID(user_id))
+            assert db_user is not None
+            self.assertEqual(db_user.token_version, 2)
+
+        login_v2 = self.client.post(
+            "/auth/login",
+            json={"email": "tv-lifecycle@example.com", "password": "ThirdPassword!789"},
+        )
+        self.assertEqual(login_v2.status_code, 200)
+        self.assertEqual(decode_access_token(login_v2.json()["access_token"])["tv"], 2)
+        self.assertEqual(
+            self.client.get(
+                "/auth/me",
+                headers={"Authorization": f"Bearer {login_v2.json()['access_token']}"},
+            ).status_code,
+            200,
         )
 
     def _seed_full_user_graph(self, email: str, password: str) -> tuple[uuid.UUID, dict[str, str], Path, Path]:

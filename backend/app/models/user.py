@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, Boolean, String, Uuid
+from sqlalchemy import JSON, Boolean, Integer, String, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -40,6 +40,12 @@ class User(TimestampMixin, Base):
     style_preferences: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     climate_zone: Mapped[str | None] = mapped_column(String(100), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    token_version: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
 
     clothing_items: Mapped[list[ClothingItem]] = relationship(
         back_populates="user",

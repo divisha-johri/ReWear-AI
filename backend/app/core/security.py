@@ -55,14 +55,27 @@ def get_jwt_secret(settings: Settings | None = None) -> str:
     return secret
 
 
+def extract_token_version(payload: dict[str, Any]) -> int:
+    """Validate and return the token version claim, defaulting legacy tokens to 0."""
+    if "tv" not in payload:
+        return 0
+    raw_tv = payload["tv"]
+    if isinstance(raw_tv, bool) or not isinstance(raw_tv, int) or raw_tv < 0:
+        raise InvalidTokenError("Invalid token version.")
+    return raw_tv
+
+
 def create_access_token(
     subject: str | uuid.UUID,
     *,
+    token_version: int = 0,
     expires_delta: timedelta | None = None,
     extra_claims: dict[str, Any] | None = None,
     settings: Settings | None = None,
 ) -> str:
     """Create a signed JWT access token for the given subject."""
+    if isinstance(token_version, bool) or not isinstance(token_version, int) or token_version < 0:
+        raise ValueError("token_version must be a non-negative integer.")
     resolved = settings or get_settings()
     secret = get_jwt_secret(resolved)
     now = datetime.now(timezone.utc)
@@ -71,6 +84,7 @@ def create_access_token(
     payload: dict[str, Any] = {
         "sub": str(subject),
         "type": "access",
+        "tv": token_version,
         "iat": now,
         "exp": now + expire_delta,
     }
@@ -96,4 +110,5 @@ def decode_access_token(
     )
     if payload.get("type") != "access":
         raise InvalidTokenError("Invalid token type.")
+    extract_token_version(payload)
     return payload

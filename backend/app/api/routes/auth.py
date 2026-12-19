@@ -98,7 +98,11 @@ def login_user(
         )
 
     settings = get_settings()
-    access_token = create_access_token(user.id, settings=settings)
+    access_token = create_access_token(
+        user.id,
+        token_version=user.token_version,
+        settings=settings,
+    )
     return TokenResponse(
         access_token=access_token,
         token_type="bearer",
@@ -268,6 +272,7 @@ def change_password(
         )
 
     current_user.password_hash = hash_password(payload.new_password)
+    current_user.token_version = current_user.token_version + 1
     try:
         db.commit()
     except Exception:
